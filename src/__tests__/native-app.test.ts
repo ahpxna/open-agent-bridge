@@ -93,8 +93,12 @@ it('types the job-scoped handoff into the exact chat, sends it once and confirms
   expect(ui.typed).not.toContain(s.get(job.id)!.token);  // controller lease never reaches Gemini
   expect(ui.restored).toBe('/Applications/Google Chrome.app');
 });
+it('accepts Argon with its thinking level shown ("Argon High")',async()=>{
+  const {s,job,target}=await fixture(),g=fakeGemini({model:'Argon High'});
+  expect((await deliverNative(s,job,target,g.driver,fast)).state).toBe('submitted');
+});
 it('blocks without sending when the chat folder or model differs',async()=>{
-  for(const ui of [{chip:'other-project'},{model:'Flash'}]){
+  for(const ui of [{chip:'other-project'},{model:'Flash'},{model:'Argonaut'}]){
     const {s,job,target}=await fixture(),g=fakeGemini(ui);
     const r=await deliverNative(s,job,target,g.driver,fast);
     expect(r.state).toBe('blocked');expect(s.get(job.id)!.state).toBe('blocked');expect(g.ui.transcript).toHaveLength(0);

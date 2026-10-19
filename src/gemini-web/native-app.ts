@@ -277,7 +277,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
       if (!seen.composer || seen.composer.value) throw new NativeDeliveryError('Could not clear the stale handoff draft', false);
     }
     if (seen.folderChip !== basename(target.folder)) throw new NativeDeliveryError(`Chat folder is "${seen.folderChip ?? 'none'}", expected "${basename(target.folder)}"`, true);
-    if ((seen.model ?? '').toLowerCase() !== 'argon') throw new NativeDeliveryError(`Model is "${seen.model ?? 'unknown'}", not Argon`, true);
+    if (!/^argon(\s+\S+)?$/i.test(seen.model ?? '')) throw new NativeDeliveryError(`Model is "${seen.model ?? 'unknown'}", not Argon`, true);
 
     const claimed = store.claim(900_000, job.id);
     if (!claimed?.token) return {state: 'skipped', detail: 'Job is no longer queued'};
