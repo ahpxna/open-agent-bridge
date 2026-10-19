@@ -12,7 +12,8 @@ For `message.meta.nativePlanId`, use the existing Gemini desktop app through the
 host's approved native Computer Use tool. The pinned `message.meta.nativeRoute`
 contains the exact title, canonical folder and signed-in account. Inspect fresh UI,
 select only one exact matching existing chat and verify its selected folder/account,
-Task mode and Argon. Duplicate/renamed/missing chats block; never create a substitute.
+Task mode and Argon. Duplicate or renamed chats block. A missing chat blocks until the
+bridge controller creates a replacement under the chat policy; a worker never creates chats.
 Reuse its existing project context. Add only the authorized task delta/bundle.
 A source folder already granted to Gemini is not authority to apply this proposal.
 Tell Gemini to return analysis/diff, not edit, commit or deploy.

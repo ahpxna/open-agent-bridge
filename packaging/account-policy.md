@@ -45,6 +45,19 @@ local check can do. Batch questions to Codex into one message. When Codex is out
 quota, or its 5-hour window is being used faster than it can last 3–4 hours, use the
 labelled Claude review instead of waiting or retrying.
 
+## Chats: reuse first, the bridge may create one (user requirement, 2026-10-19)
+Reuse the project's existing Claude, Codex or Gemini chat whenever it can do the work.
+The bridge, or Claude acting as its controller, may create a new chat itself, without
+asking, when:
+- no chat exists for the project;
+- the existing chat is missing or broken;
+- the existing chat is too heavy even after compaction. Examples: a Gemini chat with 20 or
+  more bridge jobs, or one bound more than 7 days ago (Gemini cannot compact).
+Create it in the same project folder, name it after the project, bind it as the
+project's route with the reason, and report it to the tracker chat. Never create one chat
+per job. Never delete, fork or rename the user's chats. Gemini workers never create
+chats.
+
 ## Always invoke Gemini's skill with "@argon-worker" (user requirement, 2026-10-19)
 Every message that goes to Gemini, in every Gemini chat, starts with `@argon-worker` so
 the Gemini app runs its Argon Worker skill. This covers bridge handoffs,
