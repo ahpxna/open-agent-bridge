@@ -117,11 +117,15 @@ export function registerGeminiWebCommand(program: Command): void {
         if(!await idle.ready('deliver:'+job.id,15,180_000))return;
         let target:{title:string;folder:string};
         const n=new NativeWorkflow(group.opts().state+'.native.sqlite');
-        try{const r=n.jobPlan(job.message).route;target={title:r.title,folder:r.folder};}
-        catch(error){console.error(`[Gemini native] ${job.id}: ${String(error)}`);return;}finally{n.close();}
+        try{const r=n.jobRoute(job.message);target={title:r.title,folder:r.folder};}
+        catch(error){
+          if(job.message.meta?.workflow==='gateway-answer'){s.endAnswer(job.id,'Gemini native binding is unavailable');console.error(`[Gemini native] ${job.id}: binding unavailable`);}
+          else console.error(`[Gemini native] ${job.id}: ${String(error)}`);
+          return;
+        }finally{n.close();}
         if(s.heldFor(target.folder))return;   // user takeover: the job stays queued
         const r=await deliverNative(s,job,target,driver!);
-        console.error(`[Gemini native] ${job.id} → "${target.title}": ${r.state}${r.detail?' — '+r.detail:''}`);
+        console.error(`[Gemini native] ${job.id} → "${target.title}": ${r.state}${r.detail&&job.message.meta?.workflow!=='gateway-answer'?' — '+r.detail:''}`);
         if(r.state!=='retry'){attempts.delete(job.id);return;}
         a.n++;a.next=Date.now()+60_000;attempts.set(job.id,a);
         if(a.n>=5){const c=s.claim(900_000,job.id);if(c?.token)s.block(job.id,c.token,`Native Gemini delivery failed 5 times: ${r.detail}`);attempts.delete(job.id);}
@@ -147,6 +151,20 @@ export function registerGeminiWebCommand(program: Command): void {
         }
         const job=s.oversightDue(300_000)[0];if(!job)return;
         if(!await idle.ready('checkin:'+job.id,15,600_000))return;
+        if(job.message.meta?.workflow==='gateway-answer'){
+          const n=new NativeWorkflow(group.opts().state+'.native.sqlite');
+          try{
+            const route=n.jobRoute(job.message);if(s.heldFor(route.folder))return;
+            const log=await readJobLog(driver!,route,job.id);
+            // Answer text/thinking never enters oversight logs or coordinator notifications.
+            s.recordOversight(job.id,{lines:[],running:log?.running??false,writesFolder:log?.writesFolder??false});
+            const quota=(log?.lines??[]).some(l=>/(usage|rate) limit|quota|limit reached|available again|try again (later|at|in)/i.test(l));
+            if(log&&!log.running&&quota){n.reportAccountQuota(route.account,job.message.identity);s.endAnswer(job.id,'Gemini quota exhausted');}
+            else if(log?.writesFolder)s.endAnswer(job.id,'Gemini attempted folder writes during an answer-only request');
+            else if(!log?.running&&Date.now()-(s.idleSince(job.id)??Date.now())>=600_000)s.endAnswer(job.id,'Gemini stopped without submitting an answer');
+          }finally{n.close();}
+          return;
+        }
         const p=planOf(job);if(s.heldFor(p.route.folder))return;
         const log=await readJobLog(driver!,{title:p.route.title,folder:p.route.folder},job.id);
         const wasIdle=s.idleSince(job.id)!==null;
@@ -194,6 +212,7 @@ export function registerGeminiWebCommand(program: Command): void {
             for(const queued of s.ready()){
               const job=s.get(queued.id)!;
               if(driver&&job.chatUrl.startsWith('native-task:')){await nativeDeliver(job);continue;}
+              if(job.message.meta?.workflow==='gateway-answer')continue; // never wake a CLI/controller fallback
               try{await dispatcher?.wakeGemini(job);}catch(error){console.error(`[Gemini route] ${queued.id}: ${String(error)}`);}
             }
             if(driver){try{await oversee();}catch(error){console.error(`[Gemini check-in] ${String(error)}`);}}

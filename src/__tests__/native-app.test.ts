@@ -9,18 +9,24 @@ import {deliverNative,observe,type AxNode,type GeminiDriver} from '../gemini-web
 import type {AgentRegistration} from '../types/messages.js';
 
 const clean:Array<()=>void>=[];afterEach(()=>{while(clean.length)clean.pop()!();});
-async function fixture(){
+async function fixture(answer=false){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'native-app-'))),project=join(root,'project');mkdirSync(project);writeFileSync(join(project,'code.txt'),'before');
   const path=join(root,'queue'),n=new NativeWorkflow(path+'.native.sqlite'),s=new GeminiWebStore(path);
   const claude={agentId:'claude-a',projectPath:project,identity:'global',sessionContext:{provider:'claude',sessionId:'11111111-1111-4111-8111-111111111111'}} as AgentRegistration;
   const codex={...claude,agentId:'codex-a',sessionContext:{provider:'codex',sessionId:'22222222-2222-4222-8222-222222222222'}} as AgentRegistration;
   n.bind({project,folder:project,title:'Existing project',account:'user',status:'active',evidence:'test'});n.enable();
   clean.push(()=>{s.close();n.close();rmSync(root,{recursive:true,force:true});});
-  const p=n.create(claude,codex.sessionContext!.sessionId,'task',{objective:'Improve code',acceptance:['x'],constraints:[],paths:['code.txt']});
-  n.confirm(p.id,claude,p.hash);n.confirm(p.id,codex,p.hash);
   const jobs=new ArgonJobs(s,claude,async m=>m,n);
-  const submitted=await jobs.submit('native','Make proposal',undefined,p.id) as any;
-  return {s,n,claude,codex,jobs,project,job:s.get(submitted.id)!,target:{title:'Existing project',folder:project}};
+  let id:string;
+  if(answer){
+    id='argon-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    s.enqueue({messageId:id,conversationId:'synthetic-answer',fromAgentId:'agent-gateway',kind:'task_request',content:'Synthetic text request',createdAt:Date.now(),expiresAt:Date.now()+60000,meta:{workflow:'gateway-answer',nativeRoute:n.route(project)}});
+  }else{
+    const p=n.create(claude,codex.sessionContext!.sessionId,'task',{objective:'Improve code',acceptance:['x'],constraints:[],paths:['code.txt']});
+    n.confirm(p.id,claude,p.hash);n.confirm(p.id,codex,p.hash);
+    id=(await jobs.submit('native','Make proposal',undefined,p.id) as any).id;
+  }
+  return {s,n,claude,codex,jobs,project,job:s.get(id)!,target:{title:'Existing project',folder:project}};
 }
 
 /** A Gemini window shaped like the real Accessibility tree of the Mac app. */
@@ -55,6 +61,28 @@ function fakeGemini(opts:{chats?:string[];chip?:string;model?:string;draft?:stri
   return {ui,driver};
 }
 const fast={settleMs:0,confirmMs:1100};
+
+it('answer jobs use whole-text input and the same native checkpoint protocol, never keystroke typing',async()=>{
+  const {s,job,target}=await fixture(true),g=fakeGemini();
+  g.driver.setText=async(_p,_r,text)=>{g.ui.composer=text;return text.slice(0,400);};
+  g.driver.type=async()=>{throw Error('Keystroke typing must not run');};
+  expect((await deliverNative(s,job,target,g.driver,fast)).state).toBe('submitted');
+  expect(g.ui.transcript).toHaveLength(1);
+  expect(g.ui.transcript[0]).not.toContain('Synthetic text request');
+  expect(g.ui.transcript[0]).toContain('files=[]');
+  const grant=s.workerGrant(job.id,s.get(job.id)!.token!);
+  expect(s.workerContext(job.id,grant.capability).request).toBe('Synthetic text request');
+});
+it('answer jobs block without a whole-text driver and do not send after request cancellation',async()=>{
+  const first=await fixture(true),one=fakeGemini();
+  expect((await deliverNative(first.s,first.job,first.target,one.driver,fast)).state).toBe('blocked');
+  expect(one.ui.transcript).toHaveLength(0);
+  const second=await fixture(true),two=fakeGemini();
+  two.driver.setText=async(_p,_r,text)=>{two.ui.composer=text;second.s.endAnswer(second.job.id);return text.slice(0,400);};
+  two.driver.clear=async()=>{two.ui.composer='';};
+  expect((await deliverNative(second.s,second.job,second.target,two.driver,fast)).state).toBe('blocked');
+  expect(two.ui.transcript).toHaveLength(0);expect(two.ui.composer).toBe('');
+});
 
 it('types the job-scoped handoff into the exact chat, sends it once and confirms it',async()=>{
   const {s,job,target}=await fixture(),{ui,driver}=fakeGemini();

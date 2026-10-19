@@ -22,7 +22,7 @@ export interface ChatMessage {role: string; content: unknown;}
 export interface AgentResult {text: string; model: string; inputTokens: number; outputTokens: number; session?: string;}
 export class AgentError extends Error { constructor(message: string, readonly status: number, readonly code: string) { super(message); } }
 /** research: web lookup only (Claude WebSearch + WebFetch; no file, shell or MCP tools). */
-export type AgentRunner = (args: {system?: string; prompt: string; model?: string; timeoutMs: number; research?: boolean; folder?: string}) => Promise<AgentResult>;
+export type AgentRunner = (args: {system?: string; prompt: string; model?: string; timeoutMs: number; research?: boolean; folder?: string; json?: boolean}) => Promise<AgentResult>;
 
 const DEFAULT_SYSTEM = 'You are a plain text-generation backend called by another program. Follow the instructions in the messages exactly and output only the requested answer, with no preamble.';
 const estimate = (s: string) => Math.ceil(s.length / 4);
@@ -135,7 +135,9 @@ export type AgentKind = 'claude' | 'codex' | 'repo' | 'gemini';
 export function pickAgent(model: string): {agent: AgentKind; model?: string; research?: boolean} {
   const repo = /^claude:repo(?::(.+))?$/i.exec(model.trim());
   if (repo) return {agent: 'repo', model: repo[1]};
-  if (/^gemini(?::.*)?$/i.test(model.trim())) return {agent: 'gemini'};
+  if (/^gemini$/i.test(model.trim())) return {agent: 'gemini'};
+  // gemini is always Argon in the bound Gemini app chat; no client may pick another Gemini model.
+  if (/^gemini[:-]/i.test(model.trim())) throw new AgentError(`"${model}" is not available: use plain "gemini" (Gemini Argon in the app)`, 400, 'model_not_found');
   const r = /^claude[:-]research(?::(.+))?$/i.exec(model.trim());
   if (r) return {agent: 'claude', model: r[1], research: true};
   const m = /^(claude|codex)(?::(.+))?$/i.exec(model.trim());
@@ -199,10 +201,12 @@ export function createGateway(o: GatewayOptions): Server {
       const system = json ? `${flat.system ?? DEFAULT_SYSTEM}\n\nRespond with one valid JSON value only: no prose, no markdown code fences.` : flat.system;
       const started = Date.now();
       const runner = o.runners[pick.agent];
-      if (!runner) throw new AgentError(`Model "${requested}" is not enabled on this gateway`, 404, 'model_not_found');
+      if (!runner) throw pick.agent === 'gemini'
+        ? new AgentError('Gemini native chat is not configured', 503, 'gemini_unavailable')
+        : new AgentError(`Model "${requested}" is not enabled on this gateway`, 404, 'model_not_found');
       const folder = typeof body.target?.folder === 'string' ? body.target.folder : typeof body.user === 'string' && body.user.startsWith('/') ? body.user : undefined;
       const timeoutMs = o.agentTimeoutMs?.[pick.agent] ?? o.timeoutMs ?? 300_000;
-      const result = await limits[pick.agent].run(() => runner({system, prompt: flat.prompt, model: pick.model, research: pick.research, folder, timeoutMs}));
+      const result = await limits[pick.agent].run(() => runner({system, prompt: flat.prompt, model: pick.model, research: pick.research, folder, timeoutMs, json}));
       if (json) result.text = unfence(result.text);
       log(`[agent-gateway] ${pick.agent}${pick.model ? ':' + pick.model : ''} ok ${Date.now() - started}ms in=${result.inputTokens} out=${result.outputTokens} (ran ${result.model})`);
       // Echo the requested alias so callers can price/cache by the name they asked for.
@@ -218,7 +222,7 @@ export function createGateway(o: GatewayOptions): Server {
       send(res, 200, {id, object: 'chat.completion', created, model: result.model,
         choices: [{index: 0, message: {role: 'assistant', content: result.text}, finish_reason: 'stop'}], usage, ...(result.session ? {agent_session: result.session} : {})});
     } catch (e) {
-      log(`[agent-gateway] ${req.method} ${path} failed: ${e instanceof Error ? e.message.slice(0, 200) : String(e)}`);
+      log(`[agent-gateway] request failed status=${e instanceof AgentError ? e.status : e instanceof SyntaxError ? 400 : 500} code=${e instanceof AgentError ? e.code : 'invalid_or_internal_error'}`);
       fail(res, e instanceof SyntaxError ? new AgentError('Invalid JSON body', 400, 'invalid_request') : e);
     }
   });

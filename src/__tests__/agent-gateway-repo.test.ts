@@ -56,6 +56,7 @@ it('returns 400 without a target and 404 for a missing folder',async()=>{
 });
 it('gateway: claude:repo takes target.folder and returns the review session; /v1/repos lists repos; gemini only when enabled',async()=>{
   expect(pickAgent('claude:repo')).toEqual({agent:'repo',model:undefined});expect(pickAgent('gemini')).toEqual({agent:'gemini'});
+  for(const m of ['gemini:gemini-2.5-pro','gemini-flash'])expect(()=>pickAgent(m)).toThrow('use plain "gemini"');
   const w=world();
   // a user chat in the repo makes it show up in /v1/repos (listing only; never forked)
   const chats=join(w.home,'.claude','projects',w.repo.replace(/[^a-zA-Z0-9]/g,'-'));mkdirSync(chats,{recursive:true});
@@ -70,5 +71,5 @@ it('gateway: claude:repo takes target.folder and returns the review session; /v1
   expect(j.model).toBe('claude:repo');expect(j.agent_session).toBe('rev-1');expect(seenFolder).toBe(w.repo);
   const repos=await (await fetch(url+'/repos')).json() as any;expect(repos.data[0].remotes).toEqual(['git@github.com:me/myrepo.git']);
   const g=await fetch(url+'/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'gemini',messages:[{role:'user',content:'x'}]})});
-  expect(g.status).toBe(404);
+  expect(g.status).toBe(503);
 });

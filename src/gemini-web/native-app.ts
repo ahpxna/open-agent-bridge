@@ -282,6 +282,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
     store.checkpointNative(job.id, token, 'submitting', target.title, target.folder, 'task', 'argon', 'not-exposed', 'not-exposed');
     const grant = store.workerGrant(job.id, token);
     const marker = `[OAB job ${job.id}]`;
+    if(job.message.meta?.workflow==='gateway-answer'&&!driver.setText)throw new NativeDeliveryError('Answer delivery requires whole-text Accessibility input', true);
     const typed = driver.setText ? await driver.setText(seen.composer.path, 'AXTextArea', grant.prompt)
       : await driver.type(seen.composer.path, 'AXTextArea', grant.prompt);
     // Exact check of what the box now holds (driver returns up to the first 400 characters).
@@ -291,6 +292,13 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
     }
     nodes = await driver.tree();
     const send = observe(nodes).send;
+    if(job.message.meta?.workflow==='gateway-answer'){
+      const active=store.get(job.id);
+      if(active?.state!=='submitting'||active.token!==token||(active.message.expiresAt??0)<=Date.now()){
+        if(driver.clear&&observe(nodes).composer?.value===grant.prompt)await driver.clear(seen.composer.path,'AXTextArea').catch(()=>undefined);
+        return {state:'blocked',detail:'Gateway request ended before Send'};
+      }
+    }
     sent = true;
     if (send) await driver.press(send.path, send.role); else await driver.key('return');
     for (const deadline = Date.now() + confirm; Date.now() < deadline;) {

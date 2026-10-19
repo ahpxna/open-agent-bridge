@@ -103,6 +103,19 @@ export class NativeWorkflow {
     this.db.prepare('INSERT INTO native_availability VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body').run(this.availabilityKey(a,provider,reason!=='quota'),JSON.stringify(state));return state;
   }
   clearUnavailable(a:AgentRegistration,provider:Provider){for(const local of [false,true])this.db.prepare('DELETE FROM native_availability WHERE key=?').run(this.availabilityKey(a,provider,local));}
+  /** Gateway jobs have no owning Claude/Codex session. Only account-wide quota
+   * records apply; chat-local tool/login failures remain scoped to their reporter. */
+  accountUnavailable(account:string,identity='global'):Unavailable|null {
+    const key=digest(JSON.stringify([identity,'gemini',account,null]));
+    const row=this.db.prepare('SELECT body FROM native_availability WHERE key=?').get(key);
+    const state=row?JSON.parse(String(row.body)) as Unavailable:null;
+    return state&&state.expiresAt>this.now()?state:null;
+  }
+  reportAccountQuota(account:string,identity='global'){
+    const key=digest(JSON.stringify([identity,'gemini',account,null]));
+    const state:Unavailable={provider:'gemini',reason:'quota',evidence:'Gemini app reported quota exhaustion during a gateway answer job',reportedAt:this.now(),expiresAt:this.now()+900000};
+    this.db.prepare('INSERT INTO native_availability VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body').run(key,JSON.stringify(state));
+  }
   routes():NativeRoute[]{return this.db.prepare('SELECT body FROM native_routes').all().map(r=>JSON.parse(String(r.body)));}
   bind(input:Omit<NativeRoute,'revision'>){
     const project=canonical(input.project),folder=canonical(input.folder);
@@ -182,6 +195,16 @@ export class NativeWorkflow {
     const p=this.getPlan(id);
     if(p.jobId!==message.messageId||p.claude.agentId!==message.fromAgentId||p.identity!==(message.identity??'global'))throw Error('Native job identity mismatch');
     this.ready(p.id,p.claude);return p;
+  }
+  jobRoute(message:ChannelMessage):NativeRoute {
+    if(message.meta?.workflow!=='gateway-answer')return this.jobPlan(message).route;
+    if(message.meta.nativePlanId!==undefined||message.meta.contextBundle!==undefined||message.meta.legacyWeb!==undefined)
+      throw Error('Gateway answers cannot carry a plan, source bundle or legacy route');
+    const pinned=message.meta.nativeRoute as NativeRoute|undefined;
+    if(!pinned||typeof pinned.project!=='string')throw Error('Gateway answer needs an explicit native chat binding');
+    const route=this.route(pinned.project);
+    if(digest(JSON.stringify(route))!==digest(JSON.stringify(pinned)))throw Error('Native binding changed');
+    return route;
   }
   recordJob(message:ChannelMessage,result:string,files:FileChange[]=[]){if(typeof message.meta?.nativePlanId==='string')return this.record(message.meta.nativePlanId,result,files);}
   workerBlocked(message:ChannelMessage,reason:string){
