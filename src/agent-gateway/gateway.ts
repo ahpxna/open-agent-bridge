@@ -20,7 +20,8 @@ import {randomUUID, timingSafeEqual} from 'node:crypto';
 export interface ChatMessage {role: string; content: unknown;}
 export interface AgentResult {text: string; model: string; inputTokens: number; outputTokens: number;}
 export class AgentError extends Error { constructor(message: string, readonly status: number, readonly code: string) { super(message); } }
-export type AgentRunner = (args: {system?: string; prompt: string; model?: string; timeoutMs: number}) => Promise<AgentResult>;
+/** research: web lookup only (Claude WebSearch + WebFetch; no file, shell or MCP tools). */
+export type AgentRunner = (args: {system?: string; prompt: string; model?: string; timeoutMs: number; research?: boolean}) => Promise<AgentResult>;
 
 const DEFAULT_SYSTEM = 'You are a plain text-generation backend called by another program. Follow the instructions in the messages exactly and output only the requested answer, with no preamble.';
 const estimate = (s: string) => Math.ceil(s.length / 4);
@@ -42,9 +43,12 @@ function run(bin: string, args: string[], input: string, timeoutMs: number): Pro
 }
 
 export function claudeRunner(bin: string): AgentRunner {
-  return async ({system, prompt, model, timeoutMs}) => {
-    const args = ['-p', '--setting-sources', 'project', '--tools', '', '--strict-mcp-config', '--no-session-persistence',
-      '--output-format', 'json', '--system-prompt', system?.trim() || DEFAULT_SYSTEM, ...(model ? ['--model', model] : [])];
+  return async ({system, prompt, model, timeoutMs, research}) => {
+    // Research mode may search and fetch web pages, nothing else; it cites the URLs it used.
+    const tools = research ? ['--tools', 'WebSearch,WebFetch', '--allowedTools', 'WebSearch', 'WebFetch'] : ['--tools', ''];
+    const sys = (system?.trim() || DEFAULT_SYSTEM) + (research ? '\n\nUse web search and page fetches to ground every factual claim. End with a "Sources:" list of the URLs you actually used.' : '');
+    const args = ['-p', '--setting-sources', 'project', ...tools, '--strict-mcp-config', '--no-session-persistence',
+      '--output-format', 'json', '--system-prompt', sys, ...(model ? ['--model', model] : [])];
     const r = await run(bin, args, prompt, timeoutMs);
     if (r.timedOut) throw new AgentError('Claude did not answer in time', 504, 'timeout');
     let j: any;
@@ -90,7 +94,9 @@ export function flatten(messages: ChatMessage[]): {system?: string; prompt: stri
   if (rest.length === 1 && rest[0].role === 'user') return {system, prompt: text(rest[0].content)};
   return {system, prompt: rest.map(m => `${m.role === 'assistant' ? 'Assistant' : 'User'}:\n${text(m.content)}`).join('\n\n') + '\n\nAssistant:'};
 }
-export function pickAgent(model: string): {agent: 'claude' | 'codex'; model?: string} {
+export function pickAgent(model: string): {agent: 'claude' | 'codex'; model?: string; research?: boolean} {
+  const r = /^claude[:-]research(?::(.+))?$/i.exec(model.trim());
+  if (r) return {agent: 'claude', model: r[1], research: true};
   const m = /^(claude|codex)(?::(.+))?$/i.exec(model.trim());
   if (m) return {agent: m[1].toLowerCase() as 'claude' | 'codex', model: m[2]};
   if (/^claude-/i.test(model)) return {agent: 'claude', model};
@@ -127,7 +133,7 @@ export function createGateway(o: GatewayOptions): Server {
     try {
       if (!authorized(req)) throw new AgentError('Missing or wrong bearer token', 401, 'invalid_api_key');
       if (req.method === 'GET' && path.endsWith('/models')) {
-        return send(res, 200, {object: 'list', data: ['claude', 'codex'].map(id => ({id, object: 'model', owned_by: 'agent-gateway'}))});
+        return send(res, 200, {object: 'list', data: ['claude', 'claude:research', 'codex'].map(id => ({id, object: 'model', owned_by: 'agent-gateway'}))});
       }
       if (req.method !== 'POST' || !path.endsWith('/chat/completions')) throw new AgentError('Not found', 404, 'not_found');
       let raw = '';
@@ -141,7 +147,7 @@ export function createGateway(o: GatewayOptions): Server {
       const json = body.response_format?.type === 'json_object' || body.response_format?.type === 'json_schema';
       const system = json ? `${flat.system ?? DEFAULT_SYSTEM}\n\nRespond with one valid JSON value only: no prose, no markdown code fences.` : flat.system;
       const started = Date.now();
-      const result = await limits[pick.agent].run(() => o.runners[pick.agent]({system, prompt: flat.prompt, model: pick.model, timeoutMs: o.timeoutMs ?? 300_000}));
+      const result = await limits[pick.agent].run(() => o.runners[pick.agent]({system, prompt: flat.prompt, model: pick.model, research: pick.research, timeoutMs: o.timeoutMs ?? 300_000}));
       if (json) result.text = unfence(result.text);
       log(`[agent-gateway] ${pick.agent}${pick.model ? ':' + pick.model : ''} ok ${Date.now() - started}ms in=${result.inputTokens} out=${result.outputTokens} (ran ${result.model})`);
       // Echo the requested alias so callers can price/cache by the name they asked for.

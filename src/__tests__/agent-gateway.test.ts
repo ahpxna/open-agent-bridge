@@ -32,7 +32,7 @@ it('answers like an OpenAI chat completion, never logging prompts',async()=>{
   expect(j.choices[0].message).toEqual({role:'assistant',content:'sys=S|prompt=secret resume text|model=claude-opus-5-5'});
   expect(j.usage).toEqual({prompt_tokens:3,completion_tokens:4,total_tokens:7});
   expect(g.logs.join('\n')).not.toContain('secret resume text');
-  const m=await (await fetch(g.url+'/models')).json() as any;expect(m.data.map((d:any)=>d.id)).toEqual(['claude','codex']);
+  const m=await (await fetch(g.url+'/models')).json() as any;expect(m.data.map((d:any)=>d.id)).toEqual(['claude','claude:research','codex']);
   const bad=await g.post({model:'gpt-4o',messages:[{role:'user',content:'x'}]});expect(bad.status).toBe(400);
   const stream=await (await g.post({model:'codex',stream:true,messages:[{role:'user',content:'x'}]})).text();
   expect(stream).toContain('chat.completion.chunk');expect(stream.trim().endsWith('data: [DONE]')).toBe(true);
@@ -68,4 +68,14 @@ it('echoes the requested model alias and returns bare JSON in JSON mode',async()
   expect(seenSystem).toMatch(/valid JSON value only/);
   const plain=await (await g.post({model:'codex',messages:[{role:'user',content:'x'}]})).json() as any;
   expect(plain.choices[0].message.content).toBe('```json\n{"ok":true}\n```');   // untouched outside JSON mode
+});
+it('research mode: Claude may only search and fetch the web, and cites sources',async()=>{
+  expect(pickAgent('claude:research')).toEqual({agent:'claude',model:undefined,research:true});
+  expect(pickAgent('claude-research:claude-opus-5-5')).toEqual({agent:'claude',model:'claude-opus-5-5',research:true});
+  const d=mkdtempSync(join(tmpdir(),'gwr-'));clean.push(()=>rmSync(d,{recursive:true,force:true}));
+  const bin=join(d,'claude');writeFileSync(bin,`#!/bin/sh\necho "$@" > "${d}/args"\ncat >/dev/null\necho '{"is_error":false,"result":"R","usage":{"input_tokens":1,"output_tokens":1}}'\n`);chmodSync(bin,0o755);
+  await claudeRunner(bin)({prompt:'p',timeoutMs:5000,research:true});
+  const args=readFileSync(join(d,'args'),'utf8');
+  expect(args).toContain('--tools WebSearch,WebFetch --allowedTools WebSearch WebFetch --strict-mcp-config');
+  expect(args).toMatch(/Sources:/);
 });
