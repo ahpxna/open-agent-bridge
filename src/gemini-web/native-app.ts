@@ -134,11 +134,14 @@ export async function readJobLog(driver: GeminiDriver, target: NativeTarget, job
  * the app accepts it. Same checks as delivery (unique title, folder chip, no draft).
  * Returns 'sent' only when the text is visible in the transcript afterwards.
  */
+/** The user asked that every message to Gemini names its skill so the app runs the Argon Worker skill. */
+export const SKILL_TAG = '@argon-worker';
+const OURS = /^(@argon-worker\s+)?\[OAB job /;
 export async function sendClarification(driver: GeminiDriver, target: NativeTarget, jobId: string, author: string, text: string,
   opts: {settleMs?: number; confirmMs?: number} = {}): Promise<{state: 'sent' | 'retry' | 'failed'; detail?: string}> {
   const settle = opts.settleMs ?? 1200, confirm = opts.confirmMs ?? 15000;
   const previous = await driver.frontApp();
-  const message = `[OAB job ${jobId} · clarification from ${author}] ${text.replace(/\s+/g, ' ').trim()}`;
+  const message = `${SKILL_TAG} [OAB job ${jobId} · clarification from ${author}] ${text.replace(/\s+/g, ' ').trim()}`;
   let pressed = false;
   try {
     let nodes = await selectChat(driver, target, settle);
@@ -266,7 +269,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
       const ids = [...draft.matchAll(/argon-[0-9a-f]{16,}/g)].map(m => m[0]);
       // Ours if it names a job that is over, or this queued job itself (an earlier attempt
       // that was never sent).
-      const over = draft.startsWith('[OAB job ') &&
+      const over = OURS.test(draft) &&
         ids.some(id => id === job.id || ['blocked', 'completed', 'cancelled'].includes(store.get(id)?.state ?? ''));
       if (!over || !driver.clear) throw new NativeDeliveryError('The prompt box has an unsent draft; not overwriting it', false);
       await driver.clear(seen.composer.path, 'AXTextArea');
@@ -282,11 +285,12 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
     store.checkpointNative(job.id, token, 'submitting', target.title, target.folder, 'task', 'argon', 'not-exposed', 'not-exposed');
     const grant = store.workerGrant(job.id, token);
     const marker = `[OAB job ${job.id}]`;
+    const handoff = `${SKILL_TAG} ${grant.prompt}`;
     if(job.message.meta?.workflow==='gateway-answer'&&!driver.setText)throw new NativeDeliveryError('Answer delivery requires whole-text Accessibility input', true);
-    const typed = driver.setText ? await driver.setText(seen.composer.path, 'AXTextArea', grant.prompt)
-      : await driver.type(seen.composer.path, 'AXTextArea', grant.prompt);
+    const typed = driver.setText ? await driver.setText(seen.composer.path, 'AXTextArea', handoff)
+      : await driver.type(seen.composer.path, 'AXTextArea', handoff);
     // Exact check of what the box now holds (driver returns up to the first 400 characters).
-    if (!grant.prompt.startsWith(typed) || typed.length < Math.min(grant.prompt.length, 300)) {
+    if (!handoff.startsWith(typed) || typed.length < Math.min(handoff.length, 300)) {
       if (driver.clear) await driver.clear(seen.composer.path, 'AXTextArea').catch(() => undefined);
       throw new NativeDeliveryError('Prompt box did not take the exact handoff text (cleared it; nothing was sent)', false);
     }
@@ -295,7 +299,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
     if(job.message.meta?.workflow==='gateway-answer'){
       const active=store.get(job.id);
       if(active?.state!=='submitting'||active.token!==token||(active.message.expiresAt??0)<=Date.now()){
-        if(driver.clear&&observe(nodes).composer?.value===grant.prompt)await driver.clear(seen.composer.path,'AXTextArea').catch(()=>undefined);
+        if(driver.clear&&observe(nodes).composer?.value===handoff)await driver.clear(seen.composer.path,'AXTextArea').catch(()=>undefined);
         return {state:'blocked',detail:'Gateway request ended before Send'};
       }
     }

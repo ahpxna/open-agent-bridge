@@ -35,6 +35,12 @@ files). When reporting work, name the changed files, who changed them, and how t
 `python3 ~/AgentBridge/source/scripts/edit-ledger.py list --path <file>` then
 `... rollback <id>` (dry run) / `--yes`. Do not write change notes into source files.
 
+## Always invoke Gemini's skill with "@argon-worker" (user requirement, 2026-10-19)
+Every message that goes to Gemini, in every Gemini chat, starts with `@argon-worker` so
+the Gemini app runs its Argon Worker skill. This covers bridge handoffs,
+clarifications, and anything an agent or the user drafts for Gemini. The bridge relay
+adds it automatically to the job handoffs and clarifications it types.
+
 ## Report progress to the user's tracker chat (user requirement, 2026-10-19)
 The user follows ALL projects through one Codex chat, "Theo dõi tiến độ tổng thể"
 (Codex thread 01a15485-e8fb-79f2-944e-ff9d49d36b13, folder

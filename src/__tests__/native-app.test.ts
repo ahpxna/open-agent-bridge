@@ -89,7 +89,7 @@ it('types the job-scoped handoff into the exact chat, sends it once and confirms
   const r=await deliverNative(s,job,target,driver,fast);
   expect(r.state).toBe('submitted');expect(s.get(job.id)!.state).toBe('submitted');
   expect(ui.selected).toBe('Existing project');expect(ui.transcript).toHaveLength(1);
-  expect(ui.transcript[0]).toContain(`[OAB job ${job.id}]`);expect(ui.transcript[0]).toContain('argon_worker_context');
+  expect(ui.transcript[0].startsWith(`@argon-worker [OAB job ${job.id}]`)).toBe(true);expect(ui.transcript[0]).toContain('argon_worker_context');
   expect(ui.typed).not.toContain(s.get(job.id)!.token);  // controller lease never reaches Gemini
   expect(ui.restored).toBe('/Applications/Google Chrome.app');
 });
@@ -190,7 +190,7 @@ it('clarifications: only for a running native job; typed into the exact chat wit
   expect(s.pendingClarifications().map(x=>x.id)).toEqual([c.id]);
   const r=await sendClarification(g.driver,target,job.id,'Codex','Do not edit files directly; only read scripts/build_release.py',fast);
   expect(r.state).toBe('sent');
-  expect(g.ui.transcript.at(-1)).toBe(`[OAB job ${job.id} · clarification from Codex] Do not edit files directly; only read scripts/build_release.py`);
+  expect(g.ui.transcript.at(-1)).toBe(`@argon-worker [OAB job ${job.id} · clarification from Codex] Do not edit files directly; only read scripts/build_release.py`);
   s.markClarification(c.id,'sent');expect(s.pendingClarifications()).toHaveLength(0);
   expect(s.oversight(job.id).clarifications).toHaveLength(1);
 });
@@ -224,7 +224,7 @@ it('after a user Stop: clears only its own stale handoff draft, ignores the Expa
   const p=n.create(claude,codex.sessionContext!.sessionId,'again',{objective:'Again',acceptance:['z'],constraints:[],paths:['code.txt']});
   n.confirm(p.id,claude,p.hash);n.confirm(p.id,codex,p.hash);
   const next=s.get((await jobs.submit('again','Retry',undefined,p.id) as any).id)!;
-  g.ui.composer=`[OAB job ${job.id}] Use the connected Argon Worker local MCP.`;     // Gemini restored the old prompt
+  g.ui.composer=`@argon-worker [OAB job ${job.id}] Use the connected Argon Worker local MCP.`;     // Gemini restored the old prompt
   const tree=g.driver.tree;g.driver.tree=async()=>{const t=await tree();return g.ui.composer?[...t,
     {path:'0/0/0/2/7',role:'AXButton',desc:'Expand text',id:'expand_button'},{path:'0/0/0/2/8',role:'AXButton',desc:'Submit',id:'send_button'}]:t;};
   g.driver.clear=async()=>{g.ui.composer='';};
