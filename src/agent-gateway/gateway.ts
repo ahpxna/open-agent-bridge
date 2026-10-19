@@ -4,7 +4,7 @@ import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID, timingSafeEqual} from 'node:crypto';
-import {RepoSessions} from './repo-sessions.js';
+import {RepoSessions, contextTokens} from './repo-sessions.js';
 
 /**
  * Agent gateway: a local OpenAI-compatible endpoint (/v1/chat/completions, /v1/models)
@@ -73,12 +73,15 @@ export function claudeRunner(bin: string): AgentRunner {
  * enforced by the CLI: only Read/Grep/Glob exist (no Edit, Write or Bash, so no commits
  * or pushes), no MCP servers, no user hooks or plugins.
  */
-export function claudeRepoRunner(bin: string, sessions: RepoSessions): AgentRunner {
+export function claudeRepoRunner(bin: string, sessions: RepoSessions, maxContextTokens = 150_000): AgentRunner {
   return async ({system, prompt, model, timeoutMs, folder}) => {
     if (!folder) throw new AgentError('claude:repo needs "target": {"folder": "/abs/path"} (or the folder in "user")', 400, 'target_required');
     if (!existsSync(folder)) throw new AgentError(`Folder not found: ${folder}`, 404, 'folder_not_found');
     let s;
     try { s = sessions.resolve(folder); } catch (e) { throw new AgentError((e as Error).message, 404, 'no_session'); }
+    // A fork re-reads the whole chat. Refuse long chats so one review cannot burn the plan.
+    const ctx = contextTokens(s.path);
+    if (ctx > maxContextTokens) throw new AgentError(`The repo chat ${s.sessionId} holds ~${ctx} tokens (limit ${maxContextTokens}); forking it would read all of them. Use the pinned-checkout path or a shorter chat.`, 413, 'context_too_large');
     const note = "READ-ONLY review requested by the user's AppOS pipeline. Only Read, Grep and Glob are available; do not attempt edits, commands, commits or pushes. Answer the request below directly.";
     const args = ['-p', '--resume', s.sessionId, '--fork-session', '--no-session-persistence', '--setting-sources', 'project',
       '--tools', 'Read,Grep,Glob', '--allowedTools', 'Read', 'Grep', 'Glob', '--strict-mcp-config', '--output-format', 'json',

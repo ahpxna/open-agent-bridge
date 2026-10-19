@@ -62,3 +62,12 @@ it('gateway: claude:repo takes target.folder, returns the session, lists repos; 
   const g=await fetch(url+'/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'gemini',messages:[{role:'user',content:'x'}]})});
   expect(g.status).toBe(404);
 });
+it('refuses to fork a long chat (cost guard) with 413 and never runs the CLI',async()=>{
+  const {contextTokens}=await import('../agent-gateway/repo-sessions.js');
+  const w=world();w.session(w.repo,'55555555-5555-4555-8555-555555555555',5);
+  const dir=join(w.home,'.claude','projects',w.repo.replace(/[^a-zA-Z0-9]/g,'-'));
+  writeFileSync(join(dir,'55555555-5555-4555-8555-555555555555.jsonl'),JSON.stringify({type:'user',cwd:w.repo})+'\n'+JSON.stringify({type:'assistant',message:{usage:{input_tokens:12,cache_read_input_tokens:900000,cache_creation_input_tokens:3000,output_tokens:40}}})+'\n');
+  expect(contextTokens(join(dir,'55555555-5555-4555-8555-555555555555.jsonl'))).toBe(903012);
+  await expect(claudeRepoRunner(w.bin,new RepoSessions(w.home,w.pins))({prompt:'x',timeoutMs:5000,folder:w.repo})).rejects.toMatchObject({status:413,code:'context_too_large'});
+  expect(existsSync(join(w.d,'args'))).toBe(false);   // the CLI was never started
+});

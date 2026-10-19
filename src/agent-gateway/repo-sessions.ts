@@ -10,12 +10,30 @@ import {repositoryRoot} from '../gemini-web/session-router.js';
  * ~/.claude/projects/<escaped folder>/<session id>.jsonl (each line records its cwd).
  * The first use per repo PINS the most recently active session; later uses keep it.
  */
-export interface RepoSession {sessionId: string; cwd: string; lastActivity: number;}
+export interface RepoSession {sessionId: string; cwd: string; lastActivity: number; path: string;}
 export interface RepoInfo {folder: string; remotes: string[]; sessions: number; lastActivity: string; pinnedSession?: string;}
 
 const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
 const repoOf = (cwd: string) => (existsSync(cwd) ? repositoryRoot(cwd) : undefined) ?? real(cwd);
 
+/** Context size of a chat: the last recorded turn's input + cache tokens (reads only the
+ * tail of the transcript). Forking a chat re-reads this much on every call. */
+export function contextTokens(path: string): number {
+  const size = statSync(path).size, len = Math.min(size, 1024 * 1024), fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, size - len);
+    const lines = buf.toString('utf8').split('\n').reverse();
+    for (const line of lines) {
+      const m = /"usage":\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/.exec(line);
+      if (!m) continue;
+      const n = (k: string) => Number(new RegExp(`"${k}":(\\d+)`).exec(m[1])?.[1] ?? 0);
+      const total = n('input_tokens') + n('cache_read_input_tokens') + n('cache_creation_input_tokens');
+      if (total > 0) return total;
+    }
+  } finally { closeSync(fd); }
+  return Math.ceil(size / 4);   // no usage recorded: rough size-based estimate
+}
 /** First recorded cwd in a transcript (reads only the head of the file). */
 function transcriptCwd(path: string): string | undefined {
   const fd = openSync(path, 'r');
@@ -49,7 +67,7 @@ export class RepoSessions {
         if (!cwd || !existsSync(cwd)) continue;
         const repo = repoOf(cwd);
         const list = out.get(repo) ?? [];
-        list.push({sessionId: basename(f, '.jsonl'), cwd, lastActivity: statSync(path).mtimeMs});
+        list.push({sessionId: basename(f, '.jsonl'), cwd, lastActivity: statSync(path).mtimeMs, path});
         out.set(repo, list);
       }
     }
