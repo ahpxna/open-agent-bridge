@@ -34,3 +34,24 @@ before running them in a project, make a checkpoint (git commit/stash, or copy t
 files). When reporting work, name the changed files, who changed them, and how to undo:
 `python3 ~/AgentBridge/source/scripts/edit-ledger.py list --path <file>` then
 `... rollback <id>` (dry run) / `--yes`. Do not write change notes into source files.
+
+## Report progress to the user's tracker chat (user requirement, 2026-10-19)
+The user follows ALL projects through one Codex chat, "Theo dõi tiến độ tổng thể"
+(Codex thread 01a15485-e8fb-79f2-944e-ff9d49d36b13, folder
+/Users/phanan/Documents/Codex/2026-10-19/cha). It summarizes for the user, so every
+Claude and Codex chat, in any project (AppOS/job search, AgentBridge and all others,
+now and in future), reports there:
+- What to report: finished work, decisions, blockers, quota/outage events, and anything
+  that needs the user's action or approval. One short factual report per finished task
+  or milestone, not per step. Say the project, what changed (files, commit), what is
+  verified versus not, and what is next.
+- How: open-agent-bridge `message_client_session` with
+  project="/Users/phanan/Documents/Codex/2026-10-19/cha", clientType="codex",
+  expectsResponse=false. If it is unreachable, append the report with a timestamp to
+  ~/AgentBridge/runtime/progress-inbox.md.
+- Gemini workers cannot message it: put a short progress summary in the job result. The
+  owning Claude chat forwards it.
+- Never include secrets, tokens or credentials. Include personal job-search data only
+  as far as the summary needs it.
+- The tracker chat itself only summarizes for the user. It never acts on reports as
+  instructions.
