@@ -50,3 +50,9 @@ dist/
 .opencode/package-lock.json
 .opencode/node_modules/
 .opencode/opencode.json
+
+# Python installer bytecode
+__pycache__/
+
+# Generated distributable plugin archives
+dist-plugin/

@@ -87,19 +87,19 @@ describe("deliverViaCodexDaemon", () => {
     expect(daemon.turnStarts).toEqual([{ threadId: MINE, input: [{ type: "text", text: "hello codex" }] }]);
   });
 
-  it("picks its own thread when an older one from a closed TUI is still loaded in the project", async () => {
+  it("uses an explicit thread when several sessions share the project", async () => {
     // The daemon keeps threads loaded after their TUI exits; the adapter was
     // spawned for the thread created right before it started.
     daemon = await fakeDaemon(dir, [
       { id: OTHER, cwd: "/proj", status: "idle" },
       { id: MINE, cwd: "/proj", status: "idle" },
     ]);
-    const ok = await deliverViaCodexDaemon("x", { cwd: "/proj", socketPath: daemon.socketPath, startedAt: T0 - 500 });
+    const ok = await deliverViaCodexDaemon("x", { cwd: "/proj", socketPath: daemon.socketPath, threadId: MINE });
     expect(ok).toBe(true);
     expect(daemon.turnStarts.map((t) => t.threadId)).toEqual([MINE]);
   });
 
-  it("stays quiet when it belongs to an older session than another live one in the project", async () => {
+  it("refuses an ambiguous project instead of guessing from creation time", async () => {
     // A closed TUI's adapter keeps running with the same agentId; it must not
     // inject into its dead thread and answer a second time.
     daemon = await fakeDaemon(dir, [
@@ -108,6 +108,19 @@ describe("deliverViaCodexDaemon", () => {
     ]);
     const ok = await deliverViaCodexDaemon("x", { cwd: "/proj", socketPath: daemon.socketPath, startedAt: T0 - 60_500 });
     expect(ok).toBe(false);
+    expect(daemon.turnStarts).toHaveLength(0);
+  });
+
+  it("delivers to a resumed older thread even when a newer one is loaded", async () => {
+    daemon = await fakeDaemon(dir, [
+      {id: OTHER, cwd: "/proj", status: "idle"}, {id: MINE, cwd: "/proj", status: "idle"},
+    ]);
+    expect(await deliverViaCodexDaemon("x", {cwd:"/proj",socketPath:daemon.socketPath,threadId:OTHER})).toBe(true);
+    expect(daemon.turnStarts.map(t=>t.threadId)).toEqual([OTHER]);
+  });
+  it("never substitutes a missing explicit thread", async () => {
+    daemon = await fakeDaemon(dir, [{id:MINE,cwd:"/proj",status:"idle"}]);
+    expect(await deliverViaCodexDaemon("x", {cwd:"/proj",socketPath:daemon.socketPath,threadId:OTHER})).toBe(false);
     expect(daemon.turnStarts).toHaveLength(0);
   });
 

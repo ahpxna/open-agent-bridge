@@ -36,6 +36,8 @@ interface ThreadSummary {
 export interface CodexDaemonOptions {
   /** Project directory; the target is a loaded thread whose cwd matches it. */
   cwd: string;
+  /** Exact existing thread. With no binding, only an unambiguous single candidate is accepted. */
+  threadId?: string;
   socketPath?: string | null;
   /** How long to wait for a busy thread to go idle before giving up. */
   idleWaitMs?: number;
@@ -43,11 +45,6 @@ export interface CodexDaemonOptions {
   discoveryTimeoutMs?: number;
   /** When this adapter process started (ms epoch). Default: from process.uptime(). */
   startedAt?: number;
-}
-
-/** Thread ids are UUIDv7: the first 48 bits are the creation time in ms. */
-function uuidV7Time(id: string): number {
-  return Number.parseInt(id.replace(/-/g, "").slice(0, 12), 16);
 }
 
 /**
@@ -151,21 +148,14 @@ export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptio
         for (const id of loaded) {
           const read = (await call("thread/read", { threadId: id })).result;
           const thread = (read?.thread ?? read) as ThreadSummary | undefined;
-          if (thread?.cwd === options.cwd) candidates.push({ ...thread, id });
+          if (thread?.cwd === options.cwd && thread.id === id) candidates.push({ ...thread, id });
         }
-        // The daemon keeps threads loaded after their TUI closes, so the cwd alone
-        // is ambiguous. It starts one MCP adapter per thread right as the thread is
-        // created, so ours is the one born closest to this process.
-        // ponytail: a resumed old thread spawns a fresh adapter but keeps its old
-        // id; that only misroutes when another thread is live in the same project.
-        const startedAt = options.startedAt ?? Date.now() - process.uptime() * 1000;
-        const thread = candidates.sort(
-          (a, b) => Math.abs(uuidV7Time(a.id) - startedAt) - Math.abs(uuidV7Time(b.id) - startedAt),
-        )[0];
+        // Creation-time guessing can send a resumed chat's work to a different chat.
+        // Never substitute another target when an explicit thread isn't loaded.
+        const thread = options.threadId
+          ? candidates.find(candidate => candidate.id === options.threadId)
+          : candidates.length === 1 ? candidates[0] : undefined;
         if (!thread) return done(false);
-        // Adapters of closed TUIs stay alive with the same agentId and would each
-        // answer from their dead thread. Only the newest session delivers.
-        if (candidates.some((c) => uuidV7Time(c.id) > uuidV7Time(thread.id))) return done(false);
         threadId = thread.id;
         if ((statusOf.get(thread.id) ?? thread.status?.type) === "idle") await startTurn();
       } catch {

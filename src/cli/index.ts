@@ -24,6 +24,8 @@ import { registerOpenCodeCommand } from "./commands/opencode.js";
 import { registerPiCommand } from "./commands/pi.js";
 import { registerPromptCommand } from "./commands/prompt.js";
 
+import { registerGeminiWebCommand } from "./commands/gemini-web.js";
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function readVersion(): string {
@@ -66,5 +68,7 @@ registerAntigravityCommand(program);
 registerOpenCodeCommand(program);
 registerPiCommand(program);
 registerPromptCommand(program);
+
+registerGeminiWebCommand(program);
 
 program.parse(process.argv);

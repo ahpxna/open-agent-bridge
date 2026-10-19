@@ -18,21 +18,12 @@ export class AgentStore {
     for (const [existingId, existing] of this.agents.entries()) {
       if (existingId === registration.agentId) continue;
 
-      const sameClientSession =
-        registration.entryType === "client" &&
-        existing.entryType === "client" &&
-        existing.projectPath === registration.projectPath &&
-        existing.clientInfo?.clientName === registration.clientInfo?.clientName &&
-        // Different `--identity` namespaces in the same project are distinct
-        // sessions and must coexist, not evict each other.
-        (existing.identity ?? "global") === (registration.identity ?? "global");
-
       const sameProjectAgent =
         (registration.entryType ?? "agent") === "agent" &&
         (existing.entryType ?? "agent") === "agent" &&
         existing.projectPath === registration.projectPath;
 
-      if (sameClientSession || sameProjectAgent) {
+      if (sameProjectAgent) {
         toRemove.push(existingId);
       }
     }

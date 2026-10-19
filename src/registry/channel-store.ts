@@ -14,7 +14,7 @@ function defaultDbPath(): string {
   // Per-user, NOT process.cwd(): the registry is one shared daemon, and a
   // cwd-relative DB lands inside whatever project it happened to start from —
   // which then gets deleted under it (SQLITE_READONLY_DBMOVED, sends 500).
-  return resolve(homedir(), ".open-agent-bridge", "registry.sqlite");
+  return resolve(homedir(), "AgentBridge", "runtime", "registry", "registry.sqlite");
 }
 
 export class ChannelStore {

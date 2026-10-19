@@ -30,3 +30,8 @@ describe("buildStableClientAgentId", () => {
     expect(buildStableClientAgentId("codex-cli", "/w/a", "global")).toMatch(/^client-codex-cli-[0-9a-f]{12}$/);
   });
 });
+
+ it("keeps explicit chat identities separate within one project and namespace",()=>{
+  expect(buildStableClientAgentId("codex-cli","/p","global","old-chat")).not.toBe(buildStableClientAgentId("codex-cli","/p","global","new-chat"));
+  expect(buildStableClientAgentId("codex-cli","/p","global","old-chat")).toBe(buildStableClientAgentId("codex-cli","/p","global","old-chat"));
+ });

@@ -1,5 +1,7 @@
 // open-agent-bridge mcp — MCP adapter for Claude Code, Codex, Antigravity CLI
 import { resolve } from "node:path";
+import {homedir} from 'node:os';
+import {startGeminiWorker} from '../../mcp/gemini-worker.js';
 import type { Command } from "commander";
 import chalk from "chalk";
 import { McpAgentBridge } from "../../mcp/adapter.js";
@@ -13,6 +15,9 @@ import {
 
 export function registerMcpCommand(program: Command): void {
   const mcp = program.command("mcp").description("MCP adapter — connect open-agent-bridge to Claude Code, Codex, or Antigravity CLI");
+  mcp.command('gemini-worker').description('Worker-only local stdio MCP for the existing Gemini Mac Task chats; no automatic chat wakeup')
+    .option('--state <path>','Existing bridge queue',resolve(homedir(),'AgentBridge/runtime/gemini-web.sqlite'))
+    .action(async o=>startGeminiWorker(resolve(o.state)));
 
   // ── mcp start ─────────────────────────────────────────────────────────────
   mcp

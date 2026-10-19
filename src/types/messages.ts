@@ -2,6 +2,8 @@
 import type { AgentCard } from "./a2a.js";
 
 export interface AgentRegistration {
+  /** Exact owning chat, supplied by its child process; never guessed from project name. */
+  sessionContext?: import('../gemini-web/session-router.js').SessionContext;
   agentId: string;
   name: string;
   url: string;

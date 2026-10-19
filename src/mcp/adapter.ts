@@ -19,10 +19,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createHash } from "node:crypto";
+import { sessionContext, localThreads } from '../gemini-web/session-router.js';
 import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { z } from "zod";
+import { registerArgonTools } from './argon-tools.js';
 import { detectProjectType } from "../agent/project-detector.js";
 import { RegistryClient } from "../client/registry-client.js";
 import { ChannelTransport } from "../client/channel-transport.js";
@@ -94,9 +96,10 @@ export function buildStableClientAgentId(
   clientName: string,
   projectPath: string,
   identity = "global",
+  sessionId?: string,
 ): string {
   const digest = createHash("sha1")
-    .update(`${clientName}\n${projectPath}\n${identity}`)
+    .update(`${clientName}\n${projectPath}\n${identity}${sessionId ? `\n${sessionId}` : ""}`)
     .digest("hex")
     .slice(0, 12);
   return `client-${clientName}-${digest}`;
@@ -389,6 +392,44 @@ export class McpAgentBridge {
    *  those rewritten messages as locally addressable so they surface in
    *  `channel_inbox(pendingOnly=true)`. Refreshed on every registry sync. */
   private siblingBridgeAgentIds: Set<string> = new Set();
+  private clientRegistration?: AgentRegistration;
+  private requestBinding?: Promise<void>;
+
+  private async bindRequestSession(meta: Record<string, unknown> | undefined): Promise<void> {
+    if(this.clientProfile.id==='claude'){
+      const exact=sessionContext(process.env,'claude');
+      const old=this.clientRegistration;
+      if(exact&&old&&!old.sessionContext){
+        const agentId=buildStableClientAgentId(old.clientInfo!.clientName,old.projectPath,old.identity,exact.sessionId);
+        const updated={...old,agentId,sessionContext:exact};
+        await this.channelRuntime.deactivateClient();this.clientAgentId=agentId;this.clientRegistration=updated;
+        await this.channelRuntime.activateClient(updated);
+      }
+      return;
+    }
+    if (this.clientProfile.id !== 'codex') return;
+    const id = meta?.threadId;
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return;
+    if (this.requestBinding) await this.requestBinding;
+    for(let attempt=0;!this.clientRegistration&&attempt<100;attempt++)await new Promise(resolve=>setTimeout(resolve,20));
+    const old=this.clientRegistration;
+    if (!old) throw Error('Client initialization is not ready; retry this tool call');
+    if (old.sessionContext) {
+      if (old.sessionContext.sessionId !== id) throw Error('MCP connection changed owning thread; reconnect instead of mixing chat context');
+      return;
+    }
+    this.requestBinding=(async()=>{
+      const thread=await localThreads(process.env.OAB_CODEX_BINARY??'codex').read(id);
+      if(thread.id!==id)throw Error('Codex returned a different thread');
+      const agentId=buildStableClientAgentId(old.clientInfo!.clientName,thread.cwd,old.identity,id);
+      const updated={...old,agentId,projectPath:thread.cwd,projectName:basename(thread.cwd),sessionContext:{provider:'codex' as const,sessionId:id}};
+      await this.channelRuntime.deactivateClient();
+      this.clientAgentId=agentId;this.resolvedProjectPath=thread.cwd;this.clientRegistration=updated;
+      await this.channelRuntime.activateClient(updated);
+      await this.syncRegistryToLocalStore();
+    })();
+    try{await this.requestBinding;}finally{this.requestBinding=undefined;}
+  }
   /** The project path actually registered with the registry. Initialized to
    *  the constructor default (cwd) and replaced in `setupClientDetection` once
    *  the MCP roots protocol resolves the real path. Used to look up sibling
@@ -429,6 +470,7 @@ export class McpAgentBridge {
         capabilities: { experimental: { "claude/channel": {} } },
         instructions:
           "open-agent-bridge — multi-agent communication hub.\n\n" +
+          "User-configured workflow: preserve exact existing Claude–Codex imported chat pairs and project context. astra-audit is a per-source-session router, never one shared chat. Native Gemini app Task is primary, with an explicitly bound existing title/folder/account per project. For every project work request attempt suitable Gemini delegation via argon-workflow, inspect argon_project, and let Claude create argon_plan objective/criteria/scope; both the existing Claude and paired Codex confirm its hash. Claude then uses argon_submit with planId. Results enter argon_change: only paired Codex audits, Claude separately approves then applies. Source/candidate changes invalidate approval. Both receive durable notifications. Use approved native Computer Use for native jobs after claiming the shared lease; if unavailable block, never pretend MCP itself controls the app. Explicit legacyWeb keeps the previous browser path; no automatic fallback. Reuse history plus relevant deltas, do not reread all code by default. No per-job chats, recursive worker delegation or Stop review loops. Do not spawn native subagents without fetch. Direct Gemini/manual writes outside the bridge cannot be intercepted by this plugin. Use argon_availability for observed outages/cooldowns. Gemini quota exhaustion authorizes Claude local work; Codex exhaustion authorizes labelled Claude self-review and continuation. No fabricated independent audit; no repeated calls before reset.\n\n" +
           "Tools:\n" +
           "  • agent_bridge_guide(topic='all') — usage guide for setup, sending, replies, ACK states, and troubleshooting.\n" +
           "  • list_agents(includeClients=true) — discover peers; client-session rows include a peer-type label " +
@@ -644,13 +686,17 @@ export class McpAgentBridge {
     // broadcast, so a passive mirror stays passive.
     const ownedBySiblingBridge =
       isPassiveInnerClientMirror || (!channelMessage.toAgentId && this.siblingBridgeAgentIds.size > 0);
+    if (this.clientProfile.id === "codex" && process.env.OAB_SESSION_ROUTER === '1') {
+      // Persistent per-chat dispatcher owns queue delivery (also while this MCP disconnects).
+      return;
+    }
     if (this.clientProfile.id === "codex" && !ownedBySiblingBridge && codexDaemonSocketPath()) {
       injectTurn(
         (prompt) => {
           // One at a time: two messages waiting on the same busy thread would
           // both see it go idle and race for the same turn.
           const delivery = this.codexDeliveries.then(() =>
-            deliverViaCodexDaemon(prompt, { cwd: this.resolvedProjectPath }),
+            deliverViaCodexDaemon(prompt, { cwd: this.resolvedProjectPath, threadId: process.env.CODEX_THREAD_ID ?? process.env.AGENT_BRIDGE_CODEX_THREAD_ID }),
           );
           this.codexDeliveries = delivery;
           return delivery;
@@ -825,6 +871,8 @@ export class McpAgentBridge {
       for (const e of all) {
         if (e.entryType !== "client") continue;
         if (e.projectPath !== projectPath) continue;
+        const ownSession=sessionContext()?.sessionId;
+        if (ownSession && e.sessionContext?.sessionId !== ownSession) continue;
         if (e.agentId === this.clientAgentId) continue; // exclude self
         const cv = e.clientInfo?.clientVersion ?? "";
         if (cv === "app-server-bridge" || cv === "acp-bridge" || cv === "opencode-plugin-bridge") {
@@ -1076,9 +1124,11 @@ export class McpAgentBridge {
           entryType: "client" as const,
           identity: this.options.identity,
           clientInfo: { clientName, clientVersion: version },
+          sessionContext: sessionContext(process.env,this.clientProfile.id==='claude'?'claude':'codex'),
         };
 
         await this.channelRuntime.activateClient(registration);
+        this.clientRegistration=registration;
         await this.syncRegistryToLocalStore();
         this.drainPendingPreInitMessages();
         console.error(`[MCP] Registered client: ${realProjectName} (${clientName} v${version})`);
@@ -1113,7 +1163,8 @@ export class McpAgentBridge {
     projectPath: string,
     identity?: string,
   ): string {
-    return buildStableClientAgentId(clientName, projectPath, identity);
+    return buildStableClientAgentId(clientName, projectPath, identity,
+      sessionContext(process.env,this.clientProfile.id==='claude'?'claude':'codex')?.sessionId ?? process.env.CLAUDE_CODE_MESSAGING_SOCKET ?? `unbound-process-${process.pid}`);
   }
 
   private async autoCreateChannels(registration: AgentRegistration): Promise<void> {
@@ -1177,6 +1228,11 @@ export class McpAgentBridge {
   // ── Meta-tools ─────────────────────────────────────────────────────────────
 
   private registerMetaTools(): void {
+    registerArgonTools(this.server,async meta=>{
+      await this.bindRequestSession(meta);
+      if(!this.clientRegistration?.sessionContext)throw Error('Chat identity unavailable; reconnect MCP before delegating');
+      return this.clientRegistration;
+    },this.options.registryUrl);
     this.registerGuideTools();
     this.registerDiscoveryTools();
     this.registerConversationManagementTools();
@@ -1221,8 +1277,9 @@ export class McpAgentBridge {
           includeClients: z.boolean().optional().describe("Include client sessions (Claude Code, Codex, OpenCode, pi, Antigravity) that have no HTTP skills (default: false). Set true when looking for a session to message."),
         },
       },
-      async ({ skill, project, healthyOnly = true, includeClients = false }) => {
+      async ({ skill, project, healthyOnly = true, includeClients = false }, extra) => {
         try {
+          await this.bindRequestSession(extra._meta);
           let agents = await this.registry.listAgents({
             skill,
             project,
@@ -1238,9 +1295,9 @@ export class McpAgentBridge {
             agents = agents.filter((a) => a.entryType !== "client" || a.card.skills.length > 0);
           }
           return { content: [{ type: "text" as const, text: formatAgentsSummary(agents) }] };
-        } catch {
+        } catch (error) {
           return {
-            content: [{ type: "text" as const, text: "Registry not reachable at localhost:4999." }],
+            content: [{ type: "text" as const, text: `Bridge unavailable: ${String(error)}` }],
             isError: true,
           };
         }
@@ -1267,8 +1324,9 @@ export class McpAgentBridge {
           includeMessages: z.boolean().optional().describe("Include each conversation's FULL message history (default: false — only previews + replyWith are returned, to keep the inbox light). Set true (ideally with a narrow view) to read full threads."),
         },
       },
-      async ({ expiredOnly = false, pendingOnly = true, limit = 25, includeMessages = false }) => {
+      async ({ expiredOnly = false, pendingOnly = true, limit = 25, includeMessages = false }, extra) => {
         try {
+          await this.bindRequestSession(extra._meta);
           // Always sync from registry so inbox shows current state even when WS was interrupted
           await this.syncRegistryToLocalStore();
 
@@ -1314,7 +1372,7 @@ export class McpAgentBridge {
           }
           const resolveReplyAgentId = (rawAgentId: string): string => {
             const entry = agentById.get(rawAgentId);
-            if (!entry) return rawAgentId;
+            if (!entry || entry.sessionContext) return rawAgentId;
             const cv = entry.clientInfo?.clientVersion ?? "";
             const cn = (entry.clientInfo?.clientName ?? "").toLowerCase();
             const isBridge = cv === "app-server-bridge" || cv === "opencode-plugin-bridge";
@@ -1438,8 +1496,9 @@ export class McpAgentBridge {
             .describe("'answered' | 'failed' | 'all' | a specific conversationId"),
         },
       },
-      async ({ scope }) => {
+      async ({ scope }, extra) => {
         try {
+          await this.bindRequestSession(extra._meta);
           await this.syncRegistryToLocalStore();
           const tracked = this.conversationService
             .listRecentSnapshots(1000)
@@ -1519,7 +1578,7 @@ export class McpAgentBridge {
           timeoutMs: z.coerce.number().optional().describe("How long to wait for a reply before reporting timeout (ms, default: 300000). Only used when expectsResponse=true."),
         },
       },
-      async (input) => this.handleMessageClientSession(input)
+      async (input,extra) => {await this.bindRequestSession(extra._meta);return this.handleMessageClientSession(input);}
     );
 
     this.server.registerTool(
@@ -1548,8 +1607,9 @@ export class McpAgentBridge {
           skillId: z.string().optional().describe("Optional fallback skill when using task invocation"),
         },
       },
-      async ({ agentId, message, conversationId, replyTo, taskId, skillId }) => {
+      async ({ agentId, message, conversationId, replyTo, taskId, skillId },extra) => {
         try {
+          await this.bindRequestSession(extra._meta);
           // Sync store before reply so resolveReplyContext has fresh data
           await this.syncRegistryToLocalStore();
 
@@ -1653,7 +1713,7 @@ export class McpAgentBridge {
     const isCodex = clientName.includes("codex");
     const isOpenCode = clientName === "opencode" || clientName.includes("opencode");
 
-    if ((!isCodex && !isOpenCode) || isBridge) return target;
+    if ((!isCodex && !isOpenCode) || isBridge || target.sessionContext) return target;
 
     try {
       const all = await this.registry.listAgents();
@@ -1711,27 +1771,16 @@ export class McpAgentBridge {
     const clients = all.filter(
       (entry) =>
         entry.entryType === "client" &&
-        entry.agentId !== "client-dashboard-ui",
+        entry.agentId !== "client-dashboard-ui" &&
+        (entry.identity ?? "global") === (this.options.identity ?? "global"),
     );
 
     // 1. Direct clientId lookup (most specific — always wins)
     if (params.clientId) {
       const clientId = params.clientId;
-      const entry = clients.find((entry) => entry.agentId === clientId || entry.agentId.startsWith(clientId));
+      const entry = clients.find(entry => entry.agentId === clientId);
       if (entry) return entry;
-
-      // Exact ID not found — client may have restarted with a new ID.
-      // Fall back to matching by client name extracted from the agentId prefix (e.g. "codex" from "client-codex-...").
-      const namePart = clientId.replace(/^client-/, "").replace(/-[^-]+$/, "").toLowerCase();
-      const fallback = clients.find((e) =>
-        e.clientInfo?.clientName?.toLowerCase().includes(namePart) ||
-        e.agentId.toLowerCase().includes(namePart)
-      );
-      if (!fallback) {
-        throw new Error(`Client session "${params.clientId}" not found. Use list_agents with includeClients=true.`);
-      }
-      console.error(`[MCP] Client "${params.clientId}" not found; using fallback match: ${fallback.agentId}`);
-      return fallback;
+      throw new Error(`Exact client session "${clientId}" is unavailable. No substitute was selected.`);
     }
 
     // 2. No clientId/project — try to resolve from an existing conversationId
@@ -1772,26 +1821,11 @@ export class McpAgentBridge {
       const typeFiltered = matches.filter((e) =>
         e.clientInfo?.clientName?.toLowerCase().includes(params.clientType!.toLowerCase())
       );
-      if (typeFiltered.length > 0) matches = typeFiltered;
+      matches = typeFiltered;
     }
 
-    // 5. Multiple matches → prefer by priority instead of throwing an error
-    if (matches.length > 1) {
-      const CLIENT_PRIORITY = ["claude-code", "claude", "opencode", "antigravity", "agy", "codex-cli", "codex"];
-      const getPriority = (e: RegistryEntry) => {
-        // App-server bridge daemons always win — they inject messages as turns into the
-        // running app-server, which is exactly what we want when multiple Codex sessions
-        // coexist (e.g. bridge + TUI MCP client both registered for the same project).
-        const cv = e.clientInfo?.clientVersion ?? "";
-        if (cv === "app-server-bridge" || cv === "opencode-plugin-bridge") return -1;
-        const name = e.clientInfo?.clientName?.toLowerCase() ?? "";
-        const idx = CLIENT_PRIORITY.findIndex((p) => name.includes(p));
-        return idx === -1 ? CLIENT_PRIORITY.length : idx;
-      };
-      matches = [...matches].sort((a, b) => getPriority(a) - getPriority(b));
-      const chosen = matches[0]!;
-      const all_ids = matches.map((e) => `${e.agentId.slice(0, 16)} (${e.clientInfo?.clientName ?? "unknown"})`).join(", ");
-      console.error(`[MCP] Multiple clients match "${params.project}": [${all_ids}]. Using: ${chosen.agentId} (${chosen.clientInfo?.clientName}). Use clientId or clientType to be explicit.`);
+    if (matches.length !== 1) {
+      throw new Error(`Project selector matched ${matches.length} sessions. Choose an exact clientId; no session was guessed.`);
     }
 
     return matches[0]!;
@@ -1819,7 +1853,7 @@ export class McpAgentBridge {
       // route the message through their bridge daemon instead.
       const client = await this.resolveDeliverableTarget(resolved);
       const expectsResponse = params.expectsResponse ?? inferExpectsResponse(params.message);
-      const expiresAt = expectsResponse ? Date.now() + (params.timeoutMs ?? 300_000) : undefined;
+      const expiresAt = expectsResponse ? Date.now() + (params.timeoutMs ?? (["astra-audit", "gemini-web-argon"].includes(client.agentId) ? 1_800_000 : 300_000)) : undefined;
       // Use a deterministic conversationId so both sides always share the same thread.
       // This lets the recipient reply without needing to look up the conversationId.
       const fromAgentId = this.clientAgentId ?? "mcp-adapter";
@@ -1833,7 +1867,7 @@ export class McpAgentBridge {
             replyTo: params.replyTo,
             taskId: params.taskId,
             message: params.message,
-            kind: "chat",
+            kind: client.clientInfo?.clientName === "gemini-web" ? "task_request" : "chat",
             requiresAck: true,
             expectsResponse,
             expiresAt,
@@ -1847,7 +1881,7 @@ export class McpAgentBridge {
             toAgentId: client.agentId,
             taskId: params.taskId,
             message: params.message,
-            kind: "chat",
+            kind: client.clientInfo?.clientName === "gemini-web" ? "task_request" : "chat",
             expectsResponse,
             requiresAck: true,
             expiresAt,

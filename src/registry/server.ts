@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
+import { permitsRegistryRequest } from "./browser-boundary.js";
 import { AgentStore } from "./store.js";
 import { RegistryEventBus } from "./events.js";
 import { ChannelStore } from "./channel-store.js";
@@ -58,20 +59,12 @@ export class RegistryServer {
   }
 
   private setupRoutes(): void {
-    this.app.use(express.json());
-
-    // CORS headers for browser access
-    this.app.use((_req, res, next) => {
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    // Refuse browser cross-origin access and DNS-rebinding Host values before reading a body.
+    this.app.use((req, res, next) => {
+      if (!permitsRegistryRequest(req)) { res.status(403).json({error: "Registry accepts local clients and its same-origin dashboard only"}); return; }
       next();
     });
-
-    // Handle preflight (Express 5 requires named wildcard)
-    this.app.options("/{*path}", (_req, res) => {
-      res.sendStatus(204);
-    });
+    this.app.use(express.json({limit: "1mb"}));
 
     // Dashboard static files
     if (existsSync(dashboardDir)) {
@@ -485,7 +478,8 @@ export class RegistryServer {
     this.httpServer = createServer(this.app);
 
     // WebSocket server on /ws path
-    const wss = new WebSocketServer({ server: this.httpServer, path: "/ws" });
+    const wss = new WebSocketServer({ server: this.httpServer, path: "/ws",
+      verifyClient: ({req}: {req: import("node:http").IncomingMessage}) => permitsRegistryRequest(req) });
 
     // WebSocket keepalive: ping every 15s, terminate if no pong within 15s.
     // Worst-case zombie window is ~30s (one missed cycle + the next), versus
@@ -571,25 +565,8 @@ export class RegistryServer {
             this.agentWsMap.set(msg.agentId, ws);
             console.error(`[Registry WS] Agent identified: ${msg.agentId}`);
 
-            // Clean up stale store entries for the same logical client (same projectPath + clientName)
-            const identifiedEntry = this.store.get(msg.agentId);
-            if (identifiedEntry?.entryType === "client" && identifiedEntry.clientInfo?.clientName) {
-              for (const other of this.store.list()) {
-                if (
-                  other.agentId !== msg.agentId &&
-                  other.entryType === "client" &&
-                  other.clientInfo?.clientName === identifiedEntry.clientInfo.clientName &&
-                  other.projectPath === identifiedEntry.projectPath
-                ) {
-                  this.store.deregister(other.agentId);
-                  const otherWs = this.agentWsMap.get(other.agentId);
-                  if (otherWs) {
-                    this.agentWsMap.delete(other.agentId);
-                    try { otherWs.close(4001, "Superseded"); } catch { otherWs.terminate(); }
-                  }
-                }
-              }
-            }
+            // Exact agent IDs supersede earlier connections above. Distinct session IDs
+            // must coexist even when their project and provider match.
 
             ws.send(JSON.stringify({ type: "identified", agentId: msg.agentId }));
             return;

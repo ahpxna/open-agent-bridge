@@ -1,3 +1,10 @@
+> **Personal fork extension:** Persistent Claude-chat → Codex-chat routing and a
+> Gemini web (Argon) queue are documented in [docs/personal-bridge.md](docs/personal-bridge.md).
+> [Argon Team plugin](docs/argon-team.md) adds automatic delegation, filtered code
+> context and explicit output review in Claude and Codex.
+> Existing imported Codex chats are reused; a new partner is created only on the
+> first call from an unpaired source. This extension is custom fork code.
+
 # open-agent-bridge
 
 <div style="text-align: center;">

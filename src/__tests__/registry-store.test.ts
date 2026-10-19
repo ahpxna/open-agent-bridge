@@ -110,7 +110,7 @@ describe("AgentStore", () => {
     expect(store.count()).toBe(1);
   });
 
-  it("re-registering same client session replaces old entry", () => {
+  it("distinct client sessions in the same project coexist", () => {
     store.register(makeRegistration("c1", {
       entryType: "client",
       projectPath: "/projects/myapp",
@@ -121,7 +121,7 @@ describe("AgentStore", () => {
       projectPath: "/projects/myapp",
       clientInfo: { clientName: "claude-code", clientVersion: "1.0" },
     }));
-    expect(store.get("c1")).toBeUndefined();
+    expect(store.get("c1")).toBeDefined();
     expect(store.get("c2")).toBeDefined();
   });
 
