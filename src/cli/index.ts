@@ -25,6 +25,7 @@ import { registerPiCommand } from "./commands/pi.js";
 import { registerPromptCommand } from "./commands/prompt.js";
 
 import { registerGeminiWebCommand } from "./commands/gemini-web.js";
+import { registerAgentGatewayCommand } from "./commands/agent-gateway.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -70,5 +71,6 @@ registerPiCommand(program);
 registerPromptCommand(program);
 
 registerGeminiWebCommand(program);
+registerAgentGatewayCommand(program);
 
 program.parse(process.argv);
