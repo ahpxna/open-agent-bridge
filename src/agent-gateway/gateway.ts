@@ -1,9 +1,10 @@
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {spawn} from 'node:child_process';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID, timingSafeEqual} from 'node:crypto';
+import {RepoSessions} from './repo-sessions.js';
 
 /**
  * Agent gateway: a local OpenAI-compatible endpoint (/v1/chat/completions, /v1/models)
@@ -18,17 +19,20 @@ import {randomUUID, timingSafeEqual} from 'node:crypto';
  * Prompts are never logged. Binds to 127.0.0.1; optional bearer token.
  */
 export interface ChatMessage {role: string; content: unknown;}
-export interface AgentResult {text: string; model: string; inputTokens: number; outputTokens: number;}
+export interface AgentResult {text: string; model: string; inputTokens: number; outputTokens: number; session?: string;}
 export class AgentError extends Error { constructor(message: string, readonly status: number, readonly code: string) { super(message); } }
 /** research: web lookup only (Claude WebSearch + WebFetch; no file, shell or MCP tools). */
-export type AgentRunner = (args: {system?: string; prompt: string; model?: string; timeoutMs: number; research?: boolean}) => Promise<AgentResult>;
+export type AgentRunner = (args: {system?: string; prompt: string; model?: string; timeoutMs: number; research?: boolean; folder?: string}) => Promise<AgentResult>;
 
 const DEFAULT_SYSTEM = 'You are a plain text-generation backend called by another program. Follow the instructions in the messages exactly and output only the requested answer, with no preamble.';
 const estimate = (s: string) => Math.ceil(s.length / 4);
 const quota = /usage limit|rate limit|quota|insufficient credits|try again at|too many requests/i;
 
-function run(bin: string, args: string[], input: string, timeoutMs: number): Promise<{code: number | null; stdout: string; stderr: string; timedOut: boolean}> {
-  const cwd = mkdtempSync(join(tmpdir(), 'agent-gateway-'));
+function run(bin: string, args: string[], input: string, timeoutMs: number, inFolder?: string): Promise<{code: number | null; stdout: string; stderr: string; timedOut: boolean}> {
+  // A fresh empty temp folder per call; repo reviews run in the repo chat's own folder.
+  // Only the temp folder this function created is ever deleted.
+  const temp = inFolder ? undefined : mkdtempSync(join(tmpdir(), 'agent-gateway-'));
+  const cwd = inFolder ?? temp!;
   return new Promise(resolve => {
     const child = spawn(bin, args, {cwd, stdio: ['pipe', 'pipe', 'pipe'], env: {...process.env, NO_COLOR: '1'}});
     let stdout = '', stderr = '', timedOut = false;
@@ -36,7 +40,7 @@ function run(bin: string, args: string[], input: string, timeoutMs: number): Pro
     child.stdout.on('data', d => { stdout += d; });
     child.stderr.on('data', d => { stderr += d; });
     child.on('error', e => { stderr += String(e); });
-    child.on('close', code => { clearTimeout(timer); rmSync(cwd, {recursive: true, force: true}); resolve({code, stdout, stderr, timedOut}); });
+    child.on('close', code => { clearTimeout(timer); if (temp) rmSync(temp, {recursive: true, force: true}); resolve({code, stdout, stderr, timedOut}); });
     child.stdin.on('error', () => undefined);
     child.stdin.end(input);
   });
@@ -59,6 +63,36 @@ export function claudeRunner(bin: string): AgentRunner {
     }
     const text = String(j.result ?? '');
     return {text, model: Object.keys(j.modelUsage ?? {})[0] ?? model ?? 'claude',
+      inputTokens: Number(j.usage?.input_tokens ?? 0) + Number(j.usage?.cache_read_input_tokens ?? 0) || estimate(prompt), outputTokens: Number(j.usage?.output_tokens ?? 0) || estimate(text)};
+  };
+}
+/**
+ * Repo review with the context of the user's existing Claude chat for that repository:
+ * `claude -p --resume <session> --fork-session --no-session-persistence` in that chat's
+ * folder. The fork leaves the user's chat untouched and is not saved. Read-only is
+ * enforced by the CLI: only Read/Grep/Glob exist (no Edit, Write or Bash, so no commits
+ * or pushes), no MCP servers, no user hooks or plugins.
+ */
+export function claudeRepoRunner(bin: string, sessions: RepoSessions): AgentRunner {
+  return async ({system, prompt, model, timeoutMs, folder}) => {
+    if (!folder) throw new AgentError('claude:repo needs "target": {"folder": "/abs/path"} (or the folder in "user")', 400, 'target_required');
+    if (!existsSync(folder)) throw new AgentError(`Folder not found: ${folder}`, 404, 'folder_not_found');
+    let s;
+    try { s = sessions.resolve(folder); } catch (e) { throw new AgentError((e as Error).message, 404, 'no_session'); }
+    const note = "READ-ONLY review requested by the user's AppOS pipeline. Only Read, Grep and Glob are available; do not attempt edits, commands, commits or pushes. Answer the request below directly.";
+    const args = ['-p', '--resume', s.sessionId, '--fork-session', '--no-session-persistence', '--setting-sources', 'project',
+      '--tools', 'Read,Grep,Glob', '--allowedTools', 'Read', 'Grep', 'Glob', '--strict-mcp-config', '--output-format', 'json',
+      '--append-system-prompt', system?.trim() ? `${note}\n\n${system.trim()}` : note, ...(model ? ['--model', model] : [])];
+    const r = await run(bin, args, prompt, timeoutMs, s.cwd);
+    if (r.timedOut) throw new AgentError('Repo review did not finish in time', 504, 'timeout');
+    let j: any;
+    try { j = JSON.parse(r.stdout.trim().split('\n').at(-1) ?? ''); } catch { throw new AgentError(`Claude returned no result: ${(r.stderr || r.stdout).slice(-300)}`, 502, 'agent_error'); }
+    if (j.is_error) {
+      const msg = String(j.result ?? j.terminal_reason ?? 'error');
+      throw new AgentError(`Claude: ${msg.slice(0, 300)}`, quota.test(msg) ? 429 : 502, quota.test(msg) ? 'rate_limit' : 'agent_error');
+    }
+    const text = String(j.result ?? '');
+    return {text, model: Object.keys(j.modelUsage ?? {})[0] ?? 'claude', session: s.sessionId,
       inputTokens: Number(j.usage?.input_tokens ?? 0) + Number(j.usage?.cache_read_input_tokens ?? 0) || estimate(prompt), outputTokens: Number(j.usage?.output_tokens ?? 0) || estimate(text)};
   };
 }
@@ -94,13 +128,17 @@ export function flatten(messages: ChatMessage[]): {system?: string; prompt: stri
   if (rest.length === 1 && rest[0].role === 'user') return {system, prompt: text(rest[0].content)};
   return {system, prompt: rest.map(m => `${m.role === 'assistant' ? 'Assistant' : 'User'}:\n${text(m.content)}`).join('\n\n') + '\n\nAssistant:'};
 }
-export function pickAgent(model: string): {agent: 'claude' | 'codex'; model?: string; research?: boolean} {
+export type AgentKind = 'claude' | 'codex' | 'repo' | 'gemini';
+export function pickAgent(model: string): {agent: AgentKind; model?: string; research?: boolean} {
+  const repo = /^claude:repo(?::(.+))?$/i.exec(model.trim());
+  if (repo) return {agent: 'repo', model: repo[1]};
+  if (/^gemini(?::.*)?$/i.test(model.trim())) return {agent: 'gemini'};
   const r = /^claude[:-]research(?::(.+))?$/i.exec(model.trim());
   if (r) return {agent: 'claude', model: r[1], research: true};
   const m = /^(claude|codex)(?::(.+))?$/i.exec(model.trim());
   if (m) return {agent: m[1].toLowerCase() as 'claude' | 'codex', model: m[2]};
   if (/^claude-/i.test(model)) return {agent: 'claude', model};
-  throw new AgentError(`Unknown model "${model}". Use claude, claude:<model>, codex or codex:<model>.`, 400, 'model_not_found');
+  throw new AgentError(`Unknown model "${model}". Use claude, claude:research, claude:repo, gemini, codex or codex:<model>.`, 400, 'model_not_found');
 }
 
 /** Tiny per-agent concurrency limit so a pipeline burst cannot launch dozens of CLIs. */
@@ -114,9 +152,14 @@ class Limiter {
   }
 }
 
-export interface GatewayOptions {runners: Record<'claude' | 'codex', AgentRunner>; token?: string; maxConcurrent?: number; timeoutMs?: number; log?: (line: string) => void;}
+export interface GatewayOptions {
+  runners: Record<'claude' | 'codex', AgentRunner> & Partial<Record<'repo' | 'gemini', AgentRunner>>;
+  /** Lists the user's repos that have Claude chats (GET /v1/repos), for claude:repo. */ repos?: RepoSessions;
+  token?: string; maxConcurrent?: number; timeoutMs?: number;
+  /** Longer per-agent timeouts: repo reviews run tools, Gemini goes through the app. */ agentTimeoutMs?: Partial<Record<AgentKind, number>>;
+  log?: (line: string) => void;}
 export function createGateway(o: GatewayOptions): Server {
-  const limits = {claude: new Limiter(o.maxConcurrent ?? 2), codex: new Limiter(o.maxConcurrent ?? 2)};
+  const limits: Record<AgentKind, Limiter> = {claude: new Limiter(o.maxConcurrent ?? 2), codex: new Limiter(o.maxConcurrent ?? 2), repo: new Limiter(o.maxConcurrent ?? 2), gemini: new Limiter(1)};
   const log = o.log ?? (l => console.error(l));
   const send = (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, {'content-type': 'application/json'}); res.end(JSON.stringify(body)); };
   const fail = (res: ServerResponse, e: unknown) => {
@@ -133,7 +176,12 @@ export function createGateway(o: GatewayOptions): Server {
     try {
       if (!authorized(req)) throw new AgentError('Missing or wrong bearer token', 401, 'invalid_api_key');
       if (req.method === 'GET' && path.endsWith('/models')) {
-        return send(res, 200, {object: 'list', data: ['claude', 'claude:research', 'codex'].map(id => ({id, object: 'model', owned_by: 'agent-gateway'}))});
+        const ids = ['claude', 'claude:research', ...(o.runners.repo ? ['claude:repo'] : []), ...(o.runners.gemini ? ['gemini'] : []), 'codex'];
+        return send(res, 200, {object: 'list', data: ids.map(id => ({id, object: 'model', owned_by: 'agent-gateway'}))});
+      }
+      if (req.method === 'GET' && path.endsWith('/repos')) {
+        if (!o.repos) throw new AgentError('Repo listing is not enabled', 404, 'not_found');
+        return send(res, 200, {object: 'list', data: o.repos.list()});
       }
       if (req.method !== 'POST' || !path.endsWith('/chat/completions')) throw new AgentError('Not found', 404, 'not_found');
       let raw = '';
@@ -147,7 +195,11 @@ export function createGateway(o: GatewayOptions): Server {
       const json = body.response_format?.type === 'json_object' || body.response_format?.type === 'json_schema';
       const system = json ? `${flat.system ?? DEFAULT_SYSTEM}\n\nRespond with one valid JSON value only: no prose, no markdown code fences.` : flat.system;
       const started = Date.now();
-      const result = await limits[pick.agent].run(() => o.runners[pick.agent]({system, prompt: flat.prompt, model: pick.model, research: pick.research, timeoutMs: o.timeoutMs ?? 300_000}));
+      const runner = o.runners[pick.agent];
+      if (!runner) throw new AgentError(`Model "${requested}" is not enabled on this gateway`, 404, 'model_not_found');
+      const folder = typeof body.target?.folder === 'string' ? body.target.folder : typeof body.user === 'string' && body.user.startsWith('/') ? body.user : undefined;
+      const timeoutMs = o.agentTimeoutMs?.[pick.agent] ?? o.timeoutMs ?? 300_000;
+      const result = await limits[pick.agent].run(() => runner({system, prompt: flat.prompt, model: pick.model, research: pick.research, folder, timeoutMs}));
       if (json) result.text = unfence(result.text);
       log(`[agent-gateway] ${pick.agent}${pick.model ? ':' + pick.model : ''} ok ${Date.now() - started}ms in=${result.inputTokens} out=${result.outputTokens} (ran ${result.model})`);
       // Echo the requested alias so callers can price/cache by the name they asked for.
@@ -161,7 +213,7 @@ export function createGateway(o: GatewayOptions): Server {
         return res.end('data: [DONE]\n\n');
       }
       send(res, 200, {id, object: 'chat.completion', created, model: result.model,
-        choices: [{index: 0, message: {role: 'assistant', content: result.text}, finish_reason: 'stop'}], usage});
+        choices: [{index: 0, message: {role: 'assistant', content: result.text}, finish_reason: 'stop'}], usage, ...(result.session ? {agent_session: result.session} : {})});
     } catch (e) {
       log(`[agent-gateway] ${req.method} ${path} failed: ${e instanceof Error ? e.message.slice(0, 200) : String(e)}`);
       fail(res, e instanceof SyntaxError ? new AgentError('Invalid JSON body', 400, 'invalid_request') : e);
