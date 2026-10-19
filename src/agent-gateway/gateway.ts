@@ -2,9 +2,10 @@ import {createServer, type IncomingMessage, type Server, type ServerResponse} fr
 import {spawn} from 'node:child_process';
 import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, relative} from 'node:path';
 import {randomUUID, timingSafeEqual} from 'node:crypto';
 import {RepoSessions, ReviewSessions, contextTokens} from './repo-sessions.js';
+import {DEFAULT_GUARD_HOOK, guardSettings, syncReviewMirror} from './review-guard.js';
 
 /**
  * Agent gateway: a local OpenAI-compatible endpoint (/v1/chat/completions, /v1/models)
@@ -73,19 +74,32 @@ export function claudeRunner(bin: string): AgentRunner {
  * session, so it accumulates repo knowledge cheaply. If it grows past maxContextTokens a
  * new one is started. Read-only is enforced by the CLI: only Read/Grep/Glob (no Edit,
  * Write or Bash, so no commits or pushes), no MCP servers, no user hooks or plugins.
+ * The session runs in a filtered copy of the repo without secret files, and a hook denies
+ * reads outside that copy (see review-guard.ts).
  */
-export function claudeRepoRunner(bin: string, reviews: ReviewSessions, maxContextTokens = 150_000): AgentRunner {
+export function claudeRepoRunner(bin: string, reviews: ReviewSessions, maxContextTokens = 150_000,
+  guard: {mirrors?: string; hook?: string} = {}): AgentRunner {
   return async ({system, prompt, model, timeoutMs, folder}) => {
     if (!folder) throw new AgentError('claude:repo needs "target": {"folder": "/abs/path"} (or the folder in "user")', 400, 'target_required');
     if (!existsSync(folder)) throw new AgentError(`Folder not found: ${folder}`, 404, 'folder_not_found');
+    const hook = guard.hook ?? DEFAULT_GUARD_HOOK;
+    if (!existsSync(hook)) throw new AgentError('Repo reviews are unavailable: the read guard is missing (rebuild the bridge)', 503, 'guard_missing');
     const repo = reviews.repoOf(folder), known = reviews.get(repo);
-    const resume = !!known && existsSync(reviews.transcript(repo, known)) && contextTokens(reviews.transcript(repo, known)) <= maxContextTokens;
+    let mirror: string;
+    try { mirror = syncReviewMirror(repo, guard.mirrors).mirror; } catch (e: any) {
+      throw new AgentError(`Could not prepare the review copy: ${String(e?.message ?? e).slice(0, 200)}`, e?.code === 'repo_too_large' ? 413 : 500, e?.code ?? 'review_copy_failed');
+    }
+    const resume = !!known && existsSync(reviews.transcript(mirror, known)) && contextTokens(reviews.transcript(mirror, known)) <= maxContextTokens;
     const id = resume ? known! : randomUUID();
-    const note = "READ-ONLY repository review requested by the user's AppOS pipeline. Only Read, Grep and Glob are available; do not attempt edits, commands, commits or pushes. Read the code you need and answer the request directly.";
+    const sub = relative(repo, folder);
+    const note = "READ-ONLY repository review requested by the user's AppOS pipeline. Only Read, Grep and Glob are available; do not attempt edits, commands, commits or pushes. Read the code you need and answer the request directly." +
+      ` You are in a filtered copy of ${repo} with secret files (.env, keys, credentials) removed; stay inside this folder.` +
+      (sub && !sub.startsWith('..') ? ` The request is about its "${sub}" folder.` : '');
     const args = ['-p', ...(resume ? ['--resume', id] : ['--session-id', id, '--name', 'AppOS repo review']), '--setting-sources', 'project',
       '--tools', 'Read,Grep,Glob', '--allowedTools', 'Read', 'Grep', 'Glob', '--strict-mcp-config', '--output-format', 'json',
+      '--settings', guardSettings(mirror, repo, hook),
       '--append-system-prompt', system?.trim() ? `${note}\n\n${system.trim()}` : note, ...(model ? ['--model', model] : [])];
-    const r = await run(bin, args, prompt, timeoutMs, repo);
+    const r = await run(bin, args, prompt, timeoutMs, mirror);
     if (r.timedOut) throw new AgentError('Repo review did not finish in time', 504, 'timeout');
     let j: any;
     try { j = JSON.parse(r.stdout.trim().split('\n').at(-1) ?? ''); } catch { throw new AgentError(`Claude returned no result: ${(r.stderr || r.stdout).slice(-300)}`, 502, 'agent_error'); }
