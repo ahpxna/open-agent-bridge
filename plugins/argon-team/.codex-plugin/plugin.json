@@ -1,6 +1,6 @@
 {
   "name": "argon-team",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Existing project chats, Claude objectives, Gemini Task proposals and Codex audit before apply.",
   "author": {
     "name": "Personal Agent Bridge fork"

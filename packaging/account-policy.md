@@ -35,6 +35,16 @@ files). When reporting work, name the changed files, who changed them, and how t
 `python3 ~/AgentBridge/source/scripts/edit-ledger.py list --path <file>` then
 `... rollback <id>` (dry run) / `--yes`. Do not write change notes into source files.
 
+## Prefer Gemini; spend Codex sparingly (user requirement, 2026-10-19)
+Give implementation, research and drafting to Gemini Argon whenever it fits. Use
+Codex only for what needs it:
+- confirming a plan hash;
+- the final audit of a queued change.
+Never wake Codex just to inform it, ask a status question, or for a task Gemini or a
+local check can do. Batch questions to Codex into one message. When Codex is out of
+quota, or its 5-hour window is being used faster than it can last 3–4 hours, use the
+labelled Claude review instead of waiting or retrying.
+
 ## Always invoke Gemini's skill with "@argon-worker" (user requirement, 2026-10-19)
 Every message that goes to Gemini, in every Gemini chat, starts with `@argon-worker` so
 the Gemini app runs its Argon Worker skill. This covers bridge handoffs,
