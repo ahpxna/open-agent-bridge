@@ -48,6 +48,23 @@ function transcriptCwd(path: string): string | undefined {
   return undefined;
 }
 
+/**
+ * The bridge's own review chat per repository ("AppOS repo review"): a fresh, read-only
+ * Claude session started in the repo folder on the first review and resumed afterwards,
+ * so it builds up knowledge of that repo without loading the user's long chats.
+ */
+export class ReviewSessions {
+  constructor(private home = homedir(), private file = join(homedir(), 'AgentBridge', 'runtime', 'repo-review-sessions.json')) {}
+  private read(): Record<string, string> { try { return JSON.parse(readFileSync(this.file, 'utf8')); } catch { return {}; } }
+  repoOf(folder: string): string { return repoOf(folder); }
+  transcript(repo: string, id: string): string { return join(this.home, '.claude', 'projects', repo.replace(/[^a-zA-Z0-9]/g, '-'), id + '.jsonl'); }
+  get(repo: string): string | undefined { return this.read()[repo]; }
+  set(repo: string, id: string): void {
+    const all = this.read(); all[repo] = id;
+    mkdirSync(dirname(this.file), {recursive: true, mode: 0o700});
+    const tmp = `${this.file}.${process.pid}.tmp`; writeFileSync(tmp, JSON.stringify(all, null, 2), {mode: 0o600}); renameSync(tmp, this.file);
+  }
+}
 export class RepoSessions {
   constructor(private home = homedir(), private pinFile = join(homedir(), 'AgentBridge', 'runtime', 'repo-sessions.json')) {}
   private pins(): Record<string, string> { try { return JSON.parse(readFileSync(this.pinFile, 'utf8')); } catch { return {}; } }

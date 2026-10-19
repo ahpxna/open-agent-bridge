@@ -4,7 +4,7 @@ import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID, timingSafeEqual} from 'node:crypto';
-import {RepoSessions, contextTokens} from './repo-sessions.js';
+import {RepoSessions, ReviewSessions, contextTokens} from './repo-sessions.js';
 
 /**
  * Agent gateway: a local OpenAI-compatible endpoint (/v1/chat/completions, /v1/models)
@@ -67,26 +67,25 @@ export function claudeRunner(bin: string): AgentRunner {
   };
 }
 /**
- * Repo review with the context of the user's existing Claude chat for that repository:
- * `claude -p --resume <session> --fork-session --no-session-persistence` in that chat's
- * folder. The fork leaves the user's chat untouched and is not saved. Read-only is
- * enforced by the CLI: only Read/Grep/Glob exist (no Edit, Write or Bash, so no commits
- * or pushes), no MCP servers, no user hooks or plugins.
+ * Repo review: "ask directly" in the repository itself, never by forking the user's long
+ * chats (one test fork read ~1.1M tokens). The first review starts a fresh read-only
+ * Claude session in the repo folder ("AppOS repo review"); later reviews resume that same
+ * session, so it accumulates repo knowledge cheaply. If it grows past maxContextTokens a
+ * new one is started. Read-only is enforced by the CLI: only Read/Grep/Glob (no Edit,
+ * Write or Bash, so no commits or pushes), no MCP servers, no user hooks or plugins.
  */
-export function claudeRepoRunner(bin: string, sessions: RepoSessions, maxContextTokens = 150_000): AgentRunner {
+export function claudeRepoRunner(bin: string, reviews: ReviewSessions, maxContextTokens = 150_000): AgentRunner {
   return async ({system, prompt, model, timeoutMs, folder}) => {
     if (!folder) throw new AgentError('claude:repo needs "target": {"folder": "/abs/path"} (or the folder in "user")', 400, 'target_required');
     if (!existsSync(folder)) throw new AgentError(`Folder not found: ${folder}`, 404, 'folder_not_found');
-    let s;
-    try { s = sessions.resolve(folder); } catch (e) { throw new AgentError((e as Error).message, 404, 'no_session'); }
-    // A fork re-reads the whole chat. Refuse long chats so one review cannot burn the plan.
-    const ctx = contextTokens(s.path);
-    if (ctx > maxContextTokens) throw new AgentError(`The repo chat ${s.sessionId} holds ~${ctx} tokens (limit ${maxContextTokens}); forking it would read all of them. Use the pinned-checkout path or a shorter chat.`, 413, 'context_too_large');
-    const note = "READ-ONLY review requested by the user's AppOS pipeline. Only Read, Grep and Glob are available; do not attempt edits, commands, commits or pushes. Answer the request below directly.";
-    const args = ['-p', '--resume', s.sessionId, '--fork-session', '--no-session-persistence', '--setting-sources', 'project',
+    const repo = reviews.repoOf(folder), known = reviews.get(repo);
+    const resume = !!known && existsSync(reviews.transcript(repo, known)) && contextTokens(reviews.transcript(repo, known)) <= maxContextTokens;
+    const id = resume ? known! : randomUUID();
+    const note = "READ-ONLY repository review requested by the user's AppOS pipeline. Only Read, Grep and Glob are available; do not attempt edits, commands, commits or pushes. Read the code you need and answer the request directly.";
+    const args = ['-p', ...(resume ? ['--resume', id] : ['--session-id', id, '--name', 'AppOS repo review']), '--setting-sources', 'project',
       '--tools', 'Read,Grep,Glob', '--allowedTools', 'Read', 'Grep', 'Glob', '--strict-mcp-config', '--output-format', 'json',
       '--append-system-prompt', system?.trim() ? `${note}\n\n${system.trim()}` : note, ...(model ? ['--model', model] : [])];
-    const r = await run(bin, args, prompt, timeoutMs, s.cwd);
+    const r = await run(bin, args, prompt, timeoutMs, repo);
     if (r.timedOut) throw new AgentError('Repo review did not finish in time', 504, 'timeout');
     let j: any;
     try { j = JSON.parse(r.stdout.trim().split('\n').at(-1) ?? ''); } catch { throw new AgentError(`Claude returned no result: ${(r.stderr || r.stdout).slice(-300)}`, 502, 'agent_error'); }
@@ -94,8 +93,9 @@ export function claudeRepoRunner(bin: string, sessions: RepoSessions, maxContext
       const msg = String(j.result ?? j.terminal_reason ?? 'error');
       throw new AgentError(`Claude: ${msg.slice(0, 300)}`, quota.test(msg) ? 429 : 502, quota.test(msg) ? 'rate_limit' : 'agent_error');
     }
+    reviews.set(repo, id);
     const text = String(j.result ?? '');
-    return {text, model: Object.keys(j.modelUsage ?? {})[0] ?? 'claude', session: s.sessionId,
+    return {text, model: Object.keys(j.modelUsage ?? {})[0] ?? 'claude', session: id,
       inputTokens: Number(j.usage?.input_tokens ?? 0) + Number(j.usage?.cache_read_input_tokens ?? 0) || estimate(prompt), outputTokens: Number(j.usage?.output_tokens ?? 0) || estimate(text)};
   };
 }

@@ -1,7 +1,7 @@
 import type {Command} from 'commander';
 import {readFileSync} from 'node:fs';
 import {claudeRepoRunner, claudeRunner, codexRunner, createGateway} from '../../agent-gateway/gateway.js';
-import {RepoSessions} from '../../agent-gateway/repo-sessions.js';
+import {RepoSessions, ReviewSessions} from '../../agent-gateway/repo-sessions.js';
 
 export function registerAgentGatewayCommand(program: Command): void {
   program.command('agent-gateway')
@@ -16,7 +16,7 @@ export function registerAgentGatewayCommand(program: Command): void {
     .action(o => {
       const repos = new RepoSessions();
       const server = createGateway({
-        runners: {claude: claudeRunner(o.claudeBinary), codex: codexRunner(o.codexBinary), repo: claudeRepoRunner(o.claudeBinary, repos)},
+        runners: {claude: claudeRunner(o.claudeBinary), codex: codexRunner(o.codexBinary), repo: claudeRepoRunner(o.claudeBinary, new ReviewSessions())},
         repos, agentTimeoutMs: {repo: 600_000, gemini: 900_000},
         token: (o.tokenFile ? readFileSync(o.tokenFile, 'utf8').trim() : process.env[o.tokenEnv]) || undefined,
         maxConcurrent: Number(o.maxConcurrent), timeoutMs: Number(o.timeoutSec) * 1000,
