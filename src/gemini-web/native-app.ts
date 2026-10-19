@@ -171,7 +171,8 @@ export async function sendClarification(driver: GeminiDriver, target: NativeTarg
 }
 
 export class NativeDeliveryError extends Error {
-  constructor(message: string, readonly permanent: boolean) { super(message); }
+  /** busy: the chat is working or holds the user's draft; wait for it, it is not a failure. */
+  constructor(message: string, readonly permanent: boolean, readonly busy = false) { super(message); }
 }
 export interface NativeTarget { title: string; folder: string; }
 
@@ -259,7 +260,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
     if (!seen.windowTitle.endsWith('— ' + target.title)) throw new NativeDeliveryError(`Selected window is "${seen.windowTitle}", not chat "${target.title}"`, true);
     // Transient states first: a busy chat or a draft must never turn into a permanent block.
     if (nodes.some(n => n.role === 'AXButton' && /^Stop response$/i.test(label(n))))
-      throw new NativeDeliveryError('Gemini is still generating in this chat; waiting for it to finish', false);
+      throw new NativeDeliveryError('Gemini is still generating in this chat; waiting for it to finish', false, true);
     if (!seen.composer) throw new NativeDeliveryError('Prompt box not found', false);
     if (seen.composer.value) {
       // After Stop, Gemini puts the last prompt back in the box. If that is this bridge's own
@@ -271,7 +272,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
       // that was never sent).
       const over = OURS.test(draft) &&
         ids.some(id => id === job.id || ['blocked', 'completed', 'cancelled'].includes(store.get(id)?.state ?? ''));
-      if (!over || !driver.clear) throw new NativeDeliveryError('The prompt box has an unsent draft; not overwriting it', false);
+      if (!over || !driver.clear) throw new NativeDeliveryError('The prompt box has an unsent draft; not overwriting it', false, true);
       await driver.clear(seen.composer.path, 'AXTextArea');
       seen = observe(nodes = await driver.tree());
       if (!seen.composer || seen.composer.value) throw new NativeDeliveryError('Could not clear the stale handoff draft', false);
@@ -328,7 +329,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
       if (claimed?.token) store.block(job.id, claimed.token, detail);
       return {state: 'blocked', detail};
     }
-    return {state: 'retry', detail};
+    return {state: error instanceof NativeDeliveryError && error.busy ? 'busy' : 'retry', detail};
   } finally {
     await driver.restore(previous);
   }

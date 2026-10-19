@@ -114,7 +114,7 @@ it('blocks on a missing or ambiguous chat title instead of picking another chat'
 it('never overwrites an unsent draft: retries later and leaves the job queued',async()=>{
   const {s,job,target}=await fixture(),g=fakeGemini({draft:'my own half-written prompt'});
   const r=await deliverNative(s,job,target,g.driver,fast);
-  expect(r.state).toBe('retry');expect(s.get(job.id)!.state).toBe('queued');expect(g.ui.composer).toBe('my own half-written prompt');
+  expect(r.state).toBe('busy');expect(s.get(job.id)!.state).toBe('queued');expect(g.ui.composer).toBe('my own half-written prompt');
 });
 it('after Send, an unconfirmed submission is blocked as uncertain and never resent',async()=>{
   const {s,job,target}=await fixture(),g=fakeGemini({ignoreSend:true});
@@ -210,7 +210,7 @@ it('waits instead of typing over a chat where Gemini is still generating',async(
   const {s,job,target}=await fixture(),g=fakeGemini();
   const tree=g.driver.tree;g.driver.tree=async()=>[...await tree(),{path:'0/0/0/2/9',role:'AXButton',desc:'Stop response'}];
   const r=await deliverNative(s,job,target,g.driver,fast);
-  expect(r.state).toBe('retry');expect(s.get(job.id)!.state).toBe('queued');expect(g.ui.transcript).toHaveLength(0);
+  expect(r.state).toBe('busy');expect(s.get(job.id)!.state).toBe('queued');expect(g.ui.transcript).toHaveLength(0);
 });
 it('a blocked job that Gemini had accepted no longer holds its chat for the next job',async()=>{
   const {s,n,claude,codex,jobs,job,target}=await fixture(),{driver}=fakeGemini();
@@ -237,7 +237,7 @@ it('after a user Stop: clears only its own stale handoff draft, ignores the Expa
 });
 it('never clears a draft the user wrote',async()=>{
   const {s,job,target}=await fixture(),g=fakeGemini({draft:'my own notes'});let cleared=false;g.driver.clear=async()=>{cleared=true;};
-  expect((await deliverNative(s,job,target,g.driver,fast)).state).toBe('retry');expect(cleared).toBe(false);
+  expect((await deliverNative(s,job,target,g.driver,fast)).state).toBe('busy');expect(cleared).toBe(false);
 });
 import {IdleGate} from '../gemini-web/native-app.js';
 it('waits for the user to be idle before bringing Gemini forward, but never forever',async()=>{

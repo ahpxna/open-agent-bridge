@@ -105,9 +105,10 @@ export function registerGeminiWebCommand(program: Command): void {
         codexBinary:o.codexBinary,instructionsPath:o.workerGuide,identity:o.identity,statePath:group.opts().state}) : undefined;
       // Native jobs: the relay itself types the job-scoped handoff into the exact existing
       // Gemini app chat. Transient failures retry once a minute (max 5); then the job is
-      // blocked with the reason so the owning Claude chat falls back, labelled.
+      // blocked with the reason so the owning Claude chat falls back, labelled. A busy chat
+      // is waited for instead (up to 3 hours).
       const driver:GeminiDriver|undefined=o.nativeDriver?appDriver(o.nativeDriver):undefined;
-      const attempts=new Map<string,{n:number;next:number}>();
+      const attempts=new Map<string,{n:number;next:number;busySince?:number}>();
       // Gemini hides its window unless frontmost, so each UI step brings it forward; do that
       // when the user is not typing/clicking (deliveries ≤3 min wait, clarifications ≤1 min,
       // check-ins ≤10 min).
@@ -126,6 +127,13 @@ export function registerGeminiWebCommand(program: Command): void {
         if(s.heldFor(target.folder))return;   // user takeover: the job stays queued
         const r=await deliverNative(s,job,target,driver!);
         console.error(`[Gemini native] ${job.id} → "${target.title}": ${r.state}${r.detail&&job.message.meta?.workflow!=='gateway-answer'?' — '+r.detail:''}`);
+        // A busy chat (Gemini still working, or the user's draft) is not a failure: look again
+        // every 3 minutes for up to 3 hours, then block with the reason.
+        if(r.state==='busy'){
+          a.busySince??=Date.now();a.next=Date.now()+180_000;attempts.set(job.id,a);
+          if(Date.now()-a.busySince>3*3600_000){const c=s.claim(900_000,job.id);if(c?.token)s.block(job.id,c.token,`Gemini chat stayed busy for 3 hours: ${r.detail}`);attempts.delete(job.id);}
+          return;
+        }
         if(r.state!=='retry'){attempts.delete(job.id);return;}
         a.n++;a.next=Date.now()+60_000;attempts.set(job.id,a);
         if(a.n>=5){const c=s.claim(900_000,job.id);if(c?.token)s.block(job.id,c.token,`Native Gemini delivery failed 5 times: ${r.detail}`);attempts.delete(job.id);}
