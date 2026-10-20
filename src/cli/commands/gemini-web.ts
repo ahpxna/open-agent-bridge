@@ -9,7 +9,7 @@ import { DeliveryJournal, AstraDispatcher } from '../../gemini-web/dispatcher.js
 import { ChannelTransport } from '../../client/channel-transport.js';
 import { localRegistry } from '../../gemini-web/relay.js';
 import { GeminiWebRelay } from '../../gemini-web/relay.js';
-import { appDriver, deliverNative, readJobLog, sendClarification, IdleGate, type GeminiDriver } from '../../gemini-web/native-app.js';
+import { appDriver, deliverNative, readJobLog, sendClarification, IdleGate, userAway, ScreenInUse, type GeminiDriver } from '../../gemini-web/native-app.js';
 import { takeOver, giveBack, listHolds } from '../../gemini-web/takeover.js';
 
 export function registerGeminiWebCommand(program: Command): void {
@@ -106,12 +106,13 @@ export function registerGeminiWebCommand(program: Command): void {
       // Native jobs: the relay itself types the job-scoped handoff into the exact existing
       // Gemini app chat. Transient failures retry once a minute (max 5); then the job is
       // blocked with the reason so the owning Claude chat falls back, labelled. A busy chat
-      // is waited for instead (up to 3 hours).
-      const driver:GeminiDriver|undefined=o.nativeDriver?appDriver(o.nativeDriver):undefined;
+      // is waited for instead (up to 3 hours). A job that cannot be routed is blocked the same way.
+      // Gemini hides its window unless frontmost. An operation that would bring it forward over
+      // the user's screen waits until the user is away (userAway), however many jobs are queued.
+      const driver:GeminiDriver|undefined=o.nativeDriver?appDriver(o.nativeDriver,{mayActivate:()=>userAway()}):undefined;
       const attempts=new Map<string,{n:number;next:number;busySince?:number}>();
-      // Gemini hides its window unless frontmost, so each UI step brings it forward; do that
-      // when the user is not typing/clicking (deliveries ≤3 min wait, clarifications ≤1 min,
-      // check-ins ≤10 min).
+      // When Gemini is already visible, steps still wait for a short pause in typing/clicking
+      // (deliveries ≤3 min, clarifications ≤1 min) so they never collide with the user's input.
       const idle=new IdleGate();
       const nativeDeliver=async(job:NonNullable<ReturnType<GeminiWebStore['get']>>)=>{
         const a=attempts.get(job.id)??{n:0,next:0};if(Date.now()<a.next)return;
@@ -121,11 +122,19 @@ export function registerGeminiWebCommand(program: Command): void {
         try{const r=n.jobRoute(job.message);target={title:r.title,folder:r.folder};}
         catch(error){
           if(job.message.meta?.workflow==='gateway-answer'){s.endAnswer(job.id,'Gemini native binding is unavailable');console.error(`[Gemini native] ${job.id}: binding unavailable`);}
-          else console.error(`[Gemini native] ${job.id}: ${String(error)}`);
+          else{
+            // A job that cannot be routed (plan not ready, source changed, identity mismatch) must
+            // not spin every tick and hold the queue: retry once a minute, then block it.
+            a.n++;a.next=Date.now()+60_000;attempts.set(job.id,a);
+            console.error(`[Gemini native] ${job.id}: ${String(error)}${a.n>=5?' — blocking after 5 tries':''}`);
+            if(a.n>=5){const c=s.claim(900_000,job.id);if(c?.token)s.block(job.id,c.token,`Not deliverable: ${error instanceof Error?error.message:String(error)}`);attempts.delete(job.id);}
+          }
           return;
         }finally{n.close();}
         if(s.heldFor(target.folder))return;   // user takeover: the job stays queued
         const r=await deliverNative(s,job,target,driver!);
+        // Waiting for the user to step away is neither a failure nor a busy chat.
+        if(r.state==='waiting'){a.next=Date.now()+30_000;attempts.set(job.id,a);return;}
         console.error(`[Gemini native] ${job.id} → "${target.title}": ${r.state}${r.detail&&job.message.meta?.workflow!=='gateway-answer'?' — '+r.detail:''}`);
         // A busy chat (Gemini still working, or the user's draft) is not a failure: look again
         // every 3 minutes for up to 3 hours, then block with the reason.
@@ -144,21 +153,32 @@ export function registerGeminiWebCommand(program: Command): void {
         const n=new NativeWorkflow(group.opts().state+'.native.sqlite');try{return n.jobPlan(job.message);}finally{n.close();}
       };
       const clarifyNext=new Map<string,number>();
+      // A clarification that never reached Gemini is reported to both chats at once.
+      const clarifyFailed=(job:NonNullable<ReturnType<GeminiWebStore['get']>>,c:{id:string;author:string;text:string},detail:string)=>{
+        const n=new NativeWorkflow(group.opts().state+'.native.sqlite');
+        try{n.notify(job.message,['claude','codex'],'clarify-failed:'+c.id,`Agent Bridge: the clarification from ${c.author} for job ${job.id} was NOT delivered to Gemini: ${detail}. Text: ${c.text.slice(0,500)}. Check argon_job(action="log", id="${job.id}") and resend or block the job; informational, no reply needed.`);}
+        catch(error){console.error(`[Gemini clarify] notify: ${String(error)}`);}finally{n.close();}
+      };
+      const jobOver=(id:string)=>['blocked','completed','cancelled'].includes(s.get(id)?.state??'');
       const oversee=async()=>{
         for(const c of s.pendingClarifications()){
           if((clarifyNext.get(c.id)??0)>Date.now())continue;
           if(!await idle.ready('clarify:'+c.id,8,60_000))return;
           const job=s.get(c.jobId);
-          if(!job||!['submitted','submitting'].includes(job.state)){s.markClarification(c.id,'failed','Job is no longer running in Gemini');continue;}
+          if(!job||!['submitted','submitting'].includes(job.state)){
+            s.markClarification(c.id,'failed','Job is no longer running in Gemini');if(job)clarifyFailed(job,c,'the job is no longer running in Gemini');continue;}
           const p=planOf(job);if(s.heldFor(p.route.folder))continue;
-          const r=await sendClarification(driver!,{title:p.route.title,folder:p.route.folder},job.id,c.author,c.text);
+          const r=await sendClarification(driver!,{title:p.route.title,folder:p.route.folder},job.id,c.author,c.text,{jobOver});
+          if(r.state==='waiting'){clarifyNext.set(c.id,Date.now()+30_000);return;}
           const final=r.state==='retry'&&c.attempts>=4?'failed':r.state==='retry'?'pending':r.state;
           s.markClarification(c.id,final,r.detail);clarifyNext.set(c.id,Date.now()+20_000);
+          if(final==='failed')clarifyFailed(job,c,r.detail??'unknown');
           console.error(`[Gemini clarify] ${job.id} → "${p.route.title}": ${final}${r.detail?' — '+r.detail:''}`);
           return;
         }
+        // Check-ins only read the screen, so they run only while the user is away.
         const job=s.oversightDue(300_000)[0];if(!job)return;
-        if(!await idle.ready('checkin:'+job.id,15,600_000))return;
+        if(!await userAway())return;
         if(job.message.meta?.workflow==='gateway-answer'){
           const n=new NativeWorkflow(group.opts().state+'.native.sqlite');
           try{
@@ -223,7 +243,7 @@ export function registerGeminiWebCommand(program: Command): void {
               if(job.message.meta?.workflow==='gateway-answer')continue; // never wake a CLI/controller fallback
               try{await dispatcher?.wakeGemini(job);}catch(error){console.error(`[Gemini route] ${queued.id}: ${String(error)}`);}
             }
-            if(driver){try{await oversee();}catch(error){console.error(`[Gemini check-in] ${String(error)}`);}}
+            if(driver){try{await oversee();}catch(error){if(!(error instanceof ScreenInUse))console.error(`[Gemini check-in] ${String(error)}`);}}
             await dispatcher?.tick();
           }
           catch (err) { if (o.once) throw err; console.error(`[Gemini web] Retry in 5s: ${String(err)}`); }

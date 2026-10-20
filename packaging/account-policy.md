@@ -35,15 +35,26 @@ files). When reporting work, name the changed files, who changed them, and how t
 `python3 ~/AgentBridge/source/scripts/edit-ledger.py list --path <file>` then
 `... rollback <id>` (dry run) / `--yes`. Do not write change notes into source files.
 
-## Prefer Gemini; spend Codex sparingly (user requirement, 2026-10-19)
-Give implementation, research and drafting to Gemini Argon whenever it fits. Use
-Codex only for what needs it:
+## Prefer Gemini; Codex only in the AppOS pipeline (user requirement, 2026-10-19)
+Give implementation, research and drafting to Gemini Argon whenever it fits. Codex now
+works only inside the AppOS (job-apply-os) pipeline, and there only for what needs it:
 - confirming a plan hash;
 - the final audit of a queued change.
-Never wake Codex just to inform it, ask a status question, or for a task Gemini or a
-local check can do. Batch questions to Codex into one message. When Codex is out of
-quota, or its 5-hour window is being used faster than it can last 3–4 hours, use the
-labelled Claude review instead of waiting or retrying.
+In every other project, never wake Codex: no plan confirmation, audit, question,
+status message or report. Claude does the labelled self-review in its place and never
+calls it a Codex audit. Codex work already in progress may finish: if this rule
+conflicts with it, let Codex finish the current work, then stop using it.
+Inside AppOS, never wake Codex just to inform it, ask a status question, or for a task
+Gemini or a local check can do. Batch questions to Codex into one message. When Codex
+is out of quota, or its 5-hour window is being used faster than it can last 3–4 hours,
+use the labelled Claude review instead of waiting or retrying.
+Token budget, most to least: Gemini, then Claude, then Codex; give work to the one with
+the most room. To make Codex last, use a slightly weaker model, or Astra at medium, high
+or extra high (xhigh) effort, whichever fits the task. Astra Ultra is allowed only when a
+task truly needs it, never as the default: maximum effort overthinks easy work and makes
+mistakes more likely.
+The tracker chat below is exempt (user, 2026-10-19): keep sending progress reports to
+it. While Codex is out of quota the bridge holds them and delivers after the reset.
 
 ## Chats: reuse first, the bridge may create one (user requirement, 2026-10-19)
 Reuse the project's existing Claude, Codex or Gemini chat whenever it can do the work.

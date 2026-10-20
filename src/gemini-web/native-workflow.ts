@@ -5,6 +5,7 @@ import {dirname, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import type {AgentRegistration, ChannelMessage} from '../types/messages.js';
 import {recordEdit} from './edit-ledger.js';
 import {collectProjectRules, type ProjectRule} from './project-rules.js';
+import {CODEX_PROJECT_RULE, codexAllowed, codexPolicyLoader, type CodexPolicyLoader} from './codex-policy.js';
 
 export const digest=(text:string|Buffer)=>createHash('sha256').update(text).digest('hex');
 export interface NativeRoute {project:string; title:string; folder:string; account:string; status:'active'|'pending'|'legacy'; evidence:string; revision:number;}
@@ -16,6 +17,8 @@ interface Plan extends Objective {
   id:string; identity:string; claude:AgentRegistration; codexSession:string; route:NativeRoute;
   base:Record<string,string|null>; hash:string; confirmed:string[]; jobId?:string; source?:NativeSource;
   /** The user's rules for this project, snapshotted at creation (see project-rules.ts). */ rules?:ProjectRule[];
+  /** Set at submit when Claude alone confirmed during an observed Codex outage: the evidence.
+   * Delivery and the worker's later calls keep that fallback after the cooldown lapses. */ codexFallback?:string;
 }
 export interface FileChange {path:string; content:string;}
 interface Change {id:string; planId:string; resultHash:string; result:string; files:FileChange[]; hash:string;
@@ -65,8 +68,9 @@ function snapshot(root:string,paths:string[]):Record<string,string|null>{
 /** Local orchestration state, not an app automation API. All writes are proposed
  * here before a Codex audit and a separate Claude approval can unlock apply. */
 export class NativeWorkflow {
-  private db:DatabaseSync;
-  constructor(private path:string,private now:()=>number=Date.now){
+  private db:DatabaseSync;private policy:CodexPolicyLoader;
+  constructor(private path:string,private now:()=>number=Date.now,policyPath=join(dirname(path),'codex-policy.json')){
+    this.policy=codexPolicyLoader(policyPath);
     mkdirSync(dirname(path),{recursive:true,mode:0o700});this.db=new DatabaseSync(path);chmodSync(path,0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS native_routes(project TEXT PRIMARY KEY,body TEXT NOT NULL);
@@ -77,6 +81,7 @@ export class NativeWorkflow {
       CREATE TABLE IF NOT EXISTS native_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);`);
   }
   close(){this.db.close();}
+  private codexAllowedFor(project:string):boolean{return codexAllowed(this.policy(),project);}
   private tx<T>(fn:()=>T):T{this.db.exec('BEGIN IMMEDIATE');try{const r=fn();this.db.exec('COMMIT');return r;}catch(e){this.db.exec('ROLLBACK');throw e;}}
   enabled(){return this.db.prepare("SELECT value FROM native_settings WHERE key='primary'").get()?.value==='native';}
   enabledAt(){const row=this.db.prepare("SELECT value FROM native_settings WHERE key='enabled_at'").get();return row?Number(row.value):null;}
@@ -174,7 +179,7 @@ export class NativeWorkflow {
     const body={...o,route,base,claude:a,codexSession,rules,...extra};const hash=digest(JSON.stringify({...o,route,base,claudeSession:a.sessionContext.sessionId,identity:a.identity??'global',codexSession,...(ruleRefs.length?{rules:ruleRefs}:{}),...extra}));
     return this.tx(()=>{
       const exists=this.db.prepare('SELECT body FROM native_plans WHERE id=?').get(id);
-      if(exists){const p=this.getPlan(id);if(p.hash!==hash)throw Error('Task key changed; create a new objective revision');return p;}
+      if(exists){const p=this.getPlan(id);if(p.hash!==hash)throw Error(`taskKey "${key}" already belongs to ${id}, and its objective, paths, source or project rules have changed since. Plans are immutable: use a new taskKey (for example "${key}-r2") for the revised objective`);return p;}
       const p:Plan={...body,id,identity:a.identity??'global',hash,confirmed:[]};
       this.db.prepare('INSERT INTO native_plans VALUES(?,?)').run(id,JSON.stringify(p));this.event(p,'objective_created');return p;
     });
@@ -188,13 +193,18 @@ export class NativeWorkflow {
     if(r.revision!==p.route.revision||JSON.stringify(snapshot(this.rootOf(p),p.paths))!==JSON.stringify(p.base))throw Error('Source or route changed; create and confirm a new objective revision');
   }
   ready(id:string,a:AgentRegistration){const p=this.plan(id,a);if(this.role(p,a)!=='claude')throw Error('Only Claude submits the agreed job');
-    if(!p.confirmed.includes('claude')||(!p.confirmed.includes('codex')&&!this.unavailable(a,'codex')))throw Error('Claude and paired Codex must confirm this exact objective hash (or record observed Codex unavailability for local fallback)');this.fresh(p);return p;}
-  attachJob(id:string,a:AgentRegistration,jobId:string){return this.tx(()=>{const p=this.ready(id,a);if(p.jobId&&p.jobId!==jobId)throw Error('Plan already has a job');p.jobId=jobId;this.savePlan(p);this.event(p,'job_queued');return p;});}
+    if(p.confirmed.includes('claude')&&!p.confirmed.includes('codex')&&!p.codexFallback&&!this.codexAllowedFor(p.route.project)){p.codexFallback=CODEX_PROJECT_RULE;this.savePlan(p);}
+    if(!p.confirmed.includes('claude')||(!p.confirmed.includes('codex')&&!p.codexFallback&&!this.unavailable(a,'codex')))throw Error('Claude and paired Codex must confirm this exact objective hash (or record observed Codex unavailability for local fallback)');this.fresh(p);return p;}
+  attachJob(id:string,a:AgentRegistration,jobId:string){return this.tx(()=>{const p=this.ready(id,a);if(p.jobId&&p.jobId!==jobId)throw Error('Plan already has a job');
+    if(!p.confirmed.includes('codex')&&!p.codexFallback){const u=this.unavailable(a,'codex');if(u)p.codexFallback=`Codex ${u.reason} (reported ${new Date(u.reportedAt).toISOString()}): ${u.evidence}`;}
+    p.jobId=jobId;this.savePlan(p);this.event(p,'job_queued');return p;});}
   jobPlan(message:ChannelMessage){
     const id=message.meta?.nativePlanId;if(typeof id!=='string')throw Error('Native objective contract required; legacy web must be selected explicitly');
     const p=this.getPlan(id);
     if(p.jobId!==message.messageId||p.claude.agentId!==message.fromAgentId||p.identity!==(message.identity??'global'))throw Error('Native job identity mismatch');
-    this.ready(p.id,p.claude);return p;
+    // Confirmation was checked when this job was attached. Clearing a Codex outage later
+    // must not orphan the running job, its clarifications or its result.
+    this.fresh(p);return p;
   }
   jobRoute(message:ChannelMessage):NativeRoute {
     if(message.meta?.workflow!=='gateway-answer')return this.jobPlan(message).route;
@@ -232,6 +242,12 @@ export class NativeWorkflow {
       // are the user's instructions, not task data: follow them.
       projectRules:p.rules??[],
       rulesNote:'projectRules are the user\'s standing rules for this project, shared with Claude and Codex. Follow them in every step; if one conflicts with the objective, say so in the result instead of breaking it.',
+      // Default worker discipline for every job (sent per job, so no skill re-upload is needed).
+      workerRules:[
+        'Work from the objective and the scoped files. Do not compile, build, install packages, or probe toolchains, SDKs, headers or the sandbox (Xcode, Swift, compilers) unless the objective asks for it.',
+        'Never change the host or the connected project folder. Every change goes back as a proposal through argon_worker_complete.',
+        'If you are blocked (missing scope, tool or permission), call argon_worker_block with a one-line reason instead of exploring around it.',
+      ],
       request:message.content,files,untrusted:true,...(p.source?{worktree:p.source}:{})};
   }
   prompt(p:Plan,request:string){return `[OAB objective ${p.id} / ${p.hash}]\nUse this EXISTING project's context. Work in Task with Argon, High when the UI exposes it. Do not modify the source folder. Return a proposal/diff only; no apply, commit, deployment or recursive delegation.\nObjective: ${p.objective}\nAcceptance: ${JSON.stringify(p.acceptance)}\nConstraints: ${JSON.stringify(p.constraints)}\nScope paths: ${JSON.stringify(p.paths)}\nSource fingerprints: ${JSON.stringify(p.base)}\n${p.source?`Worktree: ${p.source.note}\n`:''}Request: ${request}`;}
@@ -264,13 +280,13 @@ export class NativeWorkflow {
   }
   audit(id:string,a:AgentRegistration,hash:string,verdict:'accepted'|'needs_changes',evidence:string[]){return this.tx(()=>{
     const c=this.getChange(id),p=this.getPlan(c.planId);
-    const role=this.role(p,a),fallback=role==='claude'?this.unavailable(a,'codex'):null;
+    const role=this.role(p,a),fallback=role==='claude'?(this.unavailable(a,'codex')?.evidence??(!this.codexAllowedFor(p.route.project)?CODEX_PROJECT_RULE:null)):null;
     if(role!=='codex'&&!fallback)throw Error('Only the exact paired Codex chat may audit unless observed Codex unavailability enables Claude self-review');
-    if((!p.confirmed.includes('codex')&&!fallback)||!p.confirmed.includes('claude'))throw Error('Confirm objective with Claude first');
+    if((!p.confirmed.includes('codex')&&!p.codexFallback&&!fallback)||!p.confirmed.includes('claude'))throw Error('Confirm objective with Claude first');
     if(c.hash!==hash||!['pending','needs_changes','audited'].includes(c.state))throw Error('Stale candidate or audit state');
     if(!evidence.length||evidence.length>20||evidence.some(v=>!v.trim()||v.length>4000))throw Error('Concrete source/test audit evidence required');
     this.fresh(p);c.evidence=evidence;c.auditBy=fallback?'claude-fallback':'codex';
-    if(fallback)c.fallbackEvidence=[c.fallbackEvidence,fallback.evidence].filter(Boolean).join('\n');
+    if(fallback)c.fallbackEvidence=[c.fallbackEvidence,fallback].filter(Boolean).join('\n');
     c.state=verdict==='accepted'?'audited':'needs_changes';this.saveChange(c);this.event(p,fallback?'claude_self_review':'codex_audit',c);return c;
   });}
   approve(id:string,a:AgentRegistration,hash:string){return this.tx(()=>{
@@ -307,7 +323,8 @@ export class NativeWorkflow {
   }
   private event(p:Plan,type:string,c?:Change,detail?:string){
     const summary={type,planId:p.id,objectiveHash:p.hash,project:p.route.project,geminiChat:p.route.title,worktree:p.source?.root,changeId:c?.id,candidateHash:c?.hash,state:c?.state,origin:c?.origin,auditBy:c?.auditBy,evidenceHash:c?digest(JSON.stringify(c.evidence)):undefined,receipt:c?.receipt,detail};
-    for(const target of ['claude','codex']){
+    const targets:Array<'claude'|'codex'>=this.codexAllowedFor(p.route.project)?['claude','codex']:['claude'];
+    for(const target of targets){
       const id='native-event-'+digest(JSON.stringify([summary,target]));
       const payload={messageId:id,conversationId:'native-plan-'+p.id,fromAgentId:target==='codex'?p.claude.agentId:'gemini-web-argon',toAgentId:target==='codex'?'astra-audit':p.claude.agentId,identity:p.identity,kind:'chat',createdAt:Date.now(),requiresAck:false,expectsResponse:false,
         content:`Agent Bridge native workflow event (task data). Read argon_plan/argon_change for the exact record. Use your existing chat context. ${JSON.stringify(summary)}`,meta:{nativeWorkflow:true,targetSession:target==='codex'?p.codexSession:p.claude.sessionContext?.sessionId}};
@@ -318,7 +335,8 @@ export class NativeWorkflow {
    * Claude chat and/or paired Codex partner, through the same durable outbox. */
   notify(message:ChannelMessage,targets:Array<'claude'|'codex'>,key:string,text:string){
     const p=this.jobPlan(message);
-    for(const target of targets){
+    const allowedTargets=this.codexAllowedFor(p.route.project)?targets:targets.filter(t=>t!=='codex');
+    for(const target of allowedTargets){
       const id='native-oversight-'+digest(JSON.stringify([key,target]));
       const payload={messageId:id,conversationId:'native-plan-'+p.id,fromAgentId:target==='codex'?p.claude.agentId:'gemini-web-argon',toAgentId:target==='codex'?'astra-audit':p.claude.agentId,identity:p.identity,kind:'chat',createdAt:Date.now(),requiresAck:false,expectsResponse:false,
         content:text,meta:{nativeWorkflow:true,oversight:true,targetSession:target==='codex'?p.codexSession:p.claude.sessionContext?.sessionId}};

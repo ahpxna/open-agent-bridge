@@ -124,3 +124,80 @@ it('records every applied change in the shared edit ledger with who changed it a
  expect(e.files[0].path).toBe(join(project,'code.txt'));
  expect(readFileSync(join(root,'edit-history','blobs',e.files[0].sha256.slice(0,2),e.files[0].sha256),'utf8')).toBe('before');
 });
+it('a running job keeps its plan after the Codex outage is cleared, even if no fallback was recorded at submit',async()=>{
+ const {n,path,claude,create}=fixture(),p=create();n.confirm(p.id,claude,p.hash);
+ n.reportUnavailable(claude,'codex','quota','Actual Codex usage limit message');
+ const s=new GeminiWebStore(path);clean.push(()=>s.close());
+ const job=await new ArgonJobs(s,claude,async m=>m,n).submit('task','Do it',undefined,p.id) as any;
+ // A plan attached by an older build carries no codexFallback.
+ (n as any).savePlan({...n.plan(p.id,claude),codexFallback:undefined});
+ n.clearUnavailable(claude,'codex');
+ expect(()=>n.ready(p.id,claude)).toThrow('confirm');          // a NEW submit still needs Codex
+ expect(n.jobRoute(s.get(job.id)!.message).title).toBe('Existing project');
+});
+it('reusing a taskKey for a different objective names the plan and a fresh key',()=>{
+ const {n,claude,codex,create}=fixture(),p=create();
+ const revise=()=>n.create(claude,codex.sessionContext!.sessionId,'task',{objective:'Revised objective',acceptance:['Exact expected content'],constraints:['No direct writes'],paths:['code.txt']});
+ expect(revise).toThrow(`taskKey "task" already belongs to ${p.id}`);
+ expect(revise).toThrow('"task-r2"');
+});
+it('a Claude-only plan submitted during an observed Codex outage stays deliverable after the cooldown lapses',async()=>{
+ const {n,path,claude,create}=fixture(),p=create();n.confirm(p.id,claude,p.hash);
+ n.reportUnavailable(claude,'codex','quota','Actual Codex usage limit message',Date.now()+60_000);
+ const s=new GeminiWebStore(path);clean.push(()=>s.close());
+ const job=await new ArgonJobs(s,claude,async m=>m,n).submit('task','Do it',undefined,p.id) as any;
+ const msg=s.get(job.id)!.message;expect(msg.expiresAt).toBeGreaterThan(Date.now()+5*3600_000);
+ // An hour later: the outage record has lapsed, the job still waits in the queue.
+ const later=new NativeWorkflow(path+'.native.sqlite',()=>Date.now()+3_600_000),s2=new GeminiWebStore(path,()=>Date.now()+3_600_000);
+ clean.push(()=>{later.close();s2.close();});
+ expect(later.unavailable(claude,'codex')).toBeNull();
+ expect(later.jobRoute(msg).title).toBe('Existing project');
+ expect(later.plan(p.id,claude).codexFallback).toContain('usage limit');
+ expect(s2.claim(60_000,job.id)?.state).toBe('leased');
+ // Without a submit during the outage, a Claude-only plan still needs Codex.
+ const q=create('other');later.confirm(q.id,claude,q.hash);expect(()=>later.ready(q.id,claude)).toThrow('confirm');
+});
+it('in a project not on the allowlist, a Claude-only plan passes ready/attachJob with codexFallback naming the rule, no outage, and no astra-audit event',()=>{
+ const {n,root,claude,create}=fixture();
+ writeFileSync(join(root,'codex-policy.json'),JSON.stringify({allowProjects:[join(root,'job-apply-os')]}));
+ const p=create('disallowed');
+ n.confirm(p.id,claude,p.hash);
+ expect(n.unavailable(claude,'codex')).toBeNull();
+ const readyPlan=n.ready(p.id,claude);
+ expect(readyPlan.codexFallback).toContain('Codex reserved for allowlisted projects by user rule (2026-10-19)');
+ const attached=n.attachJob(p.id,claude,'job-disallowed');
+ expect(attached.codexFallback).toContain('Codex reserved for allowlisted projects by user rule (2026-10-19)');
+ expect(n.unavailable(claude,'codex')).toBeNull();
+ expect(n.outbox().some(e=>e.payload.toAgentId==='astra-audit')).toBe(false);
+ expect(n.outbox().some(e=>e.payload.toAgentId===claude.agentId)).toBe(true);
+});
+it('in a project not on the allowlist, Claude can audit with claude-fallback and no outage; in an allowlisted project the existing rule still applies',()=>{
+ const {n,root,project,claude,codex,create}=fixture();
+ const policyFile=join(root,'codex-policy.json');
+ writeFileSync(policyFile,JSON.stringify({allowProjects:[join(root,'job-apply-os')]}));
+ const p=create('self-audit');
+ n.confirm(p.id,claude,p.hash);
+ n.attachJob(p.id,claude,'job-self-audit');
+ const c=n.record(p.id,'Proposed replacement',[{path:'code.txt',content:'after'}]);
+ expect(n.unavailable(claude,'codex')).toBeNull();
+ const audited=n.audit(c.id,claude,c.hash,'accepted',['Verified against source and tests']);
+ expect(audited.auditBy).toBe('claude-fallback');
+ expect(audited.fallbackEvidence).toContain('Codex reserved for allowlisted projects by user rule (2026-10-19)');
+ expect(n.outbox().some(e=>e.payload.toAgentId==='astra-audit')).toBe(false);
+ n.approve(c.id,claude,c.hash);
+ expect(n.apply(c.id,claude,c.hash).state).toBe('applied');
+ expect(readFileSync(join(project,'code.txt'),'utf8')).toBe('after');
+
+ // Now allowlist this project: Codex confirmation and audit are required again unless an outage is recorded.
+ writeFileSync(project+'/code.txt','before-2');
+ writeFileSync(policyFile,JSON.stringify({allowProjects:[project]}));
+ const pAllowed=create('allowed-project');
+ n.confirm(pAllowed.id,claude,pAllowed.hash);
+ expect(()=>n.ready(pAllowed.id,claude)).toThrow('confirm');
+ n.confirm(pAllowed.id,codex,pAllowed.hash);
+ n.attachJob(pAllowed.id,claude,'job-allowed');
+ const cAllowed=n.record(pAllowed.id,'Second replacement',[{path:'code.txt',content:'after-2'}]);
+ expect(()=>n.audit(cAllowed.id,claude,cAllowed.hash,'accepted',['Self review'])).toThrow('Codex');
+ expect(n.audit(cAllowed.id,codex,cAllowed.hash,'accepted',['Codex audited']).auditBy).toBe('codex');
+ expect(n.outbox().some(e=>e.payload.toAgentId==='astra-audit')).toBe(true);
+});

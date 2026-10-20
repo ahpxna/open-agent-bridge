@@ -6,6 +6,7 @@ import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {SessionRouter, localThreads, readImports} from '../gemini-web/session-router.js';
 import {ArgonJobs} from '../gemini-web/jobs.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
+import {resolveId, jobVisible} from '../gemini-web/short-ids.js';
 import {takeOver, giveBack, listHolds} from '../gemini-web/takeover.js';
 import {ChannelTransport} from '../client/channel-transport.js';
 import type {AgentRegistration} from '../types/messages.js';
@@ -26,7 +27,7 @@ export function registerArgonTools(server:McpServer,owner:(meta:Record<string,un
   server.registerTool('argon_submit',{
     description:'Delegate a substantial bounded analysis/draft to Argon High without repeating that work locally. Automatic use is user-authorized via argon-team workflow. Use only task content authorized for Gemini; the user authorizes relevant task-scoped code context, but exclude secrets and unrelated private data. Stable taskKey makes retries idempotent within THIS exact chat. Native Task is primary when enabled: requires a confirmed planId owned by Claude. Returns queued, not completed. Use the existing native chat via approved Computer Use after claiming. Explicit legacyWeb keeps the old path available.',
     inputSchema:{planId:z.string().optional().describe('Confirmed native objective plan ID; required when native Task is primary'),legacyWeb:z.boolean().optional().describe('Explicit legacy web use only; never an automatic fallback'),taskKey:z.string().min(1).max(128),prompt:z.string().min(1).max(256000),contextBundle:z.string().optional().describe('Local context-pack manifest path prepared for this authorized task. Never send the local path itself to Gemini. Worker reviews it and uploads selected files via approved browser tools.')}
-  },async(input,extra)=>run(extra._meta,j=>j.submit(input.taskKey,input.prompt,input.contextBundle,input.planId,input.legacyWeb)));
+  },async(input,extra)=>run(extra._meta,(j,n,a)=>j.submit(input.taskKey,input.prompt,input.contextBundle,input.planId&&resolveId(input.planId,()=>n.plans(a).map(p=>p.id)),input.legacyWeb)));
   server.registerTool('argon_jobs',{
     description:'Compact status of up to 20 Argon jobs owned by THIS chat. No other project context. Use before duplicating or retrying a task.',inputSchema:{}
   },async(_input,extra)=>run(extra._meta,j=>j.list()));
@@ -39,6 +40,7 @@ export function registerArgonTools(server:McpServer,owner:(meta:Record<string,un
       verdict:z.enum(['accepted','needs_changes']).optional(),evidence:z.array(z.string().min(1).max(2000)).min(1).max(20).optional()}
   },async(i,extra)=>run(extra._meta,(j,native,agent,store)=>{
     const required=(v:string|undefined,name:string)=>{if(!v)throw Error(`${name} is required`);return v;};
+    i={...i,id:resolveId(i.id,()=>store.list().map(x=>x.id),id=>jobVisible(store,native,agent,id))};
     if(i.action==='log'||i.action==='clarify'){
       // Oversight is open to the job's Claude owner and its exact paired Codex only.
       const job=store.get(i.id),planId=job?.message.meta?.nativePlanId;
@@ -99,6 +101,7 @@ export function registerArgonTools(server:McpServer,owner:(meta:Record<string,un
       constraints:z.array(z.string().max(4000)).max(40).optional(),paths:z.array(z.string().min(1)).min(1).max(200).optional()}
   },async(i,extra)=>run(extra._meta,async(_j,n,a)=>{
     if(i.action==='list')return n.plans(a);
+    if(i.id)i={...i,id:resolveId(i.id,()=>n.plans(a).map(p=>p.id))};
     if(i.action==='get'){if(!i.id)throw Error('id required');return n.plan(i.id,a);}
     if(i.action==='confirm'){if(!i.id||!i.hash)throw Error('id/hash required');return n.confirm(i.id,a,i.hash);}
     if(a.sessionContext?.provider!=='claude')throw Error('Contact your exact existing Claude counterpart to create the objective; do not create a substitute chat');
@@ -116,6 +119,8 @@ export function registerArgonTools(server:McpServer,owner:(meta:Record<string,un
       verdict:z.enum(['accepted','needs_changes']).optional(),evidence:z.array(z.string().min(1).max(4000)).min(1).max(20).optional()}
   },async(i,extra)=>run(extra._meta,(_j,n,a,store)=>{
     if(i.action==='list')return n.changes(a).map(({result,files,...c})=>({...c,paths:files.map(f=>f.path)}));
+    if(i.planId)i={...i,planId:resolveId(i.planId,()=>n.plans(a).map(p=>p.id))};
+    if(i.id)i={...i,id:resolveId(i.id,()=>n.changes(a).map(c=>c.id))};
     if(i.action==='stage_local'){if(!i.planId||!i.text||!i.files)throw Error('planId, text and files required');return n.recordLocal(i.planId,a,i.text,i.files);}
     if(i.action==='stage'){
       if(!i.planId||!i.files)throw Error('planId and files required');const p=n.plan(i.planId,a),job=p.jobId?store.get(p.jobId):undefined;

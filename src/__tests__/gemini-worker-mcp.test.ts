@@ -90,6 +90,17 @@ it('long work can renew a lease but has a finite four-hour cap, and blocking inf
  for(let i=0;i<47;i++){fresh.advance(300000);fresh.s.workerHeartbeat(other.id,bGrant.capability);}
  fresh.advance(300001);expect(()=>fresh.s.workerHeartbeat(other.id,bGrant.capability)).toThrow('expired');
 });
+it('an accepted job keeps its lease without heartbeats until the four-hour cap, so a silent long run can still submit',async()=>{
+ const {s,project,advance}=fixture(),a=project('A'),{id}=await a.queue(),{grant}=a.deliver(id);
+ s.workerContext(id,grant.capability);
+ advance(3*3600_000);s.ready();
+ expect(s.get(id)?.state).toBe('submitted');
+ expect(s.workerHeartbeat(id,grant.capability).leaseUntil).toBe(s.get(id)!.leaseUntil);  // never shortened
+ expect(s.workerComplete(id,grant.capability,'done after three silent hours',[],[])).toMatchObject({state:'completed'});
+ const b=project('B'),other=await b.queue(),bGrant=b.deliver(other.id).grant;
+ s.workerContext(other.id,bGrant.capability);advance(4*3600_000+1);s.ready();
+ expect(s.get(other.id)?.state).toBe('blocked');
+});
 it('MCP exposes only five worker tools and never coordinator, arbitrary read, audit or apply access',async()=>{
  const {path,project,s}=fixture(),a=project('A'),{id}=await a.queue(),{grant}=a.deliver(id);
  const server=createGeminiWorkerServer(path),client=new Client({name:'Gemini-fixture',version:'1'}),[x,y]=InMemoryTransport.createLinkedPair();

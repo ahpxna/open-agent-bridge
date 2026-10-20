@@ -198,6 +198,26 @@ it('clarifications: only for a running native job; typed into the exact chat wit
   s.markClarification(c.id,'sent');expect(s.pendingClarifications()).toHaveLength(0);
   expect(s.oversight(job.id).clarifications).toHaveLength(1);
 });
+it('clarifications wait while Gemini generates, replace only the bridge\'s own unsent text, and never a user draft',async()=>{
+  const {s,job,target}=await fixture(),g=fakeGemini();
+  await deliverNative(s,job,target,g.driver,fast);
+  const tree=g.driver.tree;let busy=true;
+  g.driver.tree=async()=>[...await tree(),...(busy?[{path:'0/0/0/2/9',role:'AXButton',desc:'Stop response'} as AxNode]:[])];
+  const before=g.ui.transcript.length;
+  expect(await sendClarification(g.driver,target,job.id,'Claude','Only touch code.txt',fast)).toMatchObject({state:'waiting'});
+  expect(g.ui.transcript).toHaveLength(before);expect(g.ui.composer).toBe('');
+  busy=false;g.driver.clear=async()=>{g.ui.composer='';};
+  // Left over from an earlier attempt for this same job: cleared and replaced.
+  g.ui.composer=`@argon-worker [OAB job ${job.id} · clarification from Claude] older text`;
+  expect((await sendClarification(g.driver,target,job.id,'Claude','Only touch code.txt',{...fast,jobOver:()=>false})).state).toBe('sent');
+  expect(g.ui.transcript.at(-1)).toBe(`@argon-worker [OAB job ${job.id} · clarification from Claude] Only touch code.txt`);
+  // A finished job's leftover is ours too; the user's own text never is.
+  g.ui.composer='@argon-worker [OAB job argon-0123456789abcdef0123] stale';
+  expect((await sendClarification(g.driver,target,job.id,'Codex','Second note',{...fast,jobOver:id=>id==='argon-0123456789abcdef0123'})).state).toBe('sent');
+  g.ui.composer='my own half-written question';
+  expect(await sendClarification(g.driver,target,job.id,'Codex','Third note',{...fast,jobOver:()=>true})).toMatchObject({state:'retry',detail:expect.stringContaining('unsent draft')});
+  expect(g.ui.composer).toBe('my own half-written question');
+});
 it('a lease that expires after submission blocks the job and tells the Claude chat it is not done',async()=>{
   const {s,job,target}=await fixture(),{driver}=fakeGemini();
   await deliverNative(s,job,target,driver,fast);
@@ -205,6 +225,23 @@ it('a lease that expires after submission blocks the job and tells the Claude ch
   s.ready();
   expect(s.get(job.id)!.state).toBe('blocked');
   expect(s.outbox().some(o=>o.payload.meta?.blocked&&/not done/.test(o.payload.content))).toBe(true);
+});
+it('a hidden sidebar: presses only its own toggle and delivers; without a toggle the job waits (busy), never a counted failure',async()=>{
+  const hide=(g:ReturnType<typeof fakeGemini>,toggle?:string)=>{
+    let shown=false;const pressed:string[]=[];const tree=g.driver.tree,press=g.driver.press;
+    g.driver.tree=async()=>shown?tree():[...(await tree()).filter(n=>!n.path.startsWith('0/0/0/0/3/0')),
+      ...(toggle?[{path:'0/0/0/0/1',role:'AXButton',desc:toggle} as AxNode]:[]),{path:'0/0/0/0/2',role:'AXButton',desc:'New chat'} as AxNode];
+    g.driver.press=async(path,role,name)=>{pressed.push(path);if(path==='0/0/0/0/1'){shown=true;return;}return press(path,role,name);};
+    return pressed;
+  };
+  {const {s,job,target}=await fixture(),g=fakeGemini(),pressed=hide(g,'Show sidebar');
+    expect((await deliverNative(s,job,target,g.driver,fast)).state).toBe('submitted');
+    expect(pressed[0]).toBe('0/0/0/0/1');expect(pressed.filter(p=>p==='0/0/0/0/1')).toHaveLength(1);}
+  {const {s,job,target}=await fixture(),g=fakeGemini(),pressed=hide(g);
+    const r=await deliverNative(s,job,target,g.driver,fast);
+    expect(r.state).toBe('busy');expect(r.detail).toContain('widen the Gemini window');
+    expect(s.get(job.id)!.state).toBe('queued');expect(pressed).toEqual([]);
+    expect(await sendClarification(g.driver,target,job.id,'Claude','note',fast)).toMatchObject({state:'waiting'});}
 });
 it('waits instead of typing over a chat where Gemini is still generating',async()=>{
   const {s,job,target}=await fixture(),g=fakeGemini();
@@ -247,4 +284,31 @@ it('waits for the user to be idle before bringing Gemini forward, but never fore
   idle=20;expect(await gate.ready('deliver:x',15,180_000)).toBe(true); // idle now
   idle=1;now=100_000;expect(await gate.ready('deliver:y',15,180_000)).toBe(false);
   now=100_000+180_000;expect(await gate.ready('deliver:y',15,180_000)).toBe(true); // waited long enough
+});
+import {userAway,readJobLog,ScreenInUse} from '../gemini-web/native-app.js';
+it('the user is away only after the idle threshold and while nothing keeps the display awake',async()=>{
+  const none='Assertion status system-wide:\n   PreventUserIdleDisplaySleep    0\n   PreventSystemSleep             0\n';
+  const video='Assertion status system-wide:\n   PreventUserIdleDisplaySleep    1\nListed by owning process:\n   pid 1(Google Chrome): PreventUserIdleDisplaySleep named: "Video Wake Lock"\n';
+  expect(await userAway(180,async()=>30,async()=>none)).toBe(false);     // typing/clicking
+  expect(await userAway(180,async()=>200,async()=>none)).toBe(true);
+  expect(await userAway(180,async()=>200,async()=>video)).toBe(false);   // watching a video
+  expect(await userAway(180,async()=>200,async()=>{throw Error('pmset');})).toBe(true);
+});
+it('while the user is at the computer, no operation brings Gemini forward: delivery and clarification wait, nothing is claimed or typed',async()=>{
+  const {s,job,target}=await fixture(),g=fakeGemini();
+  const pressed:string[]=[];
+  const guarded:GeminiDriver={...g.driver,
+    async activate(){throw new ScreenInUse('user is at the computer');},
+    async tree(){pressed.push('tree');return g.driver.tree();},
+  };
+  expect(await deliverNative(s,job,target,guarded,fast)).toMatchObject({state:'waiting'});
+  expect(s.get(job.id)!.state).toBe('queued');expect(s.get(job.id)!.token).toBeFalsy();
+  expect(pressed).toEqual([]);expect(g.ui.transcript).toHaveLength(0);
+  expect(g.ui.restored).toBe('/Applications/Google Chrome.app');
+  // Once the user steps away it delivers normally.
+  await deliverNative(s,job,target,g.driver,fast);
+  expect((await sendClarification(guarded,target,job.id,'Claude','Only touch code.txt',fast)).state).toBe('waiting');
+  expect(g.ui.transcript).toHaveLength(1);
+  await expect(readJobLog(guarded,target,job.id,0)).rejects.toBeInstanceOf(ScreenInUse);
+  expect(pressed).toEqual([]);
 });

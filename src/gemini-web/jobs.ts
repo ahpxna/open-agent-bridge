@@ -4,6 +4,9 @@ import {GeminiWebStore, type WebJob} from './store.js';
 import type {AgentRegistration,ChannelMessage} from '../types/messages.js';
 
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
+/** Native jobs wait in one queue across the Gemini app (dev jobs take 15–20 min each, and a
+ * busy chat is waited for up to 3 h), so they get a longer delivery window than web jobs. */
+export const NATIVE_DELIVERY_MS=6*3600_000, WEB_DELIVERY_MS=1_800_000;
 export class ArgonJobs {
   constructor(private store:GeminiWebStore,private owner:AgentRegistration,
     private post:(message:ChannelMessage)=>Promise<ChannelMessage>, private native?:NativeWorkflow){
@@ -34,7 +37,7 @@ export class ArgonJobs {
     const message=await this.post({messageId:id,
       conversationId:'argon-chat-'+hash(JSON.stringify([this.owner.identity??'global',this.owner.agentId])),
       fromAgentId:this.owner.agentId,toAgentId:'gemini-web-argon',identity:this.owner.identity??'global',
-      kind:'task_request',content,createdAt:Date.now(),expiresAt:Date.now()+1_800_000,
+      kind:'task_request',content,createdAt:Date.now(),expiresAt:Date.now()+(plan?NATIVE_DELIVERY_MS:WEB_DELIVERY_MS),
       expectsResponse:true,requiresAck:true,meta:{workflow:'argon-team',auditStatus:'pending',...(plan?{nativePlanId:plan.id,nativeRoute:plan.route}:{}),...(legacyWeb?{legacyWeb:true}:{}),...(contextBundle?{contextBundle}:{} )}});
     this.store.enqueue(message);
     return this.status(id);

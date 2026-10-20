@@ -30,9 +30,12 @@ export interface GeminiDriver {
 export const label = (n: AxNode) => n.title || n.desc || n.value || n.help || '';
 const all = (n: AxNode) => [n.title, n.desc, n.value, n.help, n.placeholder, n.id].filter(Boolean).join(' | ');
 
+/** Bringing Gemini forward would switch the user's screen while they use the computer. */
+export class ScreenInUse extends Error {}
 /** Runs ArgonGeminiDriver.app through LaunchServices (`open -W`), so the helper app —
- * not the bridge's node process — holds the Accessibility grant. */
-export function appDriver(appPath: string): GeminiDriver {
+ * not the bridge's node process — holds the Accessibility grant. `mayActivate` decides
+ * whether an operation may start by bringing a hidden Gemini window forward. */
+export function appDriver(appPath: string, opts: {mayActivate?: () => Promise<boolean>} = {}): GeminiDriver {
   const call = async (args: string[], text?: string) => {
     const dir = mkdtempSync(join(tmpdir(), 'argon-driver-'));
     const out = join(dir, 'out.json');
@@ -58,16 +61,24 @@ export function appDriver(appPath: string): GeminiDriver {
   // Background first: when Gemini's window is on the current desktop (e.g. "Assign To:
   // All Desktops", not full screen) Accessibility can read it, set text and press Send
   // without bringing Gemini forward. Only if it is not visible, bring it to the front.
-  const ensureWindow = async () => {
-    if ((await call(['tree', '0'])).nodes.length) return;
+  const visible = async () => (await call(['tree', '0'])).nodes.length > 0;
+  const bringForward = async () => {
     for (const deadline = Date.now() + 5000; ; await sleep(200)) {
       await call(['activate']);
-      if ((await call(['tree', '0'])).nodes.length) return;
+      if (await visible()) return;
       if (Date.now() > deadline) throw Error('Gemini window not visible');
     }
   };
+  const ensureWindow = async () => { if (!(await visible())) await bringForward(); };
   return {
-    async activate() { await ensureWindow(); },
+    // Every operation starts here. The steps inside it may re-show the window freely,
+    // but starting one must not pull Gemini over the screen the user is working on.
+    async activate() {
+      if (await visible()) return;
+      if (opts.mayActivate && !(await opts.mayActivate()))
+        throw new ScreenInUse('Gemini is not on your screen and you are using the computer; waiting until you step away to bring it forward');
+      await bringForward();
+    },
     async tree(depth = 60) { await ensureWindow(); return (await call(['tree', String(depth)])).nodes; },
     async press(path, role, l) { await ensureWindow(); await call(['press', path, role, ...(l === undefined ? [] : [l])]); },
     async type(path, role, text) { await ensureWindow(); return (await call(['type', path, role], text)).value ?? ''; },
@@ -112,6 +123,7 @@ export function jobLog(nodes: AxNode[], marker: string): JobLog | undefined {
 async function selectChat(driver: GeminiDriver, target: NativeTarget, settle: number): Promise<AxNode[]> {
   let nodes = await driver.tree();
   if (!observe(nodes).windowTitle.endsWith('— ' + target.title)) {
+    nodes = await withSidebar(driver, nodes, settle);
     const row = sidebarChat(nodes, target.title);
     await driver.press(row.path, row.role, label(row));
     for (const deadline = Date.now() + 6 * settle; ;) {
@@ -126,7 +138,7 @@ async function selectChat(driver: GeminiDriver, target: NativeTarget, settle: nu
 /** Read-only look at the job's chat; restores the app the user was in. */
 export async function readJobLog(driver: GeminiDriver, target: NativeTarget, jobId: string, settle = 1200): Promise<JobLog | undefined> {
   const previous = await driver.frontApp();
-  try { return jobLog(await selectChat(driver, target, settle), `[OAB job ${jobId}]`); }
+  try { await driver.activate(); return jobLog(await selectChat(driver, target, settle), `[OAB job ${jobId}]`); }
   finally { await driver.restore(previous); }
 }
 /**
@@ -138,17 +150,31 @@ export async function readJobLog(driver: GeminiDriver, target: NativeTarget, job
 export const SKILL_TAG = '@argon-worker';
 const OURS = /^(@argon-worker\s+)?\[OAB job /;
 export async function sendClarification(driver: GeminiDriver, target: NativeTarget, jobId: string, author: string, text: string,
-  opts: {settleMs?: number; confirmMs?: number} = {}): Promise<{state: 'sent' | 'retry' | 'failed'; detail?: string}> {
+  opts: {settleMs?: number; confirmMs?: number; jobOver?: (id: string) => boolean} = {}): Promise<{state: 'sent' | 'retry' | 'failed' | 'waiting'; detail?: string}> {
   const settle = opts.settleMs ?? 1200, confirm = opts.confirmMs ?? 15000;
   const previous = await driver.frontApp();
   const message = `${SKILL_TAG} [OAB job ${jobId} · clarification from ${author}] ${text.replace(/\s+/g, ' ').trim()}`;
   let pressed = false;
   try {
+    await driver.activate();
     let nodes = await selectChat(driver, target, settle);
-    const seen = observe(nodes);
+    let seen = observe(nodes);
     if (seen.folderChip !== basename(target.folder)) return {state: 'failed', detail: `Chat folder is "${seen.folderChip ?? 'none'}", expected "${basename(target.folder)}"`};
+    // The app takes no new message while it generates; pressing Send then leaves the text
+    // as a draft. Wait for the turn to end instead (not counted as a failed attempt).
+    if (nodes.some(n => n.role === 'AXButton' && /^Stop response$/i.test(label(n))))
+      return {state: 'waiting', detail: 'Gemini is still generating in this chat; the clarification waits for the turn to end'};
     if (!seen.composer) return {state: 'retry', detail: 'Prompt box not found'};
-    if (seen.composer.value) return {state: 'retry', detail: 'The prompt box has an unsent draft; not overwriting it'};
+    if (seen.composer.value) {
+      // This bridge's own unsent text for this job (or a job that is over) is safe to replace;
+      // anything else is the user's draft.
+      const draft = seen.composer.value, ids = [...draft.matchAll(/argon-[0-9a-f]{16,}/g)].map(m => m[0]);
+      const ours = OURS.test(draft) && ids.length > 0 && ids.every(id => id === jobId || opts.jobOver?.(id));
+      if (!ours || !driver.clear) return {state: 'retry', detail: 'The prompt box has an unsent draft; not overwriting it'};
+      await driver.clear(seen.composer.path, 'AXTextArea');
+      seen = observe(nodes = await driver.tree());
+      if (!seen.composer || seen.composer.value) return {state: 'retry', detail: 'Could not clear the bridge\'s own unsent draft'};
+    }
     const typed = driver.setText ? await driver.setText(seen.composer.path, 'AXTextArea', message)
       : await driver.type(seen.composer.path, 'AXTextArea', message);
     if (!message.startsWith(typed) || typed.length < Math.min(message.length, 300)) {
@@ -166,6 +192,7 @@ export async function sendClarification(driver: GeminiDriver, target: NativeTarg
     }
     return {state: 'failed', detail: 'Send pressed but the clarification was not confirmed in the chat (Gemini may still be busy); not resent'};
   } catch (error) {
+    if (error instanceof ScreenInUse || (!pressed && error instanceof NativeDeliveryError && error.busy)) return {state: 'waiting', detail: error.message};
     return {state: pressed ? 'failed' : 'retry', detail: error instanceof Error ? error.message : String(error)};
   } finally { await driver.restore(previous); }
 }
@@ -185,6 +212,14 @@ export async function userIdleSeconds(): Promise<number> {
     const ns = /"HIDIdleTime" = (\d+)/.exec(stdout)?.[1];
     return ns ? Number(ns) / 1e9 : Infinity;
   } catch { return Infinity; }
+}
+/** True when bringing Gemini forward cannot disturb the user: no keyboard/mouse input for
+ * `idleSec` (OAB_UI_IDLE_SEC, default 180) and no app keeping the display awake, such as a
+ * playing video or a presentation. */
+export async function userAway(idleSec = Number(process.env.OAB_UI_IDLE_SEC) || 180,
+  idle: () => Promise<number> = userIdleSeconds, assertions: () => Promise<string> = async () => (await exec('/usr/bin/pmset', ['-g', 'assertions'])).stdout): Promise<boolean> {
+  if (await idle() < idleSec) return false;
+  try { return !/^\s*PreventUserIdleDisplaySleep\s+[1-9]/m.test(await assertions()); } catch { return true; }
 }
 /** Gate for UI work: proceed when the user has been idle `idleSec`, or once `maxWaitMs`
  * has passed since this work first became ready (so nothing waits forever). */
@@ -221,6 +256,21 @@ export function observe(nodes: AxNode[]): Observed {
     composer, send,
   };
 }
+const SIDEBAR_TOGGLE = /show sidebar|open sidebar|toggle sidebar|expand sidebar|hiện thanh bên|mở thanh bên/i;
+const hasSidebar = (nodes: AxNode[]) => nodes.some(n => n.role === 'AXOutline' && label(n) === 'Sidebar');
+/** A narrow window hides the sidebar: press its own toggle once; if it stays hidden, wait for the user
+ * (a busy wait, never a counted failure). Nothing but that one toggle is pressed. */
+export async function withSidebar(driver: GeminiDriver, nodes: AxNode[], settle: number): Promise<AxNode[]> {
+  if (hasSidebar(nodes)) return nodes;
+  const toggle = nodes.find(n => n.role === 'AXButton' && SIDEBAR_TOGGLE.test(all(n)) && n.enabled !== false);
+  if (toggle) {
+    await driver.press(toggle.path, toggle.role, label(toggle));
+    await sleep(settle);
+    nodes = await driver.tree();
+    if (hasSidebar(nodes)) return nodes;
+  }
+  throw new NativeDeliveryError('Gemini sidebar is hidden; widen the Gemini window or open its sidebar. The job waits and is delivered then', false, true);
+}
 /** Exactly one sidebar chat whose label is the title, optionally followed by ", <task state>". */
 export function sidebarChat(nodes: AxNode[], title: string): AxNode {
   const outline = nodes.find(n => n.role === 'AXOutline' && label(n) === 'Sidebar');
@@ -246,7 +296,7 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
   try {
     await driver.activate();
     await sleep(settle / 2);
-    let nodes = await driver.tree();
+    let nodes = await withSidebar(driver, await driver.tree(), settle);
     const row = sidebarChat(nodes, target.title);
     await driver.press(row.path, row.role, label(row));
     await sleep(settle);
@@ -317,6 +367,8 @@ export async function deliverNative(store: GeminiWebStore, job: WebJob, target: 
     }
     throw new NativeDeliveryError('Send pressed but the prompt was not confirmed in the chat', true);
   } catch (error) {
+    // Nothing was claimed yet: the job simply waits until the user steps away.
+    if (error instanceof ScreenInUse && !token) return {state: 'waiting', detail: error.message};
     const detail = `Native Gemini delivery: ${error instanceof Error ? error.message : String(error)}`;
     if (token) {
       // Before Send nothing reached Gemini; after Send the outcome is uncertain. Either way

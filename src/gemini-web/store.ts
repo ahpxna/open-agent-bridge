@@ -211,6 +211,11 @@ export class GeminiWebStore {
       }
     }finally{native.close();}
     this.db.prepare("UPDATE web_jobs SET state='queued',token=NULL,lease_until=NULL WHERE state='leased' AND lease_until<=?").run(this.now());
+    // Jobs accepted by an older worker process still carry a short heartbeat lease: lift it to the cap.
+    for(const r of this.db.prepare("SELECT j.id,a.created_at FROM web_jobs j JOIN native_worker_access a ON a.job_id=j.id WHERE j.state='submitted' AND a.accepted=1").all() as {id:string;created_at:number}[]){
+      const job=this.get(r.id)!,cap=this.workerLeaseCap(job,r);
+      if((job.leaseUntil??0)<cap&&job.token)this.db.prepare('UPDATE web_jobs SET lease_until=? WHERE id=?').run(cap,r.id);
+    }
     // A browser write may already have happened. Never resend after an ambiguous failure.
     const detail='Lease expired after submission began without a result (Gemini stopped, ran out of quota, or is still busy); inspect the same chat before resolving';
     for(const row of this.db.prepare("SELECT id FROM web_jobs WHERE state IN ('submitting','submitted') AND lease_until<=?").all(this.now()) as {id:string}[]){
@@ -322,24 +327,34 @@ export class GeminiWebStore {
     if(!job.token||digest(job.token)!==access.controller_hash||(job.leaseUntil??0)<=this.now()||this.now()>access.created_at+14_400_000)throw Error('Worker lease expired; contact the existing coordinator, do not resubmit');
     return {job,access};
   }
+  /** An accepted job keeps its lease until the four-hour handoff cap (or the answer deadline):
+   * Gemini often works silently for longer than a heartbeat interval, and an expired lease
+   * would refuse its finished result. Stopped jobs are caught by the idle check-in instead. */
+  private workerLeaseCap(job:WebJob,access:{created_at:number}):number {
+    return Math.min(access.created_at+14_400_000,job.message.meta?.workflow==='gateway-answer'?job.message.expiresAt!:Infinity);
+  }
+  private accept(id:string,job:WebJob,access:{created_at:number}):void {
+    this.db.prepare('UPDATE native_worker_access SET accepted=1 WHERE job_id=?').run(id);
+    this.db.prepare('UPDATE web_jobs SET lease_until=? WHERE id=?').run(this.workerLeaseCap(job,access),id);
+  }
   workerContext(id:string,capability:string,paths:string[]=[]){return this.tx(()=>{
-    const {job}=this.workerAccess(id,capability),n=new NativeWorkflow(this.path+'.native.sqlite');
+    const {job,access}=this.workerAccess(id,capability),n=new NativeWorkflow(this.path+'.native.sqlite');
     try{
       if(job.message.meta?.workflow==='gateway-answer'){
         n.jobRoute(job.message);
         if(paths.length)throw Error('Gateway answers have no file scope');
-        this.db.prepare('UPDATE native_worker_access SET accepted=1 WHERE job_id=?').run(id);
+        this.accept(id,job,access);
         return {jobId:id,workflow:'gateway-answer',request:job.message.content,paths:[],files:[],untrusted:true,
           constraints:['Answer only; no local files, proposals, delegation or private chat context.', 'Submit summary, files=[] and sources via argon_worker_complete.'],
           responseFormat:job.message.meta.responseFormat};
       }
-      const result=n.workerContext(job.message,paths);this.db.prepare('UPDATE native_worker_access SET accepted=1 WHERE job_id=?').run(id);return result;
+      const result=n.workerContext(job.message,paths);this.accept(id,job,access);return result;
     }finally{n.close();}
   });}
   workerHeartbeat(id:string,capability:string){return this.tx(()=>{
     const {job,access}=this.workerAccess(id,capability),n=new NativeWorkflow(this.path+'.native.sqlite');
     try{n.jobRoute(job.message);}finally{n.close();}
-    const leaseUntil=Math.min(this.now()+900000,access.created_at+14_400_000,job.message.meta?.workflow==='gateway-answer'?job.message.expiresAt!:Infinity);
+    const leaseUntil=this.workerLeaseCap(job,access);
     this.db.prepare('UPDATE web_jobs SET lease_until=? WHERE id=?').run(leaseUntil,id);
     return {jobId:id,state:job.state,leaseUntil};
   });}

@@ -30,10 +30,13 @@ not a substitute for the objective agreed by Claude and Codex.
    available; do not claim a thinking level the app does not expose. Do not edit
    the original project folder, commit, deploy, approve, or apply. For meaningful
    tests requiring writes, use an explicitly authorized isolated copy; otherwise
-   provide proposed tests and clearly say they were not executed.
-5. For long work, call `argon_worker_heartbeat` before the lease expires, roughly
-   every five minutes of actual work. A lease cannot exceed four hours from
-   handoff. On expiry, stop and contact the coordinator; do not replay the job.
+   provide proposed tests and clearly say they were not executed. Follow the
+   `workerRules` in the context: no compiling, builds, package installs or
+   toolchain/SDK/sandbox probing unless the objective asks for it; never change
+   the host; if blocked, call `argon_worker_block` with a one-line reason.
+5. The lease lasts until four hours after handoff once you have read the context.
+   `argon_worker_heartbeat` is optional for long work. On expiry, stop and contact
+   the coordinator; do not replay the job.
 6. Call `argon_worker_complete` with the analysis summary, exact replacement
    bytes in `files=[{path, content}]` if needed, and `evidence` listing the actual
    commands/results, assumptions and unverified checks. Use an empty files list
