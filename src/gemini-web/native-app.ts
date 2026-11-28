@@ -898,17 +898,16 @@ export class NativeAppCoordinator {
   /** One passive notification per change, skipped while a Gemini chat already waits on that file. */
   private async noticeGeminiMeetings(): Promise<void> {
     const watch = this.fileWatch!, dir = dirname(this.opts.statePath);
-    // While Gemini is out (quota/outage) its work goes elsewhere (ChatGPT): a "→ Gemini" notice would be false.
+    // While Gemini is out (quota/outage) its work goes to ChatGPT, so the notice names ChatGPT.
     let geminiOut = false;
     try { geminiOut = (JSON.parse(readFileSync(workerStatusPath(this.opts.statePath), 'utf8')) as WorkerStatus).providers?.gemini?.state !== 'ok'; } catch { /* no status: notify */ }
     for (const w of watch.pending()) {
       watch.done(w);
-      if (geminiOut) continue;
       let real = w.file;
       try { real = realpathSync(w.file); } catch { /* gone: notify with the watched path */ }
       if (watch.expired(w) || hasActiveMeetingWaiter(dir, real, this.now())) continue;
       const body = `${w.title}: gemini.md có việc mới (${w.sha256.slice(0, 8)})`.replace(/["\\\r\n]/g, ' ');
-      await new Promise<void>(res => execFile('/usr/bin/osascript', ['-e', `display notification "${body}" with title "Agent Bridge → Gemini"`], {timeout: 10_000}, () => res()));
+      await new Promise<void>(res => execFile('/usr/bin/osascript', ['-e', `display notification "${body}" with title "Agent Bridge → ${geminiOut ? 'ChatGPT' : 'Gemini'}"`], {timeout: 10_000}, () => res()));
       writeEvent({component: 'gemini_native', step: 'meeting_wake', event: 'notified', outcome: 'ok', error_code: null, message: `${w.title} (${w.file}): notification only`});
     }
   }
