@@ -1,4 +1,6 @@
+import contextlib
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -97,12 +99,82 @@ class Contracts(unittest.TestCase):
                              "https://chatgpt.com/c/87654321")
             db.close()
 
-    def test_profile_lock(self):
+    def test_profile_lock_still_excludes_external_workers(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker,"ROOT",Path(tmp)):
             with worker.locked_profile("a"*64):
                 with self.assertRaisesRegex(worker.Blocked,"profile_busy"):
                     with worker.locked_profile("a"*64):
                         pass
+
+    def test_service_lease_still_excludes_second_provider(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "ROOT", Path(tmp)):
+            with worker.service_lease("a"*64):
+                with self.assertRaisesRegex(worker.Blocked, "provider_already_running"):
+                    with worker.service_lease("a"*64):
+                        pass
+
+    def test_auth_latch_stops_every_transport_without_retry(self):
+        pause = worker.AskPause()
+        page1, page2 = Mock(), Mock()
+        page1.url = "https://chatgpt.com/"
+        page1.evaluate.return_value = {"challenge": True}
+        page2.url = "https://chatgpt.com/"
+        t1 = worker.HeadlessTransport(page1, pause)
+        t2 = worker.HeadlessTransport(page2, pause)
+        args = ["evaluate", "--target-id", worker.TARGET, "--fn", worker.driver.PAGE_STATE_FN]
+        with self.assertRaisesRegex(worker.Blocked, "challenge"):
+            t1._run(args)
+        self.assertEqual(pause.stop("login_required"), "challenge")
+        with self.assertRaisesRegex(worker.Blocked, "challenge"):
+            t2._run(["evaluate", "--target-id", worker.TARGET, "--fn",
+                     worker.driver.CLICK_FN % '"send"'])
+        page2.evaluate.assert_not_called()
+        self.assertEqual(t2.tabs(), [])
+
+    def test_login_redirect_latches_before_conversation_mismatch(self):
+        pause = worker.AskPause()
+        page = Mock()
+        page.url = "https://chatgpt.com/auth/login"
+        transport = worker.HeadlessTransport(page, pause)
+        transport.expected = "https://chatgpt.com/c/12345678"
+        with self.assertRaisesRegex(worker.Blocked, "login_required"):
+            transport._run(["evaluate", "--target-id", worker.TARGET, "--fn",
+                            worker.driver.PAGE_STATE_FN])
+        self.assertEqual(pause.reason, "login_required")
+        page.evaluate.assert_not_called()
+
+    def test_each_ask_closes_only_its_verified_cdp_target(self):
+        pw, browser, ctx, session, page = (Mock() for _ in range(5))
+        pw.chromium.connect_over_cdp.return_value = browser
+        browser.contexts = [ctx]
+        browser.new_browser_cdp_session.return_value = session
+        created = Mock(value=page)
+        ctx.expect_page.side_effect = lambda **_: contextlib.nullcontext(created)
+        ctx.new_cdp_session.return_value.send.return_value = {"targetInfo": {"targetId": "own"}}
+        session.send.side_effect = lambda method, *_: (
+            {"targetId": "own"} if method == "Target.createTarget" else {"success": True})
+        with self.assertRaisesRegex(RuntimeError, "turn failed"):
+            with worker.ask_page(pw, 12345, threading.Lock(), worker.AskPause()) as actual:
+                self.assertIs(actual, page)
+                raise RuntimeError("turn failed")
+        session.send.assert_any_call("Target.closeTarget", {"targetId": "own"})
+        browser.close.assert_not_called()
+        page.close.assert_not_called()
+
+    def test_target_mismatch_never_yields_or_closes_sibling(self):
+        pw, browser, ctx, session, page = (Mock() for _ in range(5))
+        pw.chromium.connect_over_cdp.return_value = browser
+        browser.contexts = [ctx]
+        browser.new_browser_cdp_session.return_value = session
+        ctx.expect_page.side_effect = lambda **_: contextlib.nullcontext(Mock(value=page))
+        ctx.new_cdp_session.return_value.send.return_value = {"targetInfo": {"targetId": "sibling"}}
+        session.send.side_effect = lambda method, *_: (
+            {"targetId": "own"} if method == "Target.createTarget" else {"success": True})
+        with self.assertRaisesRegex(worker.Blocked, "wrong_target"):
+            with worker.ask_page(pw, 12345, threading.Lock(), worker.AskPause()):
+                self.fail("wrong tab yielded")
+        session.send.assert_any_call("Target.closeTarget", {"targetId": "own"})
+        page.close.assert_not_called()
 
     def test_conversation_cannot_bind_to_two_threads(self):
         with tempfile.TemporaryDirectory() as tmp:
