@@ -4,7 +4,7 @@ import {homedir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {askChatGPT, CHATGPT_MAX_PROMPT, pollChatGPT, type ChatGPTPoll} from '../client/chatgpt-ask.js';
 import {writeEvent} from '../shared/events.js';
-import {macDialog} from './codex-accounts.js';
+import {macDialog, macNotify} from './codex-accounts.js';
 import {appendLog, readRegularMeetingFile} from './meeting-file.js';
 import {GEMINI_LOG_LINE, parseMeetingFile} from './meeting-watch.js';
 
@@ -34,7 +34,11 @@ export function logChatGPTAnswer(file: string, task: string, peer: string, ids: 
     text = `@chair still running; later: oab gpt --wait-id ${ids.conversationId}:${ids.messageId} --task ${task}`;
   }
   appendLog(file, task, `ChatGPT (${peer})`, text);
+  void macNotify('ChatGPT → chair', `TASK ${task}: ${r.state === 'answered' ? 'đã trả lời' : r.state === 'failed' ? 'thất bại' : 'vẫn đang chạy'}`);
 }
+
+/** The user sees each hand-over the way Gemini wakes used to show. */
+export const notifyChatGPTSent = (task: string) => macNotify('Agent Bridge → ChatGPT', `TASK ${task}: đã giao việc cho ChatGPT`);
 
 /** The TASK's `ChatGPT: chat "<name>" (<chatgpt.com/c/… url>)` header line: the name is the shared
  * thread (one ChatGPT chat per name); the url, when given, binds that thread to an existing chat. */
@@ -135,6 +139,7 @@ export class ChatGPTTaskWake {
         const ask = await askChatGPT(this.registryUrl, 'gemini-md', chatgptPrompt(file, send), send.thread, send.chatUrl);
         next.pending[key] = {file, task: send.task, thread: send.thread, conversationId: ask.conversationId, messageId: ask.messageId, peer: ask.peer, at: this.now()};
         this.commit(next);
+        void notifyChatGPTSent(send.task);
         writeEvent({component: 'chatgpt_task_wake', step: 'send', event: 'sent', outcome: 'ok', error_code: null, message: `${send.task} (${file}) → ${ask.conversationId}, ${send.lines.length} line(s)`});
       } catch (e) {
         this.commit(next);

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { askChatGPT, buildPrompt, chatgptPeer, waitChatGPT } from "../../client/chatgpt-ask.js";
-import { logChatGPTAnswer } from "../../gemini-web/chatgpt-task-wake.js";
+import { logChatGPTAnswer, notifyChatGPTSent } from "../../gemini-web/chatgpt-task-wake.js";
 import { resolveMeetingFile } from "./meeting.js";
 
 /** `oab gpt "<prompt>" [-f file]...`: ask the ChatGPT peer and print only its answer (token-lean for agents).
@@ -37,6 +37,7 @@ export function registerGptCommand(program: Command): void {
             "--task", o.task, "--meeting", meeting, "--wait", String(o.wait), "--registry-url", o.registryUrl],
           { detached: true, stdio: "ignore" }).unref();
           console.log(`sent; the answer will be logged to TASK ${o.task} and wake its chair`);
+          await notifyChatGPTSent(o.task);
           return;
         }
         const r = await waitChatGPT(o.registryUrl, ask, Number(o.wait) * 60_000);
