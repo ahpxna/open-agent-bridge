@@ -8,6 +8,7 @@ import {digest, NativeWorkflow, type AvailabilityNotice} from './native-workflow
 import {codexAllowed, codexPolicyLoader, type CodexPolicy, type CodexPolicyLoader} from './codex-policy.js';
 import {hasActiveMeetingWaiter} from './gemini-file-watch.js';
 import {GeminiWebWake} from './gemini-web-wake.js';
+import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
 import {archiveDone} from './meeting-file.js';
 import {chairTarget, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
 import {codexLiveRateLimits} from './codex-quota.js';
@@ -85,6 +86,8 @@ export class GeminiWebRelay {
   private webWake?:GeminiWebWake;
   private webWakeErrored=false;
   private webWakeRun?:Promise<void>;
+  private gptWake?:ChatGPTTaskWake;
+  private gptWakeRun?:Promise<void>;
   private codexTranscriptCache=new Map<string,string|null>();
   /** The review the last tick started, if any. */
   reviewInFlight:Promise<void>|null=null;
@@ -212,6 +215,13 @@ export class GeminiWebRelay {
       this.webWake.scan(candidates);
       this.webWakeRun??=this.webWake.flush().catch(webErr).finally(()=>{this.webWakeRun=undefined;});
     }catch(e){webErr(e);}
+    // A TASK with a `ChatGPT:` line hands its new Log lines to the ChatGPT peer; the answer is logged and wakes the chair.
+    const gptErr=(e:unknown)=>console.error(`[chatgpt-task-wake] ${String(e)}`);
+    try{
+      this.gptWake??=new ChatGPTTaskWake(dirname(statePath),localRegistry(o.registryUrl));
+      this.gptWake.scan(candidates);
+      this.gptWakeRun??=this.gptWake.flush().catch(gptErr).finally(()=>{this.gptWakeRun=undefined;});
+    }catch(e){gptErr(e);}
   }
   private async tickOnce(): Promise<void> {
     const o = this.options;

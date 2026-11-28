@@ -1,31 +1,10 @@
 import type { Command } from "commander";
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { askChatGPT, buildPrompt, chatgptPeer, waitChatGPT, type ChatGPTPoll } from "../../client/chatgpt-ask.js";
-import { appendLog } from "../../gemini-web/meeting-file.js";
+import { readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { askChatGPT, buildPrompt, chatgptPeer, waitChatGPT } from "../../client/chatgpt-ask.js";
+import { logChatGPTAnswer } from "../../gemini-web/chatgpt-task-wake.js";
 import { resolveMeetingFile } from "./meeting.js";
-
-const ANSWERS_DIR = join(homedir(), "AgentBridge/runtime/chatgpt-answers");
-
-/** Logs a TASK answer as a tagged ChatGPT line, so the bridge wakes that TASK's chair with it.
- * The full answer goes to a file; the line carries its head and the path. */
-function logAnswer(file: string, task: string, peer: string, ids: { conversationId: string; messageId: string }, r: ChatGPTPoll): void {
-  let text: string;
-  if (r.state === "answered") {
-    mkdirSync(ANSWERS_DIR, { recursive: true, mode: 0o700 });
-    const path = join(ANSWERS_DIR, `${task}-${ids.messageId}.md`);
-    writeFileSync(path, r.reply, { mode: 0o600 });
-    const head = r.reply.replace(/\s+/g, " ").trim();
-    text = `@chair answer (${r.reply.length} chars, full: ${path}): ${head.length > 300 ? `${head.slice(0, 300)}…` : head}`;
-  } else if (r.state === "failed") {
-    text = `@chair failed: ${r.error}`;
-  } else {
-    text = `@chair still running; later: oab gpt --wait-id ${ids.conversationId}:${ids.messageId} --task ${task}`;
-  }
-  appendLog(file, task, `ChatGPT (${peer})`, text);
-}
 
 /** `oab gpt "<prompt>" [-f file]...`: ask the ChatGPT peer and print only its answer (token-lean for agents).
  * With `--task <id>` it returns at once; the answer is logged to that TASK in gemini.md and wakes its chair. */
@@ -62,7 +41,7 @@ export function registerGptCommand(program: Command): void {
         }
         const r = await waitChatGPT(o.registryUrl, ask, Number(o.wait) * 60_000);
         if (meeting) {
-          logAnswer(meeting, o.task, ask.peer || await chatgptPeer(o.registryUrl).catch(() => "client-chatgpt"), ask, r);
+          logChatGPTAnswer(meeting, o.task, ask.peer || await chatgptPeer(o.registryUrl).catch(() => "client-chatgpt"), ask, r);
           return;
         }
         if (r.state === "pending") {
