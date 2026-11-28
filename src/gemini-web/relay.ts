@@ -84,6 +84,11 @@ export class GeminiWebRelay {
   private meetingClients?:{at:number;list:LiveClient[]};
   private meetingArchivedAt?:number;
   private webWake?:GeminiWebWake;
+  /** The IPC chat service and the wake must use this same owner and browser mutex. */
+  geminiWebWake(): GeminiWebWake {
+    if (!this.options.statePath) throw new Error('Gemini relay has no state path');
+    return this.webWake ??= new GeminiWebWake(dirname(this.options.statePath));
+  }
   private webWakeErrored=false;
   private webWakeRun?:Promise<void>;
   private gptWake?:ChatGPTTaskWake;
@@ -211,9 +216,9 @@ export class GeminiWebRelay {
     // A headless send can take a minute: it runs beside the relay tick, one at a time.
     const webErr=(e:unknown)=>{if(!this.webWakeErrored){this.webWakeErrored=true;console.error(`[gemini-web-wake] ${String(e)}`);}};
     try{
-      this.webWake??=new GeminiWebWake(dirname(statePath));
-      this.webWake.scan(candidates);
-      this.webWakeRun??=this.webWake.flush().catch(webErr).finally(()=>{this.webWakeRun=undefined;});
+      const wake = this.geminiWebWake();
+      wake.scan(candidates);
+      this.webWakeRun??=wake.flush().catch(webErr).finally(()=>{this.webWakeRun=undefined;});
     }catch(e){webErr(e);}
     // A TASK with a `ChatGPT:` line hands its new Log lines to the ChatGPT peer; the answer is logged and wakes the chair.
     const gptErr=(e:unknown)=>console.error(`[chatgpt-task-wake] ${String(e)}`);
