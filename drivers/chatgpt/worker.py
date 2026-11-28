@@ -1,0 +1,318 @@
+"""Background ChatGPT Web worker. No desktop automation or personal Chrome profile."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+from urllib.parse import urlsplit
+
+import page_driver as driver
+
+ROOT = Path.home() / ".open-agent-bridge" / "chatgpt"
+TARGET = "bridge-owned-page"
+
+class Blocked(RuntimeError):
+    def __init__(self, kind):
+        super().__init__(kind)
+        self.kind = kind
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                      separators=(",", ":")).encode()).hexdigest()
+
+def safe_chat_url(url):
+    p = urlsplit(url)
+    if p.scheme != "https" or p.netloc != "chatgpt.com" or p.username or p.password:
+        raise Blocked("unexpected_chat_origin")
+    return driver.conversation_url(url)
+
+def marker_for(request):
+    return "[OAB turn " + digest([request["conversationId"], request["messageId"]]) + "]"
+
+def marker_matches(state, marker):
+    return str(state.get("lastUserHead") or "").split("\n", 1)[0].strip() == marker
+
+def validate_request(request):
+    for k in ("conversationId", "messageId", "sender", "prompt"):
+        if not isinstance(request.get(k), str) or not request[k].strip():
+            raise Blocked("invalid_request")
+    if any(len(request[k]) > 512 for k in ("conversationId", "messageId", "sender")):
+        raise Blocked("invalid_request")
+    if len(request["prompt"]) > driver.MAX_TYPED_CHARS - 200:
+        raise Blocked("prompt_too_long")
+    # Upstream mention handling silently fell back to plain text; never claim
+    # that the connector was selected. Explicit connector requests fail closed.
+    first = request["prompt"].split("\n", 1)[0].strip().lower()
+    if request.get("requiredTool") or first.startswith(("@github", "@websearch", "@web search", "@browser")):
+        raise Blocked("required_tool_not_verified")
+
+@contextlib.contextmanager
+def locked_profile(profile_key):
+    if len(profile_key) != 64 or any(c not in "0123456789abcdef" for c in profile_key):
+        raise Blocked("invalid_profile")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = ROOT / profile_key
+    if root.is_symlink():
+        raise Blocked("unsafe_profile")
+    root.mkdir(mode=0o700, exist_ok=True)
+    root.chmod(0o700)
+    with (root / "owner.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Blocked("profile_busy") from None
+        try:
+            yield root
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+def open_db(root):
+    db = sqlite3.connect(root / "turns.sqlite", timeout=5)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=FULL")
+    db.executescript("""
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE);
+      CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY, conversation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        marker TEXT NOT NULL, status TEXT NOT NULL, url TEXT, reply TEXT);
+    """)
+    return db
+
+class HeadlessTransport:
+    """Implements the small AppOS page-driver interface, using only Playwright.
+    No bring_to_front, OS keyboard, clipboard, CDP port, or global mouse."""
+    WHERE = "the dedicated Open Agent Bridge ChatGPT browser"
+    def __init__(self, page):
+        self.page = page
+        self.expected = None
+
+    def tabs(self):
+        return [] if self.page.is_closed() else [{"targetId": TARGET}]
+
+    @staticmethod
+    def _json(raw):
+        return json.loads(raw)
+
+    def navigate(self, target, url):
+        if target != TARGET:
+            raise Blocked("wrong_target")
+        self.expected = safe_chat_url(url)
+        if url != driver.NEW_CHAT_URL and not self.expected:
+            raise Blocked("invalid_conversation_url")
+        self.page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+
+    def assert_target(self):
+        actual = safe_chat_url(self.page.url)
+        if self.expected and actual != self.expected:
+            raise Blocked("conversation_mismatch")
+        return actual
+
+    def _run(self, args, *, json_output=False):
+        if "--target-id" not in args or args[args.index("--target-id") + 1] != TARGET:
+            raise Blocked("wrong_target")
+        self.assert_target()
+        command = args[0]
+        if command == "evaluate":
+            fn = args[args.index("--fn") + 1]
+            return {"result": self.page.evaluate(fn)}
+        # No fallback to OS input, other pages, or file chooser.
+        raise Blocked("unsupported_transport_command")
+
+def wait_for_answer(page, marker, assistants_before=None):
+    """Only accept the assistant reply after our exact last-user marker."""
+    last = None
+    stable_since = time.monotonic()
+    no_start = time.monotonic() + driver.NO_START_SECONDS
+    while True:
+        state = page.state()
+        page.check_blockers(state)
+        if not marker_matches(state, marker):
+            raise Blocked("turn_marker_mismatch")
+        if state.get("error"):
+            raise Blocked("chat_reply_error")
+        if state.get("continueButton"):
+            # Do not implicitly click retry/continue; no duplicate external effect.
+            raise Blocked("continuation_required")
+        url = safe_chat_url(state.get("url", ""))
+        if not url:
+            raise Blocked("conversation_not_saved")
+        text = str(state.get("lastText") or "")
+        if text != last:
+            last, stable_since = text, time.monotonic()
+        newer = assistants_before is None or state.get("assistantCount", 0) > assistants_before
+        if (newer and text.strip() and state.get("lastRole") == "assistant"
+                and not state.get("streaming") and time.monotonic() - stable_since >= driver.STABLE_SECONDS):
+            return text, url
+        if not state.get("streaming") and time.monotonic() > no_start:
+            raise Blocked("no_verified_reply")
+        time.sleep(driver.POLL_SECONDS)
+
+def bind_url(db, conv, message_id, url):
+    existing = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
+    if existing and existing["url"] != url:
+        raise Blocked("conversation_mismatch")
+    try:
+        with db:
+            db.execute("INSERT OR IGNORE INTO conversations VALUES (?,?)", (conv, url))
+            bound = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
+            if not bound or bound["url"] != url:
+                raise Blocked("conversation_already_owned")
+            db.execute("UPDATE turns SET url=? WHERE id=?", (url, message_id))
+    except sqlite3.IntegrityError:
+        raise Blocked("conversation_already_owned") from None
+
+def finish(db, message_id, reply, url):
+    with db:
+        db.execute("UPDATE turns SET status='done', reply=?, url=? WHERE id=?",
+                   (reply, url, message_id))
+    return {"ok": True, "reply": reply, "url": url}
+
+def execute_turn(db, transport, request):
+    validate_request(request)
+    mid, conv = request["messageId"], request["conversationId"]
+    fingerprint = digest(request)
+    marker = marker_for(request)
+    row = db.execute("SELECT * FROM turns WHERE id=?", (mid,)).fetchone()
+    if row:
+        if row["fingerprint"] != fingerprint:
+            raise Blocked("message_id_collision")
+        if row["status"] == "done":
+            return {"ok": True, "reply": row["reply"], "url": row["url"]}
+        if not row["url"]:
+            raise Blocked("manual_reconciliation_required")
+        transport.navigate(TARGET, row["url"])
+        page = driver.ChatGPTPage(transport, TARGET)
+        state = page.wait_loaded()
+        if not marker_matches(state, marker):
+            raise Blocked("manual_reconciliation_required")
+        reply, url = wait_for_answer(page, marker)
+        if url != row["url"]:
+            raise Blocked("conversation_mismatch")
+        return finish(db, mid, reply, url)
+    if db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
+        raise Blocked("prior_turn_unresolved")
+    saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
+    transport.navigate(TARGET, saved["url"] if saved else driver.NEW_CHAT_URL)
+    page = driver.ChatGPTPage(transport, TARGET)
+    state = page.wait_loaded() if saved else page.wait_ready()
+    if state.get("streaming") or state.get("composerText") or state.get("attachments"):
+        raise Blocked("chat_not_idle")
+    if not saved and (safe_chat_url(state["url"]) or state.get("userCount")):
+        raise Blocked("new_chat_not_empty")
+    page.ensure_model_and_effort()
+    # Marker is first line; do not use upstream's unverified mention typing.
+    text = marker + "\n" + request["prompt"]
+    typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
+    if not typed.get("ok") or typed.get("length") != len(text.encode("utf-16-le")) // 2:
+        raise Blocked("composer_write_unverified")
+    deadline = time.monotonic() + driver.UPLOAD_SECONDS
+    while True:
+        before = page.state()
+        page.check_blockers(before)
+        if before.get("sendEnabled") and not before.get("uploading"):
+            break
+        if time.monotonic() >= deadline:
+            raise Blocked("send_not_ready")
+        time.sleep(driver.POLL_SECONDS)
+    # Check the prepared DOM text immediately before creating a durable fence.
+    # Normalize only browser line endings; no fuzzy matching.
+    exact = transport.page.evaluate(r"""() => {
+      const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
+      const e = all.find(x => x.getClientRects().length);
+      return e ? (e.innerText ?? e.value ?? e.textContent ?? '') : null;
+    }""")
+    if not isinstance(exact, str) or exact.replace("\r\n", "\n").rstrip("\n") != text.rstrip("\n"):
+        raise Blocked("composer_content_mismatch")
+    with db:
+        db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,NULL)",
+                   (mid, conv, fingerprint, marker, "pending", saved["url"] if saved else None))
+    # Exactly one dispatch. Any exception after the fence leaves the turn pending.
+    clicked = page._eval(driver.CLICK_FN % json.dumps("send"))
+    if not clicked.get("ok"):
+        raise Blocked("send_uncertain")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        state = page.state()
+        page.check_blockers(state)
+        url = safe_chat_url(state.get("url", ""))
+        if (url and marker_matches(state, marker)
+                and state.get("userCount", 0) > before.get("userCount", 0)):
+            bind_url(db, conv, mid, url)
+            transport.expected = url
+            reply, end_url = wait_for_answer(page, marker, before.get("assistantCount", 0))
+            if end_url != url:
+                raise Blocked("conversation_mismatch")
+            return finish(db, mid, reply, url)
+        time.sleep(driver.POLL_SECONDS)
+    raise Blocked("send_uncertain")
+
+def run(args, request=None):
+    from playwright.sync_api import sync_playwright
+    with locked_profile(args.profile) as root:
+        # This profile is never a personal/default browser profile.
+        browser_dir = root / "chromium"
+        if browser_dir.is_symlink():
+            raise Blocked("unsafe_profile")
+        with contextlib.closing(open_db(root)) as db:
+            if request:
+                validate_request(request)
+                row = db.execute("SELECT * FROM turns WHERE id=?", (request["messageId"],)).fetchone()
+                if row and row["fingerprint"] != digest(request):
+                    raise Blocked("message_id_collision")
+                if row and row["status"] == "done":
+                    return {"ok": True, "reply": row["reply"], "url": row["url"]}
+            with sync_playwright() as pw:
+                # Headed mode exists ONLY for explicit interactive login.
+                ctx = pw.chromium.launch_persistent_context(
+                    str(browser_dir), channel="chromium", headless=args.mode != "login",
+                    accept_downloads=False, viewport={"width": 1440, "height": 1000})
+                try:
+                    page = ctx.new_page()
+                    if args.mode == "login":
+                        page.goto(driver.NEW_CHAT_URL, wait_until="domcontentloaded")
+                        print("Sign in manually in the dedicated browser, then press Enter here.",
+                              file=sys.stderr, flush=True)
+                        input()
+                        return {"ok": True}
+                    transport = HeadlessTransport(page)
+                    if args.mode == "doctor":
+                        transport.navigate(TARGET, driver.NEW_CHAT_URL)
+                        state = driver.ChatGPTPage(transport, TARGET).wait_ready()
+                        return {"ok": True, "composer": bool(state.get("composer")), "headless": True}
+                    try:
+                        return execute_turn(db, transport, request)
+                    except Exception as exc:
+                        row = db.execute("SELECT status,url FROM turns WHERE id=?",
+                                         (request["messageId"],)).fetchone()
+                        kind = getattr(exc, "kind", "worker_error")
+                        return {"ok": False, "kind": kind,
+                                "uncertain": bool(row and row["status"] == "pending"),
+                                "recoverable": bool(row and row["status"] == "pending" and row["url"])}
+                finally:
+                    ctx.close()
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["login", "doctor", "turn"])
+    parser.add_argument("--profile", required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        request = json.load(sys.stdin) if args.mode == "turn" else None
+        result = run(args, request)
+    except Exception as exc:
+        result = {"ok": False, "kind": getattr(exc, "kind", type(exc).__name__)}
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    return 0 if result.get("ok") else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

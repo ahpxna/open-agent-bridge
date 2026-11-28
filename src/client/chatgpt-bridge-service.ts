@@ -1,0 +1,205 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ChannelMessage } from "../types/messages.js";
+import { ChannelClientRuntime } from "./channel-client-runtime.js";
+import { ChannelTransport } from "./channel-transport.js";
+import { RegistryClient } from "./registry-client.js";
+
+export interface ChatGPTOptions {
+  projectPath: string;
+  registryUrl: string;
+  identity: string;
+  python?: string;
+  model?: string;
+  effort?: string;
+}
+export interface WorkerResult {
+  ok: boolean;
+  kind?: string;
+  reply?: string;
+  url?: string;
+  uncertain?: boolean;
+  recoverable?: boolean;
+}
+const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export const workerPath = fileURLToPath(new URL("../../drivers/chatgpt/worker.py", import.meta.url));
+
+export function normalizeChatGPTOptions(o: ChatGPTOptions): ChatGPTOptions {
+  const url = new URL(o.registryUrl);
+  if (url.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
+      url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+    throw new Error("ChatGPT provider requires a trusted loopback HTTP registry (use an SSH tunnel for remote access)");
+  }
+  if (!o.identity.trim()) throw new Error("identity cannot be empty");
+  return { ...o, projectPath: realpathSync(resolve(o.projectPath)), registryUrl: url.origin };
+}
+export function profileKey(o: ChatGPTOptions): string {
+  return hash(["chatgpt", o.registryUrl, o.identity, o.projectPath]);
+}
+export function acceptsChatGPT(message: ChannelMessage, agentId: string, identity: string, now = Date.now()): boolean {
+  return message.toAgentId === agentId && message.fromAgentId !== agentId &&
+    (message.identity ?? "global") === identity &&
+    message.expectsResponse === true && (message.kind === "chat" || message.kind === "task_request") &&
+    (!message.expiresAt || message.expiresAt > now);
+}
+export function replyId(agentId: string, message: ChannelMessage): string {
+  return "chatgpt-reply-" + hash([agentId, message.conversationId, message.messageId]);
+}
+
+export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "turn",
+                                 request?: object): Promise<WorkerResult> {
+  return new Promise((resolveResult, reject) => {
+    const python = o.python ?? resolve(homedir(), ".open-agent-bridge", "chatgpt-venv", "bin", "python");
+    const child = spawn(python, [workerPath, mode, "--profile", profileKey(o)], {
+      shell: false,
+      stdio: [mode === "login" ? "inherit" : "pipe", "pipe", "inherit"],
+      env: { ...process.env, PYTHONUNBUFFERED: "1",
+        JOBOS_CHATGPT_MODEL: o.model ?? "gpt-6.2",
+        JOBOS_CHATGPT_EFFORT: o.effort ?? "high",
+        JOBOS_CHATGPT_ENFORCE_MODEL_EFFORT: "true" },
+    });
+    let output = "";
+    let overflow = false;
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (output.length + chunk.length > 2_000_000) { overflow = true; return; }
+      if (!overflow) output += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", () => {
+      try {
+        if (overflow) throw new Error("worker result too large");
+        const result: unknown = JSON.parse(output);
+        if (!result || typeof result !== "object" || typeof (result as WorkerResult).ok !== "boolean")
+          throw new Error("invalid worker response");
+        resolveResult(result as WorkerResult);
+      } catch { reject(new Error("ChatGPT worker exited without a valid result; do not blindly resend")); }
+    });
+    if (mode !== "login") {
+      child.stdin?.on("error", () => { /* close handler reports failure */ });
+      child.stdin?.end(mode === "turn" ? JSON.stringify(request) : "");
+    }
+  });
+}
+
+export class ChatGPTBridgeService {
+  readonly agentId: string;
+  private readonly o: ChatGPTOptions;
+  private readonly transport: ChannelTransport;
+  private readonly runtime: ChannelClientRuntime;
+  private readonly registry: RegistryClient;
+  private timer?: NodeJS.Timeout;
+  private running?: Promise<void>;
+  private stopped = false;
+  private readonly active = new Map<string, ChannelMessage>();
+  private readonly blockedUntil = new Map<string, number>();
+
+  constructor(options: ChatGPTOptions) {
+    this.o = normalizeChatGPTOptions(options);
+    this.agentId = "client-chatgpt-" + profileKey(this.o).slice(0, 24);
+    this.transport = new ChannelTransport({ registryUrl: this.o.registryUrl });
+    this.runtime = new ChannelClientRuntime({ transport: this.transport });
+    this.registry = new RegistryClient(this.o.registryUrl);
+  }
+  async start(): Promise<void> {
+    const ready = await runChatGPTWorker(this.o, "doctor");
+    if (!ready.ok) throw new Error("ChatGPT not ready: " + ready.kind + ". Run chatgpt login explicitly if needed.");
+    const projectName = basename(this.o.projectPath);
+    this.runtime.on("channel.message", (message) => {
+      if (acceptsChatGPT(message, this.agentId, this.o.identity)) this.kick();
+    });
+    this.runtime.on("ws.open", () => this.kick());
+    await this.runtime.activateClient({
+      agentId: this.agentId, name: "ChatGPT " + projectName, url: "", wsUrl: "", port: 0,
+      projectPath: this.o.projectPath, projectName, projectType: "unknown",
+      registeredAt: Date.now(), entryType: "client", identity: this.o.identity,
+      clientInfo: { clientName: "chatgpt", clientVersion: "background-web" },
+      card: { name: "ChatGPT " + projectName, description: "Dedicated headless ChatGPT Web reviewer",
+        url: "", version: "0.1.0", protocolVersion: "0.3.0",
+        capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
+        defaultInputModes: ["text"], defaultOutputModes: ["text"], skills: [] },
+    });
+    this.timer = setInterval(() => this.kick(), 15_000);
+    this.kick();
+  }
+  private kick(): void {
+    if (this.stopped || this.running) return;
+    this.running = this.scan().catch((err: unknown) => {
+      console.error("[chatgpt] registry scan failed:", err instanceof Error ? err.name : "error");
+    }).finally(() => { this.running = undefined; });
+  }
+  private async scan(): Promise<void> {
+    for (const entry of await this.registry.listChannelConversations()) {
+      if (this.stopped) return;
+      const snap = await this.registry.getChannelConversation(entry.conversationId);
+      if (!snap) continue;
+      const terminal = new Set(snap.acknowledgements.filter(a => a.actorId === this.agentId &&
+        (a.state === "answered" || a.state === "failed")).map(a => a.messageId));
+      for (const message of [...snap.messages].sort((a,b) => a.createdAt-b.createdAt)) {
+        if (this.stopped) return;
+        if (!acceptsChatGPT(message, this.agentId, this.o.identity) || terminal.has(message.messageId) ||
+            this.active.has(message.messageId)) continue;
+        if ((this.blockedUntil.get(message.messageId) ?? 0) > Date.now()) break;
+        const existingReply = snap.messages.find(m => m.messageId === replyId(this.agentId, message) &&
+          m.fromAgentId === this.agentId && m.toAgentId === message.fromAgentId && m.replyTo === message.messageId);
+        if (existingReply) { await this.ack(message, "answered", "Recovered persisted reply"); continue; }
+        this.active.set(message.messageId, message);
+        try { if (!(await this.handle(message))) break; }
+        finally { this.active.delete(message.messageId); }
+      }
+    }
+  }
+  private async ack(m: ChannelMessage, state: "delivered_to_bridge" | "answered" | "failed", detail: string): Promise<void> {
+    await this.transport.postChannelAck({ conversationId: m.conversationId, messageId: m.messageId,
+      actorId: this.agentId, actorType: "bridge", state, detail });
+  }
+  private async handle(m: ChannelMessage): Promise<boolean> {
+    await this.ack(m, "delivered_to_bridge", "Queued for dedicated ChatGPT Web session");
+    let result: WorkerResult;
+    try {
+      result = await runChatGPTWorker(this.o, "turn", {
+        conversationId: m.conversationId, messageId: m.messageId, sender: m.fromAgentId,
+        prompt: m.content, requiredTool: m.meta?.requiredTool ?? null,
+      });
+    } catch {
+      // A crash can occur after dispatch. Worker journal decides recovery next scan.
+      this.blockedUntil.set(m.messageId, Date.now() + 60_000);
+      return false;
+    }
+    if (!result.ok) {
+      if (result.recoverable || result.kind === "profile_busy") {
+        this.blockedUntil.set(m.messageId, Date.now() + 60_000);
+        return false;
+      }
+      await this.ack(m, "failed", "ChatGPT: " + (result.kind ?? "unknown_error") +
+        (result.uncertain ? "; manual reconciliation required; not resent" : ""));
+      this.blockedUntil.delete(m.messageId);
+      return true;
+    }
+    if (typeof result.reply !== "string" || !result.reply.trim()) {
+      await this.ack(m, "failed", "ChatGPT returned no verified response");
+      return true;
+    }
+    // Stable message ID uses registry's existing idempotent create contract.
+    await this.transport.postChannelMessage({
+      messageId: replyId(this.agentId, m), conversationId: m.conversationId,
+      fromAgentId: this.agentId, toAgentId: m.fromAgentId, replyTo: m.messageId,
+      taskId: m.taskId, kind: "chat", content: result.reply, expectsResponse: false,
+      identity: this.o.identity,
+    });
+    await this.ack(m, "answered", "Verified ChatGPT response");
+    this.blockedUntil.delete(m.messageId);
+    return true;
+  }
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    // A graceful shutdown does not interrupt a streaming turn.
+    await this.running;
+    await this.runtime.destroyRuntime();
+  }
+}
