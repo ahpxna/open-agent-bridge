@@ -25,6 +25,7 @@ export interface WorkerResult {
   uncertain?: boolean;
   recoverable?: boolean;
 }
+const FULL_SCAN_MS = 5 * 60_000;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const workerPath = fileURLToPath(new URL("../../drivers/chatgpt/worker.py", import.meta.url));
 
@@ -106,6 +107,10 @@ export class ChatGPTBridgeService {
   private lease?: ChildProcess;
   private readonly active = new Map<string, ChannelMessage>();
   private readonly blockedUntil = new Map<string, number>();
+  // Conversations with an unfinished ChatGPT request; a full registry sweep runs only at start,
+  // on reconnect and every FULL_SCAN_MS, so idle polling does not read every conversation.
+  private readonly watched = new Set<string>();
+  private fullScanAt = 0;
 
   constructor(options: ChatGPTOptions) {
     this.o = normalizeChatGPTOptions(options);
@@ -159,9 +164,11 @@ export class ChatGPTBridgeService {
     if (!ready.ok) throw new Error("ChatGPT not ready: " + ready.kind + ". Run chatgpt login explicitly if needed.");
     const projectName = basename(this.o.projectPath);
     this.runtime.on("channel.message", (message) => {
-      if (acceptsChatGPT(message, this.agentId, this.o.identity)) this.kick();
+      if (!acceptsChatGPT(message, this.agentId, this.o.identity)) return;
+      this.watched.add(message.conversationId);
+      this.kick();
     });
-    this.runtime.on("ws.open", () => this.kick());
+    this.runtime.on("ws.open", () => { this.fullScanAt = 0; this.kick(); });
     await this.runtime.activateClient({
       agentId: this.agentId, name: "ChatGPT " + projectName, url: "", wsUrl: "", port: 0,
       projectPath: this.o.projectPath, projectName, projectType: "unknown",
@@ -182,12 +189,18 @@ export class ChatGPTBridgeService {
     }).finally(() => { this.running = undefined; });
   }
   private async scan(): Promise<void> {
-    for (const entry of await this.registry.listChannelConversations()) {
+    const full = Date.now() - this.fullScanAt >= FULL_SCAN_MS;
+    const ids = full ? (await this.registry.listChannelConversations()).map(e => e.conversationId) : [...this.watched];
+    if (full) this.fullScanAt = Date.now();
+    for (const conversationId of ids) {
       if (this.stopped) return;
-      const snap = await this.registry.getChannelConversation(entry.conversationId);
-      if (!snap) continue;
+      const snap = await this.registry.getChannelConversation(conversationId);
+      if (!snap) { this.watched.delete(conversationId); continue; }
       const terminal = new Set(snap.acknowledgements.filter(a => a.actorId === this.agentId &&
         (a.state === "answered" || a.state === "failed")).map(a => a.messageId));
+      const open = snap.messages.some(m => acceptsChatGPT(m, this.agentId, this.o.identity) && !terminal.has(m.messageId));
+      if (!open) { this.watched.delete(conversationId); continue; }
+      this.watched.add(conversationId);
       for (const message of [...snap.messages].sort((a,b) => a.createdAt-b.createdAt)) {
         if (this.stopped) return;
         if (!acceptsChatGPT(message, this.agentId, this.o.identity) || terminal.has(message.messageId) ||
