@@ -38,10 +38,14 @@ function bossCall(role: BossRole, input: CallInput, context: CallContext): CallR
     try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
     catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
   }
+  const tag = '@' + role[0].toUpperCase() + role.slice(1);
+  if (input.task && !companyBoss(roster, dirname(file), role)) {
+    appendLog(file, task, context.author, tag + ' ' + input.prompt);
+    return {text: 'logged'};
+  }
   const bell = new CompanyBell(runtime);
   try {
     bell.scan(file, context.identity);
-    const tag = '@' + role[0].toUpperCase() + role.slice(1);
     appendLog(file, task, context.author, tag + ' ' + input.prompt, undefined, {createStanding: !input.task});
     bell.scan(file, context.identity);
   } finally {bell.close();}

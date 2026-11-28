@@ -39,6 +39,7 @@ export class CompanyBell {
         if (task.log === undefined) continue;
         let fence: string | undefined;
         for (const line of lines.slice(task.log + 1, task.end)) {
+          if (!fence && /^###\s/.test(line)) break;
           const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
           if (fence) {if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length).trim()) fence = undefined; continue;}
           if (mark) {fence = mark; continue;}

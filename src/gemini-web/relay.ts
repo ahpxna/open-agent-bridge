@@ -178,21 +178,27 @@ export class GeminiWebRelay {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
         try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
       }
-      for (const event of bell.pending(o.identity)) {
+      const events = bell.pending(o.identity);
+      const offline = events.some(e => e.role === 'claude' || e.role === 'codex') ? await this.registry.listOfflineClients(o.identity) : [];
+      for (const event of events) {
         try {
           if (event.role === 'gemini' && event.target && event.file && event.task) {
             this.webWake ??= new GeminiWebWake(runtime);
             this.webWake.enqueueCompanyWake(event.target.replace(/^c_/, ''), event.task, event.file);
           } else {
-            const target = event.role === 'tracker' ? 'codex-progress-tracker' : this.meetingClients.list.find(a =>
+            const live = this.meetingClients.list.find(a =>
               a.entryType === 'client' && a.healthy !== false && (a.identity ?? 'global') === o.identity &&
-              a.sessionContext?.provider === event.role && a.sessionContext.sessionId.toLowerCase() === event.target)?.agentId;
+              a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target);
+            const sleeping = !live ? offline.find(a => (a.identity ?? 'global') === o.identity &&
+              a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target) : undefined;
+            const target = event.role === 'tracker' ? 'codex-progress-tracker' : (live ?? sleeping)?.agentId;
             if (!target) continue;
             await this.deliver({messageId: 'company-' + event.event, conversationId: 'company-' + event.event,
               fromAgentId: o.agentId, fromAgentName: 'Agent Bridge (company)', toAgentId: target, identity: o.identity,
               kind: 'chat', createdAt: event.since, requiresAck: false, expectsResponse: false,
               content: event.file ? 'gemini.md TASK ' + event.task + ' (' + event.file + '): ' + event.line : event.line,
-              meta: {meetingWatch: true, file: event.file, taskId: event.task}});
+              meta: {meetingWatch: true, file: event.file, taskId: event.task,
+                ...(sleeping ? {targetProvider: event.role, targetSessionId: event.target, targetProject: sleeping.projectPath, wakeIfOffline: true} : {})}});
           }
           bell.done(event);
         } catch (error) {console.error('[company bell] ' + String(error));}
