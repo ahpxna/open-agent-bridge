@@ -236,7 +236,8 @@ def execute_turn(db, transport, request):
     # Marker is first line; do not use upstream's unverified mention typing.
     text = marker + "\n" + request["prompt"].strip()
     typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
-    if not typed.get("ok") or typed.get("length") != len(text.encode("utf-16-le")) // 2:
+    # The exact composer check below verifies content; innerText lengths differ for ProseMirror paragraphs.
+    if not typed.get("ok"):
         raise Blocked("composer_write_unverified")
     deadline = time.monotonic() + driver.UPLOAD_SECONDS
     while True:
@@ -252,7 +253,12 @@ def execute_turn(db, transport, request):
     exact = transport.page.evaluate(r"""() => {
       const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
       const e = all.find(x => x.getClientRects().length);
-      return e ? (e.tagName === "TEXTAREA" ? e.value : (e.innerText ?? e.textContent ?? '')) : null;
+      if (!e) return null;
+      if (e.tagName === "TEXTAREA") return e.value;
+      // ProseMirror keeps one <p> per line (an empty line is an empty <p>); anything else fails closed.
+      const lines = [...e.children];
+      if (lines.length && lines.every(p => p.tagName === "P")) return lines.map(p => p.textContent).join("\n");
+      return e.innerText ?? e.textContent ?? '';
     }""")
     if not isinstance(exact, str) or exact.replace("\r\n", "\n").strip() != text.strip():
         raise Blocked("composer_content_mismatch")
