@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { acceptsChatGPT, normalizeChatGPTOptions, profileKey, replyId } from "../client/chatgpt-bridge-service.js";
+import { acceptsChatGPT, normalizeChatGPTOptions, profileKey, replyId, readyChatGPTMessages, isChatGPTAuthFailure } from "../client/chatgpt-bridge-service.js";
 import type { ChannelMessage } from "../types/messages.js";
 const m: ChannelMessage = { conversationId: "c", messageId: "m", fromAgentId: "codex",
   toAgentId: "chatgpt", identity: "private", kind: "chat", content: "review",
@@ -20,9 +20,41 @@ describe("ChatGPT background provider", () => {
   it("rejects remote or credentialed registry endpoints", () => {
     const o = {projectPath:process.cwd(), identity:"private", registryUrl:"http://localhost:4999"};
     expect(normalizeChatGPTOptions(o).registryUrl).toBe("http://localhost:4999");
+    expect(normalizeChatGPTOptions(o).maxParallel).toBe(3);
+    expect(normalizeChatGPTOptions({...o, maxParallel: 2}).maxParallel).toBe(2);
+    expect(profileKey(o)).toBe(profileKey({...o, maxParallel: 2}));
+    for (const maxParallel of [0, -1, 1.5, NaN, Infinity]) {
+      expect(() => normalizeChatGPTOptions({...o, maxParallel})).toThrow(/positive integer/);
+    }
     expect(profileKey(o)).not.toBe(profileKey({...o, identity:"other"}));
     expect(() => normalizeChatGPTOptions({...o,registryUrl:"http://example.com"})).toThrow();
     expect(() => normalizeChatGPTOptions({...o,registryUrl:"http://a:b@localhost:4999"})).toThrow();
+  });
+});
+
+describe("parallel ask admission", () => {
+  const ask = (conversationId: string, messageId: string, createdAt: number): ChannelMessage =>
+    ({...m, conversationId, messageId, createdAt});
+  const a = ask("a", "a1", 1), a2 = ask("a", "a2", 2);
+  const b = ask("b", "b1", 3), c = ask("c", "c1", 4), d = ask("d", "d1", 5);
+  const queue = [d, a2, c, b, a];
+
+  it("admits three independent threads in FIFO order regardless of registry order", () => {
+    expect(readyChatGPTMessages(queue, new Set(), 3, new Map())).toEqual([a, b, c]);
+    expect(readyChatGPTMessages(queue, new Set(["a", "b", "c"]), 0, new Map())).toEqual([]);
+    expect(readyChatGPTMessages(queue, new Set(["a", "c"]), 1, new Map())).toEqual([b]);
+    expect(readyChatGPTMessages([d, a2], new Set(["a"]), 1, new Map())).toEqual([d]);
+    expect(readyChatGPTMessages([d, a2], new Set(), 1, new Map())).toEqual([a2]);
+  });
+  it("never skips an unresolved head of a thread to send a later turn", () => {
+    expect(readyChatGPTMessages(queue, new Set(), 3, new Map([["a1", 100]]), 50)).toEqual([b, c, d]);
+    expect(readyChatGPTMessages(queue, new Set(), 3, new Map([["a1", 100]]), 100)).toEqual([a, b, c]);
+  });
+  it("stops on auth failures, not on a standalone profile ownership conflict", () => {
+    for (const kind of ["login_required", "challenge"]) expect(isChatGPTAuthFailure(kind)).toBe(true);
+    for (const kind of ["profile_busy", "worker_error", "conversation_full", undefined]) {
+      expect(isChatGPTAuthFailure(kind)).toBe(false);
+    }
   });
 });
 
