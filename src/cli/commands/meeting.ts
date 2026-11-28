@@ -3,7 +3,7 @@ import type {Command} from 'commander';
 import {appendLog, readRegularMeetingFile, showTask} from '../../gemini-web/meeting-file.js';
 import {meetingRoom} from '../../gemini-web/meeting-watch.js';
 
-function resolveMeetingFile(explicit?: string): string {
+export function resolveMeetingFile(explicit?: string): string {
   const file = explicit ? resolve(explicit) : meetingRoom(process.cwd());
   if (!file) throw new Error('No gemini.md meeting room found for this directory (pass --file <path>)');
   return file;
