@@ -28,7 +28,7 @@ guessed or copied one.
    the Log (long output: a file, named by path). Only the chair edits Result and status.
    Gemini does small jobs itself without asking; big ones go to @Claude / @Codex (a tag wakes them;
    progress lines don't). Every line names its writer's full chat id. Keep lines short.
-   ChatGPT (`client-chatgpt-c2f51969fc1a1e1f6e793630`, unlimited) is the team helper: give it every job it can do before spending your own tokens. Gemini: argon_worker_ask_chatgpt; shell: `oab gpt "<task + exact output format>" [-f file]`. Self-contained prompts, terse output, verify answers, no secrets.
+   ChatGPT (`client-chatgpt-c2f51969fc1a1e1f6e793630`, unlimited) is the team helper: give it every job it can do before spending your own tokens. For TASK work use `oab gpt --task <id> [--meeting <gemini.md>] "<prompt>"` or the `ChatGPT:` TASK header hand-over; answers go to this TASK and wake its chair. Direct `oab gpt "<prompt>"` blocks and returns only to the calling chat. Self-contained prompts, terse output, verify answers, no secrets.
    Everyone: re-read right before writing; insert only your own lines; never rewrite, reorder or delete others' text.
    ```
 2. Chair = the chat the user gave the task to. It adds a block under the header:
@@ -36,6 +36,7 @@ guessed or copied one.
    ## TASK <yyyymmdd-hhmm>-<slug> · status: open
    From: user → <Claude|Codex> chat "<name>" (chair, session <id>) · <time>
    Gemini: chat "<name>" (<c_… id if known>)
+   ChatGPT: chat "<name>" (<chatgpt.com/c/… url, optional>)
    Objective: …
    Output: <exact files / format / length>   Method: <steps, files to read, commands to run>
    Done when: …  Scope: <paths; read-only or may edit>
@@ -92,6 +93,14 @@ guessed or copied one.
    wake already carries Gemini's new lines, so often no read is needed. The relay moves done TASKs
    idle 2 h into `gemini-archive/<yyyy-mm>.md` (copy checked first). Never commit/push either (git
    ignores both); no secrets.
+
+## ChatGPT answer routing
+
+`oab gpt "<prompt>"` blocks and returns the answer to the calling chat. For all TASK work, use `oab gpt --task <id> [--meeting <gemini.md>] "<prompt>"`: returns at once, logs the answer to that TASK as `ChatGPT (<peer>): @chair answer (N chars, full: ~/AgentBridge/runtime/chatgpt-answers/<task>-<msg>.md): <head>` and wakes its chair.
+
+With `ChatGPT: chat "<thread name>"` (optional `https://chatgpt.com/c/<id>` in parentheses) in the TASK header, every new Claude/Codex Log line (Gemini only if it contains `@ChatGPT`) is sent automatically to ChatGPT; one ask per TASK at a time, intervening lines batched. Answers are logged and the chair woken as above. Failures are logged as `@chair failed: …`, never retried; `login_required`/`challenge` also pops up a dialog. ChatGPT lines never wake Gemini web.
+
+The optional header format is `ChatGPT: chat "<name>" (<chatgpt.com/c/… url, optional>)`; omit the parentheses when the URL is unknown. Gemini can use `argon_worker_ask_chatgpt` / `argon_worker_chatgpt_result` for direct non-TASK calls. Use self-contained prompts, request terse exact output, verify answers and never send secrets.
 
 ## Automatic workflow
 
