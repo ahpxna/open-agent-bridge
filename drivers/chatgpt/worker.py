@@ -8,10 +8,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import sqlite3
+import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 import page_driver as driver
 
@@ -275,13 +279,158 @@ def execute_turn(db, transport, request):
         time.sleep(driver.POLL_SECONDS)
     raise Blocked("send_uncertain")
 
+def select_transport(platform=None, env=None):
+    plat = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    choice = (env.get("OAB_CHATGPT_TRANSPORT") or "").strip().lower()
+    if choice in ("chrome-cdp", "chrome-headless", "chromium"):
+        return choice
+    return "chrome-cdp" if plat == "darwin" else "chromium"
+
+def pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+def chrome_launch_args(chrome_dir, port):
+    return [
+        "open", "-g", "-na", "Google Chrome", "--args",
+        f"--user-data-dir={chrome_dir}",
+        f"--remote-debugging-port={port}",
+        "--window-position=-2400,-2400",
+        "--no-first-run",
+        "about:blank",
+    ]
+
+def chrome_login_args(chrome_dir):
+    return [
+        "open", "-na", "Google Chrome", "--args",
+        f"--user-data-dir={chrome_dir}",
+        "--no-first-run",
+        driver.NEW_CHAT_URL,
+    ]
+
+def find_chrome_pid(chrome_dir, port=None, ps_output=None):
+    if ps_output is None:
+        proc = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=False)
+        ps_output = proc.stdout
+    dir_flag = f"--user-data-dir={chrome_dir}"
+    port_flag = f"--remote-debugging-port={port}" if port is not None else None
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid, cmd = int(parts[0]), parts[1]
+        if "--type=" in cmd or dir_flag not in cmd:
+            continue
+        if port_flag is not None and port_flag not in cmd:
+            continue
+        return pid
+    return None
+
+def wait_for_cdp(port, timeout=20.0):
+    url = f"http://127.0.0.1:{port}/json/version"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(url, timeout=1.0) as resp:
+                if resp.status == 200 and json.loads(resp.read().decode()).get("webSocketDebuggerUrl"):
+                    return
+        except Exception:
+            pass
+        time.sleep(0.2)
+    raise Blocked("browser_launch_failed")
+
+def terminate_pid(pid, wait_seconds=5.0):
+    if not pid:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+@contextlib.contextmanager
+def open_background_chrome(pw, chrome_dir):
+    if chrome_dir.is_symlink():
+        raise Blocked("unsafe_profile")
+    chrome_dir.mkdir(mode=0o700, exist_ok=True)
+    chrome_dir.chmod(0o700)
+    if find_chrome_pid(chrome_dir) is not None:
+        raise Blocked("profile_busy")
+    port = pick_free_port()
+    subprocess.run(chrome_launch_args(chrome_dir, port), check=True)
+    pid = None
+    browser = None
+    page = None
+    try:
+        wait_for_cdp(port)
+        pid = find_chrome_pid(chrome_dir, port)
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        ctx = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=False)
+        page = ctx.new_page()
+        yield page
+    finally:
+        if page is not None:
+            with contextlib.suppress(Exception):
+                page.close()
+        if browser is not None:
+            with contextlib.suppress(Exception):
+                browser.close()
+        terminate_pid(pid or find_chrome_pid(chrome_dir, port))
+
+@contextlib.contextmanager
+def open_page(pw, root, mode, transport_kind):
+    if transport_kind == "chrome-cdp":
+        chrome_dir = root / "chrome"
+        if chrome_dir.is_symlink():
+            raise Blocked("unsafe_profile")
+        chrome_dir.mkdir(mode=0o700, exist_ok=True)
+        chrome_dir.chmod(0o700)
+        if mode == "login":
+            if find_chrome_pid(chrome_dir) is not None:
+                raise Blocked("profile_busy")
+            subprocess.run(chrome_login_args(chrome_dir), check=True)
+            print("Sign in manually in the dedicated Chrome window, quit it (Cmd+Q), then press Enter here.",
+                  file=sys.stderr, flush=True)
+            input()
+        with open_background_chrome(pw, chrome_dir) as page:
+            yield page
+        return
+    # This profile is never a personal/default browser profile.
+    browser_dir = root / "chromium"
+    if browser_dir.is_symlink():
+        raise Blocked("unsafe_profile")
+    channel = "chrome" if transport_kind == "chrome-headless" else "chromium"
+    # Headed mode exists ONLY for explicit interactive login.
+    ctx = pw.chromium.launch_persistent_context(
+        str(browser_dir), channel=channel, headless=mode != "login",
+        accept_downloads=False, viewport={"width": 1440, "height": 1000})
+    try:
+        page = ctx.new_page()
+        if mode == "login":
+            page.goto(driver.NEW_CHAT_URL, wait_until="domcontentloaded")
+            print("Sign in manually in the dedicated browser, then press Enter here.",
+                  file=sys.stderr, flush=True)
+            input()
+        yield page
+    finally:
+        ctx.close()
+
 def run(args, request=None):
     from playwright.sync_api import sync_playwright
+    transport_kind = select_transport()
     with (service_lease(args.profile) if args.mode in ("login", "recover") else contextlib.nullcontext()), locked_profile(args.profile) as root:
-        # This profile is never a personal/default browser profile.
-        browser_dir = root / "chromium"
-        if browser_dir.is_symlink():
-            raise Blocked("unsafe_profile")
         with contextlib.closing(open_db(root)) as db:
             if request:
                 validate_request(request)
@@ -290,58 +439,45 @@ def run(args, request=None):
                     raise Blocked("message_id_collision")
                 if row and row["status"] == "done":
                     return {"ok": True, "reply": row["reply"], "url": row["url"]}
-            with sync_playwright() as pw:
-                # Headed mode exists ONLY for explicit interactive login.
-                ctx = pw.chromium.launch_persistent_context(
-                    str(browser_dir), channel="chromium", headless=args.mode != "login",
-                    accept_downloads=False, viewport={"width": 1440, "height": 1000})
+            with sync_playwright() as pw, open_page(pw, root, args.mode, transport_kind) as page:
+                transport = HeadlessTransport(page)
+                if args.mode == "login":
+                    transport.navigate(TARGET, driver.NEW_CHAT_URL)
+                    driver.ChatGPTPage(transport, TARGET).wait_ready()
+                    return {"ok": True}
+                if args.mode == "doctor":
+                    transport.navigate(TARGET, driver.NEW_CHAT_URL)
+                    chat = driver.ChatGPTPage(transport, TARGET)
+                    state = chat.wait_ready()
+                    chat.ensure_model_and_effort()
+                    return {"ok": True, "composer": bool(state.get("composer")), "headless": transport_kind != "chrome-cdp", "transport": transport_kind}
+                if args.mode == "recover":
+                    row = db.execute("SELECT * FROM turns WHERE id=?", (args.message_id,)).fetchone()
+                    if not row or row["status"] != "pending":
+                        raise Blocked("pending_turn_not_found")
+                    url = safe_chat_url(args.url or "")
+                    if not url or (row["url"] and row["url"] != url):
+                        raise Blocked("conversation_mismatch")
+                    transport.navigate(TARGET, url)
+                    chat = driver.ChatGPTPage(transport, TARGET)
+                    state = chat.wait_loaded()
+                    if not marker_matches(state, row["marker"]):
+                        raise Blocked("turn_marker_mismatch")
+                    bind_url(db, row["conversation"], row["id"], url)
+                    reply, end_url = wait_for_answer(chat, row["marker"])
+                    if end_url != url:
+                        raise Blocked("conversation_mismatch")
+                    finish(db, row["id"], reply, url)
+                    return {"ok": True}
                 try:
-                    page = ctx.new_page()
-                    if args.mode == "login":
-                        page.goto(driver.NEW_CHAT_URL, wait_until="domcontentloaded")
-                        print("Sign in manually in the dedicated browser, then press Enter here.",
-                              file=sys.stderr, flush=True)
-                        input()
-                        transport = HeadlessTransport(page)
-                        transport.navigate(TARGET, driver.NEW_CHAT_URL)
-                        driver.ChatGPTPage(transport, TARGET).wait_ready()
-                        return {"ok": True}
-                    transport = HeadlessTransport(page)
-                    if args.mode == "doctor":
-                        transport.navigate(TARGET, driver.NEW_CHAT_URL)
-                        chat = driver.ChatGPTPage(transport, TARGET)
-                        state = chat.wait_ready()
-                        chat.ensure_model_and_effort()
-                        return {"ok": True, "composer": bool(state.get("composer")), "headless": True}
-                    if args.mode == "recover":
-                        row = db.execute("SELECT * FROM turns WHERE id=?", (args.message_id,)).fetchone()
-                        if not row or row["status"] != "pending":
-                            raise Blocked("pending_turn_not_found")
-                        url = safe_chat_url(args.url or "")
-                        if not url or (row["url"] and row["url"] != url):
-                            raise Blocked("conversation_mismatch")
-                        transport.navigate(TARGET, url)
-                        chat = driver.ChatGPTPage(transport, TARGET)
-                        state = chat.wait_loaded()
-                        if not marker_matches(state, row["marker"]):
-                            raise Blocked("turn_marker_mismatch")
-                        bind_url(db, row["conversation"], row["id"], url)
-                        reply, end_url = wait_for_answer(chat, row["marker"])
-                        if end_url != url:
-                            raise Blocked("conversation_mismatch")
-                        finish(db, row["id"], reply, url)
-                        return {"ok": True}
-                    try:
-                        return execute_turn(db, transport, request)
-                    except Exception as exc:
-                        row = db.execute("SELECT status,url FROM turns WHERE id=?",
-                                         (request["messageId"],)).fetchone()
-                        kind = getattr(exc, "kind", "worker_error")
-                        return {"ok": False, "kind": kind,
-                                "uncertain": bool(row and row["status"] == "pending"),
-                                "recoverable": bool(row and row["status"] == "pending" and row["url"])}
-                finally:
-                    ctx.close()
+                    return execute_turn(db, transport, request)
+                except Exception as exc:
+                    row = db.execute("SELECT status,url FROM turns WHERE id=?",
+                                     (request["messageId"],)).fetchone()
+                    kind = getattr(exc, "kind", "worker_error")
+                    return {"ok": False, "kind": kind,
+                            "uncertain": bool(row and row["status"] == "pending"),
+                            "recoverable": bool(row and row["status"] == "pending" and row["url"])}
 
 def main():
     parser = argparse.ArgumentParser()
