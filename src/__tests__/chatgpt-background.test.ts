@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { acceptsChatGPT, normalizeChatGPTOptions, profileKey, replyId } from "../client/chatgpt-bridge-service.js";
 import type { ChannelMessage } from "../types/messages.js";
@@ -23,4 +24,11 @@ describe("ChatGPT background provider", () => {
     expect(() => normalizeChatGPTOptions({...o,registryUrl:"http://example.com"})).toThrow();
     expect(() => normalizeChatGPTOptions({...o,registryUrl:"http://a:b@localhost:4999"})).toThrow();
   });
+});
+
+// Runs the actual shipped Python worker contract suite without opening a browser.
+it("passes the Python worker contracts", () => {
+  const p = spawnSync("python3", ["-m", "unittest", "discover", "-s", "drivers/chatgpt", "-p", "test_*.py"], { encoding: "utf8" });
+  expect(p.error).toBeUndefined();
+  expect(p.status, p.stdout + p.stderr).toBe(0);
 });

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -34,7 +34,7 @@ export function normalizeChatGPTOptions(o: ChatGPTOptions): ChatGPTOptions {
       url.username || url.password || url.search || url.hash || url.pathname !== "/") {
     throw new Error("ChatGPT provider requires a trusted loopback HTTP registry (use an SSH tunnel for remote access)");
   }
-  if (!o.identity.trim()) throw new Error("identity cannot be empty");
+  if (!o.identity.trim() || !(o.model ?? "gpt-6.2").trim() || !(o.effort ?? "high").trim()) throw new Error("identity, model and effort cannot be empty");
   return { ...o, projectPath: realpathSync(resolve(o.projectPath)), registryUrl: url.origin };
 }
 export function profileKey(o: ChatGPTOptions): string {
@@ -50,11 +50,19 @@ export function replyId(agentId: string, message: ChannelMessage): string {
   return "chatgpt-reply-" + hash([agentId, message.conversationId, message.messageId]);
 }
 
-export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "turn",
+function pythonPath(o: ChatGPTOptions): string {
+  return o.python ?? resolve(homedir(), ".open-agent-bridge", "chatgpt-venv", "bin", "python");
+}
+
+export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "turn" | "recover",
                                  request?: object): Promise<WorkerResult> {
   return new Promise((resolveResult, reject) => {
-    const python = o.python ?? resolve(homedir(), ".open-agent-bridge", "chatgpt-venv", "bin", "python");
-    const child = spawn(python, [workerPath, mode, "--profile", profileKey(o)], {
+    const args = [workerPath, mode, "--profile", profileKey(o)];
+    if (mode === "recover") {
+      const r = request as { messageId: string; url: string };
+      args.push("--message-id", r.messageId, "--url", r.url);
+    }
+    const child = spawn(pythonPath(o), args, {
       shell: false,
       stdio: [mode === "login" ? "inherit" : "pipe", "pipe", "inherit"],
       env: { ...process.env, PYTHONUNBUFFERED: "1",
@@ -95,6 +103,7 @@ export class ChatGPTBridgeService {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
   private stopped = false;
+  private lease?: ChildProcess;
   private readonly active = new Map<string, ChannelMessage>();
   private readonly blockedUntil = new Map<string, number>();
 
@@ -105,7 +114,47 @@ export class ChatGPTBridgeService {
     this.runtime = new ChannelClientRuntime({ transport: this.transport });
     this.registry = new RegistryClient(this.o.registryUrl);
   }
+  private async acquireLease(): Promise<void> {
+    const child = spawn(pythonPath(this.o), [workerPath, "lease", "--profile", profileKey(this.o)],
+      { shell: false, stdio: ["pipe", "pipe", "inherit"] });
+    this.lease = child;
+    await new Promise<void>((resolveLease, reject) => {
+      let output = "";
+      let granted = false;
+      const timer = setTimeout(() => { child.stdin?.end(); reject(new Error("Provider lock timeout")); }, 10_000);
+      child.stdin?.on("error", () => {});
+      child.on("error", err => { clearTimeout(timer); reject(err); });
+      child.on("close", () => {
+        clearTimeout(timer);
+        if (!granted) reject(new Error("ChatGPT provider lock refused or another instance is running"));
+        else if (!this.stopped) void this.stop().catch(() => { process.exitCode = 1; });
+      });
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        if (granted) return;
+        output += chunk;
+        if (!output.includes("\n")) return;
+        clearTimeout(timer);
+        try {
+          if (JSON.parse(output.split("\n")[0]).ok !== true) throw new Error("lease refused");
+          granted = true;
+          resolveLease();
+        } catch { child.stdin?.end(); reject(new Error("ChatGPT provider lock refused")); }
+      });
+    });
+  }
+
   async start(): Promise<void> {
+    await this.acquireLease();
+    try {
+      await this.startRegistered();
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
+  }
+
+  private async startRegistered(): Promise<void> {
     const ready = await runChatGPTWorker(this.o, "doctor");
     if (!ready.ok) throw new Error("ChatGPT not ready: " + ready.kind + ". Run chatgpt login explicitly if needed.");
     const projectName = basename(this.o.projectPath);
@@ -171,7 +220,8 @@ export class ChatGPTBridgeService {
       return false;
     }
     if (!result.ok) {
-      if (result.recoverable || result.kind === "profile_busy") {
+      if (result.uncertain || result.recoverable || result.kind === "profile_busy") {
+        console.error("[chatgpt] pending " + m.messageId + ": " + result.kind + "; no resend");
         this.blockedUntil.set(m.messageId, Date.now() + 60_000);
         return false;
       }
@@ -200,6 +250,7 @@ export class ChatGPTBridgeService {
     if (this.timer) clearInterval(this.timer);
     // A graceful shutdown does not interrupt a streaming turn.
     await this.running;
-    await this.runtime.destroyRuntime();
+    try { await this.runtime.destroyRuntime(); }
+    finally { this.lease?.stdin?.end(); }
   }
 }

@@ -3,10 +3,11 @@ import { ChatGPTBridgeService, normalizeChatGPTOptions, runChatGPTWorker } from 
 
 export function registerChatGPTCommand(program: Command): void {
   const chat = program.command("chatgpt").description("ChatGPT provider using a dedicated background browser");
-  for (const mode of ["login", "doctor", "start"] as const) {
+  for (const mode of ["login", "doctor", "start", "recover"] as const) {
     chat.command(mode)
       .description(mode === "login" ? "Explicitly open a dedicated browser for manual login" :
         mode === "doctor" ? "Check signed-in headless browser without sending a prompt" :
+        mode === "recover" ? "Verify a pending turn against a saved chat URL" :
         "Register ChatGPT as a background peer; never opens a visible browser")
       .option("--project <path>", "Project path", process.cwd())
       .option("--registry-url <url>", "Trusted local registry", "http://localhost:4999")
@@ -14,12 +15,15 @@ export function registerChatGPTCommand(program: Command): void {
       .option("--python <path>", "Python with Playwright installed")
       .option("--model <name>", "Required ChatGPT model", "gpt-6.2")
       .option("--effort <level>", "Required reasoning effort", "high")
+      .option("--message-id <id>", "Pending message ID (recover only)")
+      .option("--url <url>", "Saved ChatGPT URL (recover only)")
       .action(async (options) => {
-        const o = normalizeChatGPTOptions({ projectPath: options.project, registryUrl: options.registryUrl,
-          identity: options.identity, python: options.python, model: options.model, effort: options.effort });
         try {
+          const o = normalizeChatGPTOptions({ projectPath: options.project, registryUrl: options.registryUrl,
+            identity: options.identity, python: options.python, model: options.model, effort: options.effort });
           if (mode !== "start") {
-            const result = await runChatGPTWorker(o, mode);
+            if (mode === "recover" && (!options.messageId || !options.url)) throw new Error("recover needs --message-id and --url");
+            const result = await runChatGPTWorker(o, mode, mode === "recover" ? {messageId: options.messageId, url: options.url} : undefined);
             console.log(result.ok ? "ChatGPT " + mode + " OK" : "ChatGPT " + mode + " failed: " + result.kind);
             if (!result.ok) process.exitCode = 1;
             return;

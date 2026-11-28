@@ -54,6 +54,26 @@ def validate_request(request):
         raise Blocked("required_tool_not_verified")
 
 @contextlib.contextmanager
+def service_lease(profile_key):
+    if len(profile_key) != 64 or any(c not in "0123456789abcdef" for c in profile_key):
+        raise Blocked("invalid_profile")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = ROOT / profile_key
+    if root.is_symlink():
+        raise Blocked("unsafe_profile")
+    root.mkdir(mode=0o700, exist_ok=True)
+    root.chmod(0o700)
+    with (root / "service.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Blocked("provider_already_running") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+@contextlib.contextmanager
 def locked_profile(profile_key):
     if len(profile_key) != 64 or any(c not in "0123456789abcdef" for c in profile_key):
         raise Blocked("invalid_profile")
@@ -210,7 +230,7 @@ def execute_turn(db, transport, request):
         raise Blocked("new_chat_not_empty")
     page.ensure_model_and_effort()
     # Marker is first line; do not use upstream's unverified mention typing.
-    text = marker + "\n" + request["prompt"]
+    text = marker + "\n" + request["prompt"].strip()
     typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
     if not typed.get("ok") or typed.get("length") != len(text.encode("utf-16-le")) // 2:
         raise Blocked("composer_write_unverified")
@@ -228,9 +248,9 @@ def execute_turn(db, transport, request):
     exact = transport.page.evaluate(r"""() => {
       const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
       const e = all.find(x => x.getClientRects().length);
-      return e ? (e.innerText ?? e.value ?? e.textContent ?? '') : null;
+      return e ? (e.tagName === "TEXTAREA" ? e.value : (e.innerText ?? e.textContent ?? '')) : null;
     }""")
-    if not isinstance(exact, str) or exact.replace("\r\n", "\n").rstrip("\n") != text.rstrip("\n"):
+    if not isinstance(exact, str) or exact.replace("\r\n", "\n").strip() != text.strip():
         raise Blocked("composer_content_mismatch")
     with db:
         db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,NULL)",
@@ -257,7 +277,7 @@ def execute_turn(db, transport, request):
 
 def run(args, request=None):
     from playwright.sync_api import sync_playwright
-    with locked_profile(args.profile) as root:
+    with (service_lease(args.profile) if args.mode in ("login", "recover") else contextlib.nullcontext()), locked_profile(args.profile) as root:
         # This profile is never a personal/default browser profile.
         browser_dir = root / "chromium"
         if browser_dir.is_symlink():
@@ -282,12 +302,35 @@ def run(args, request=None):
                         print("Sign in manually in the dedicated browser, then press Enter here.",
                               file=sys.stderr, flush=True)
                         input()
+                        transport = HeadlessTransport(page)
+                        transport.navigate(TARGET, driver.NEW_CHAT_URL)
+                        driver.ChatGPTPage(transport, TARGET).wait_ready()
                         return {"ok": True}
                     transport = HeadlessTransport(page)
                     if args.mode == "doctor":
                         transport.navigate(TARGET, driver.NEW_CHAT_URL)
-                        state = driver.ChatGPTPage(transport, TARGET).wait_ready()
+                        chat = driver.ChatGPTPage(transport, TARGET)
+                        state = chat.wait_ready()
+                        chat.ensure_model_and_effort()
                         return {"ok": True, "composer": bool(state.get("composer")), "headless": True}
+                    if args.mode == "recover":
+                        row = db.execute("SELECT * FROM turns WHERE id=?", (args.message_id,)).fetchone()
+                        if not row or row["status"] != "pending":
+                            raise Blocked("pending_turn_not_found")
+                        url = safe_chat_url(args.url or "")
+                        if not url or (row["url"] and row["url"] != url):
+                            raise Blocked("conversation_mismatch")
+                        transport.navigate(TARGET, url)
+                        chat = driver.ChatGPTPage(transport, TARGET)
+                        state = chat.wait_loaded()
+                        if not marker_matches(state, row["marker"]):
+                            raise Blocked("turn_marker_mismatch")
+                        bind_url(db, row["conversation"], row["id"], url)
+                        reply, end_url = wait_for_answer(chat, row["marker"])
+                        if end_url != url:
+                            raise Blocked("conversation_mismatch")
+                        finish(db, row["id"], reply, url)
+                        return {"ok": True}
                     try:
                         return execute_turn(db, transport, request)
                     except Exception as exc:
@@ -302,11 +345,18 @@ def run(args, request=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["login", "doctor", "turn"])
+    parser.add_argument("mode", choices=["login", "doctor", "turn", "recover", "lease"])
     parser.add_argument("--profile", required=True)
+    parser.add_argument("--message-id")
+    parser.add_argument("--url")
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        if args.mode == "lease":
+            with service_lease(args.profile):
+                print(json.dumps({"ok": True}), flush=True)
+                sys.stdin.read()
+            return 0
         request = json.load(sys.stdin) if args.mode == "turn" else None
         result = run(args, request)
     except Exception as exc:
