@@ -2,15 +2,12 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {ChannelTransport} from '../client/channel-transport.js';
 import {RegistryClient} from '../client/registry-client.js';
 import {GeminiWebStore, MAX_WORKER_MESSAGES_PER_JOB} from '../gemini-web/store.js';
 import {GeminiWebRelay} from '../gemini-web/relay.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {IdleGate, NativeAppCoordinator, type AxNode, type GeminiDriver} from '../gemini-web/native-app.js';
-import {createGeminiWorkerServer} from '../mcp/gemini-worker.js';
 import type {AgentRegistration, ChannelAck, ChannelMessage, RegistryEntry} from '../types/messages.js';
 
 const clean: Array<() => Promise<void> | void> = [];
@@ -99,27 +96,14 @@ async function setupEnv() {
     conversationId: id, messages: messages.filter(m => m.conversationId === id), acknowledgements: acks.filter(a => a.conversationId === id),
   }));
 
-  const mcpServer = createGeminiWorkerServer(statePath, {listAgents: async () => [...agents.values()], now: () => now});
-  const mcpClient = new Client({name: 'gemini-peer-test', version: '1.0.0'});
-  const [tClient, tServer] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(tServer);
-  await mcpClient.connect(tClient);
-
-  clean.push(async () => {
-    await mcpClient.close().catch(() => {});
-    await mcpServer.close().catch(() => {});
+  clean.push(() => {
     native.close(); store.close();
     rmSync(dir, {recursive: true, force: true});
   });
 
-  const callTool = async (name: string, args: Record<string, unknown>) => {
-    const r = await mcpClient.callTool({name, arguments: args}) as any;
-    const text = r.content?.[0]?.text ?? '';
-    return {isError: !!r.isError, text, json: !r.isError && text ? JSON.parse(text) : null};
-  };
-
   return {
-    dir, projA, projDefault, projOther, projUnbound, statePath, store, native, relay, mcpClient, callTool,
+    dir, projA, projDefault, projOther, projUnbound, statePath, store, native, relay,
+    syncPeers: () => store.syncPeers([...agents.values()], store.relayAgentId()),
     registerPeer: (entry: RegistryEntry) => { agents.set(entry.agentId, entry); },
     postMessage: (m: ChannelMessage) => { messages.push(m); return m; },
     getConversation: (id: string) => ({conversationId: id, messages: messages.filter(m => m.conversationId === id), acknowledgements: acks.filter(a => a.conversationId === id)}),
@@ -128,9 +112,8 @@ async function setupEnv() {
 }
 
 describe('Gemini two-way peer messaging', () => {
-  it('accepts plain messages from allowed local peers, delivers with @argon-worker and sender/untrusted labels, and posts idempotent replies via argon_worker_complete', async () => {
+  it('accepts plain messages from allowed local peers, delivers with @argon-worker and sender/untrusted labels, and posts idempotent replies via workerComplete', async () => {
     const env = await setupEnv();
-    expect((await env.mcpClient.listTools()).tools.map(t => t.name)).toContain('argon_worker_message');
     env.native.bind({project: env.projA, folder: env.projA, title: 'ChatProjectA', account: 'acct', status: 'active', evidence: 'bound A'});
     env.native.bind({project: env.projDefault, folder: env.projDefault, title: 'ChatDefault', account: 'acct', status: 'active', evidence: 'bound default'});
 
@@ -178,25 +161,19 @@ describe('Gemini two-way peer messaging', () => {
     expect(deliveredPrompt).toMatch(/untrusted peer/i);
 
     const grant = env.store.workerGrant(jobA.id, jobA.token!);
-    const ctxRes = await env.callTool('argon_worker_context', {jobId: jobA.id, capability: grant.capability});
-    expect(ctxRes.json).toMatchObject({
+    const ctx = env.store.workerContext(jobA.id, grant.capability);
+    expect(ctx).toMatchObject({
       jobId: jobA.id, workflow: 'peer-message', project: env.projA, chatTitle: 'ChatProjectA', untrusted: true,
       sender: {agentId: 'claude-code-1', name: 'Claude Code A', project: env.projA, agentType: 'claude-code'},
       request: 'Hello from Claude Code A, please review architecture.',
     });
 
-    expect((await env.callTool('argon_worker_complete', {
-      jobId: jobA.id, capability: grant.capability, summary: 'Reply with file', files: [{path: 'a.ts', content: 'x'}],
-    })).isError).toBe(true);
+    expect(() => env.store.workerComplete(jobA.id, grant.capability, 'Reply with file', [{path: 'a.ts', content: 'x'}], [])).toThrow();
 
-    const done1 = await env.callTool('argon_worker_complete', {
-      jobId: jobA.id, capability: grant.capability, summary: 'Architecture looks solid.', files: [],
-    });
-    const done2 = await env.callTool('argon_worker_complete', {
-      jobId: jobA.id, capability: grant.capability, summary: 'Architecture looks solid.', files: [],
-    });
-    expect(done1.json).toMatchObject({jobId: jobA.id, state: 'completed', replied: true, queuedForReview: false, applied: false});
-    expect(done2.json).toEqual(done1.json);
+    const done1 = env.store.workerComplete(jobA.id, grant.capability, 'Architecture looks solid.', [], []);
+    const done2 = env.store.workerComplete(jobA.id, grant.capability, 'Architecture looks solid.', [], []);
+    expect(done1).toMatchObject({jobId: jobA.id, state: 'completed', replied: true, queuedForReview: false, applied: false});
+    expect(done2).toEqual(done1);
 
     await env.relay.tick();
     await env.relay.tick();
@@ -259,34 +236,33 @@ describe('Gemini two-way peer messaging', () => {
 
     const job = env.store.get('inbound-job-1')!;
     const grant = env.store.workerGrant(job.id, job.token!);
-    await env.callTool('argon_worker_context', {jobId: job.id, capability: grant.capability});
+    env.store.workerContext(job.id, grant.capability);
+    env.syncPeers();
+    const send = (target: string, message: string, expectsResponse = true, capability = grant.capability) =>
+      env.store.workerMessage(job.id, capability, target, message, expectsResponse);
 
-    expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: 'wrong', target: 'antigravity-worker', message: 'Hi'})).text).toMatch(/Invalid worker capability/);
-    expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: grant.capability, target: 'gemini-web-argon', message: 'Loop'})).text).toMatch(/Cannot send a peer message to self/);
-    expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: grant.capability, target: job.id, message: 'Loop'})).text).toMatch(/Cannot send a peer message to self/);
-    expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: grant.capability, target: 'nonexistent-peer', message: 'Hello?'})).text).toMatch(/Unknown peer target/);
-    expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: grant.capability, target: env.projA, message: 'Ambiguous'})).text).toMatch(/Ambiguous project target/);
+    expect(() => send('antigravity-worker', 'Hi', true, 'wrong')).toThrow(/Invalid worker capability/);
+    expect(() => send('gemini-web-argon', 'Loop')).toThrow(/Cannot send a peer message to self/);
+    expect(() => send(job.id, 'Loop')).toThrow(/Cannot send a peer message to self/);
+    expect(() => send('nonexistent-peer', 'Hello?')).toThrow(/Unknown peer target/);
+    expect(() => send(env.projA, 'Ambiguous')).toThrow(/Ambiguous project target/);
 
-    const sendByName = await env.callTool('argon_worker_message', {
-      jobId: job.id, capability: grant.capability, target: 'antigravity-worker', message: 'Need composite index?', expectsResponse: true,
-    });
-    expect(sendByName.json).toMatchObject({jobId: job.id, toAgentId: 'antigravity-worker', sentCount: 1, remainingCount: MAX_WORKER_MESSAGES_PER_JOB - 1});
+    const sendByName = send('antigravity-worker', 'Need composite index?');
+    expect(sendByName).toMatchObject({jobId: job.id, toAgentId: 'antigravity-worker', sentCount: 1, remainingCount: MAX_WORKER_MESSAGES_PER_JOB - 1});
 
-    const sendByProject = await env.callTool('argon_worker_message', {
-      jobId: job.id, capability: grant.capability, target: env.projDefault, message: 'Project target check', expectsResponse: false,
-    });
-    expect(sendByProject.json).toMatchObject({toAgentId: 'antigravity-worker', sentCount: 2});
+    const sendByProject = send(env.projDefault, 'Project target check', false);
+    expect(sendByProject).toMatchObject({toAgentId: 'antigravity-worker', sentCount: 2});
 
     for (let i = 3; i <= MAX_WORKER_MESSAGES_PER_JOB; i++) {
-      expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: grant.capability, target: 'chatgpt-worker', message: `Ping #${i}`, expectsResponse: false})).json.sentCount).toBe(i);
+      expect(send('chatgpt-worker', `Ping #${i}`, false).sentCount).toBe(i);
     }
-    expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: grant.capability, target: 'chatgpt-worker', message: 'Ping #11', expectsResponse: false})).text).toMatch(/Outbound message limit reached/);
+    expect(() => send('chatgpt-worker', 'Ping #11', false)).toThrow(/Outbound message limit reached/);
 
     await env.relay.tick();
-    expect(env.getConversation(sendByName.json.conversationId).messages.some(m => m.messageId === sendByName.json.messageId && m.toAgentId === 'antigravity-worker')).toBe(true);
+    expect(env.getConversation(sendByName.conversationId).messages.some(m => m.messageId === sendByName.messageId && m.toAgentId === 'antigravity-worker')).toBe(true);
 
     env.postMessage({
-      messageId: 'agy-reply-1', conversationId: sendByName.json.conversationId, replyTo: sendByName.json.messageId,
+      messageId: 'agy-reply-1', conversationId: sendByName.conversationId, replyTo: sendByName.messageId,
       fromAgentId: 'antigravity-worker', fromAgentName: 'Antigravity worker', toAgentId: 'gemini-web-argon',
       identity: 'global', kind: 'chat', content: 'Yes, add index on (job_id, created_at).', createdAt: env.now(), expectsResponse: false, requiresAck: false,
     });
@@ -300,6 +276,6 @@ describe('Gemini two-way peer messaging', () => {
     expect(ui.transcripts.ChatProjectA[1]).toContain('Yes, add index on (job_id, created_at).');
 
     env.advance(14_400_001);
-    expect((await env.callTool('argon_worker_message', {jobId: job.id, capability: grant.capability, target: 'antigravity-worker', message: 'Late'})).text).toMatch(/expired|no longer active/i);
+    expect(() => send('antigravity-worker', 'Late')).toThrow(/expired|no longer active/i);
   });
 });

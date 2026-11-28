@@ -2,13 +2,10 @@ import {mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync}
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, expect, it} from 'vitest';
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {ArgonJobs} from '../gemini-web/jobs.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
-import {decodeCursor, encodeCursor, pageContext, PAGE_BYTES} from '../gemini-web/worker-io.js';
-import {createGeminiWorkerServer} from '../mcp/gemini-worker.js';
+import {decodeCursor, encodeCursor, pageContext, PAGE_BYTES, type FileEdit} from '../gemini-web/worker-io.js';
 import type {AgentRegistration} from '../types/messages.js';
 
 const clean: Array<() => void | Promise<void>> = [];
@@ -26,10 +23,8 @@ async function fixture() {
   const rulesHome = process.env.OAB_RULES_HOME;
   process.env.OAB_RULES_HOME = home;
   const n = new NativeWorkflow(path + '.native.sqlite'), s = new GeminiWebStore(path);
-  const server = createGeminiWorkerServer(path), client = new Client({name: 'Gemini', version: '1'}), [x, y] = InMemoryTransport.createLinkedPair();
-  await server.connect(x); await client.connect(y);
-  clean.push(async () => {
-    await client.close(); await server.close(); s.close(); n.close(); rmSync(root, {recursive: true, force: true});
+  clean.push(() => {
+    s.close(); n.close(); rmSync(root, {recursive: true, force: true});
     if (rulesHome === undefined) delete process.env.OAB_RULES_HOME; else process.env.OAB_RULES_HOME = rulesHome;
   });
   n.enable();
@@ -41,23 +36,24 @@ async function fixture() {
   const {id} = await new ArgonJobs(s, claude, async m => m, n).submit('docs-qa', 'Use the existing context', undefined, plan.id) as {id: string};
   const lease = s.claim(900_000, id)!, grant = s.workerGrant(id, lease.token!);
   for (const st of ['submitting', 'submitted'] as const) s.checkpointNative(id, lease.token!, st, 'AppOS', dir, 'Task', 'Argon', 'not-exposed', 'test');
-  const auth = {jobId: id, capability: grant.capability};
-  const call = async (name: string, args: Record<string, unknown>) => {
-    const r = await client.callTool({name, arguments: {...auth, ...args}}) as {isError?: boolean; content: Array<{text: string}>};
-    return {raw: r.content[0].text, error: r.isError ? r.content[0].text : undefined, body: r.isError ? undefined : JSON.parse(r.content[0].text)};
-  };
-  return {n, s, claude, dir, id, grant, call};
+  const context = (paths: string[] = [], lean?: boolean, knownRulesHash?: string) =>
+    s.workerContext(id, grant.capability, paths, lean, knownRulesHash);
+  const complete = (summary: string, edits: FileEdit[], files: Array<{path: string; content: string}> = []) =>
+    s.workerComplete(id, grant.capability, summary, files, [], [], edits);
+  return {n, s, claude, dir, id, grant, context, complete};
 }
 
 it('pages a context larger than Gemini\'s 32 KB tool result, so every rule and byte of a 100 KB file arrives', async () => {
   const f = await fixture();
   const pages: Array<Record<string, any>> = [];
-  let r = await f.call('argon_worker_context', {paths: ['big.py', 'small.txt']});
+  const paths = ['big.py', 'small.txt'];
+  let page = pageContext(f.context(paths) as Record<string, unknown>, paths);
   for (;;) {
-    expect(Buffer.byteLength(r.raw)).toBeLessThanOrEqual(PAGE_BYTES);
-    pages.push(r.body);
-    if (!r.body.next) break;
-    r = await f.call('argon_worker_context', {cursor: r.body.next.cursor});
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(PAGE_BYTES);
+    pages.push(page);
+    if (!page.next) break;
+    const cursor = decodeCursor((page.next as {cursor: string}).cursor);
+    page = pageContext(f.context(cursor.paths, cursor.lean) as Record<string, unknown>, cursor.paths, cursor);
   }
   expect(pages.length).toBeGreaterThanOrEqual(4);
   expect(pages[0]).toMatchObject({objective: 'Fix the docs QA bugs', request: expect.stringContaining('Use the existing context')});
@@ -76,63 +72,68 @@ it('pages a context larger than Gemini\'s 32 KB tool result, so every rule and b
   const knownRulesHash=pages[0].rulesHash;
   expect(knownRulesHash).toMatch(/^[a-f0-9]{64}$/);
   expect(pages[0].ruleRefs.every((ref:any)=>ref.path&&ref.sha256&&!('content' in ref))).toBe(true);
-  let cached=await f.call('argon_worker_context',{knownRulesHash,paths:['big.py']});
-  expect(cached.body.projectRules).toEqual([]);
-  const cachedParts=[];
-  for(;;){expect(Buffer.byteLength(cached.raw)).toBeLessThanOrEqual(PAGE_BYTES);cachedParts.push(...cached.body.files);expect(cached.body.projectRules??[]).toEqual([]);if(!cached.body.next)break;cached=await f.call('argon_worker_context',{cursor:cached.body.next.cursor});}
-  expect(cachedParts.map((part:any)=>part.content).join('')).toBe(big);
-  expect((await f.call('argon_worker_context',{knownRulesHash:'0'.repeat(64)})).body.projectRules.length).toBeGreaterThan(0);
+  const cachedPaths = ['big.py'];
+  let cached = pageContext(f.context(cachedPaths, undefined, knownRulesHash) as Record<string, unknown>, cachedPaths);
+  expect(cached.projectRules).toEqual([]);
+  const cachedParts: unknown[] = [];
+  for (;;) {
+    expect(Buffer.byteLength(JSON.stringify(cached))).toBeLessThanOrEqual(PAGE_BYTES);
+    cachedParts.push(...cached.files ?? []);
+    expect(cached.projectRules ?? []).toEqual([]);
+    if (!cached.next) break;
+    const cursor = decodeCursor((cached.next as {cursor: string}).cursor);
+    cached = pageContext(f.context(cursor.paths, cursor.lean, knownRulesHash) as Record<string, unknown>, cursor.paths, cursor);
+  }
+  expect(cachedParts.map((part: any) => part.content).join('')).toBe(big);
+  expect((f.context([], undefined, '0'.repeat(64)) as {projectRules: unknown[]}).projectRules.length).toBeGreaterThan(0);
   expect(Buffer.byteLength('@argon-worker '+f.grant.prompt)).toBeLessThan(800);
-
-  await expect(f.call('argon_worker_context', {cursor: 'not-a-cursor'})).resolves.toMatchObject({error: expect.stringContaining('Invalid context cursor')});
+  expect(() => decodeCursor('not-a-cursor')).toThrow('Invalid context cursor');
 });
 
 it('builds whole files from exact-text edits, so a large file never has to be sent back whole', async () => {
   const f = await fixture();
-  await f.call('argon_worker_context', {});
+  f.context();
   const edits = [
     {path: 'big.py', oldText: 'def step_10(x):  # résumé 10\n    return x + 10\n', newText: 'def step_10(x):  # résumé 10\n    return x + 1000\n'},
     // Applied to the text as edited so far (step 1000 has the same return line, so the def line keeps it unique).
     {path: 'big.py', oldText: '# résumé 10\n    return x + 1000\n', newText: '# résumé 10\n    return x * 1000\n'},
   ];
-  const fail = async (e: object, why: string) => expect((await f.call('argon_worker_complete', {summary: 's', edits: [e]})).error).toContain(why);
-  await fail({path: 'big.py', oldText: 'no such text', newText: 'x'}, 'was not found');
-  await fail({path: 'big.py', oldText: '    return x + 1', newText: 'x'}, 'occurs more than once');
-  await fail({path: 'new.txt', oldText: 'a', newText: 'b'}, 'does not exist yet');
-  await fail({path: 'other.py', oldText: 'a', newText: 'b'}, 'outside agreed scope');
-  expect((await f.call('argon_worker_complete', {summary: 's', files: [{path: 'big.py', content: 'x'}], edits: edits.slice(0, 1)})).error).toContain('in both files and edits');
+  const fail = (e: FileEdit, why: string) => expect(() => f.complete('s', [e])).toThrow(why);
+  fail({path: 'big.py', oldText: 'no such text', newText: 'x'}, 'was not found');
+  fail({path: 'big.py', oldText: '    return x + 1', newText: 'x'}, 'occurs more than once');
+  fail({path: 'new.txt', oldText: 'a', newText: 'b'}, 'does not exist yet');
+  fail({path: 'other.py', oldText: 'a', newText: 'b'}, 'outside agreed scope');
+  expect(() => f.complete('s', edits.slice(0, 1), [{path: 'big.py', content: 'x'}])).toThrow('in both files and edits');
   expect(f.s.get(f.id)?.state).toBe('submitted');
 
   writeFileSync(join(f.dir,'big.py'),'Concurrent newer source\n');
   renameSync(f.dir,f.dir+'-moved');
-  const pinned=await f.call('argon_worker_context',{paths:['small.txt']});
-  expect(pinned.body.stale).toContain('pinned plan base');
-  const done = await f.call('argon_worker_complete', {summary: 'Fixed step 10', edits, files: [{path: 'new.txt', content: 'new\n'}]});
-  expect(done.error).toBeUndefined();
-  expect(done.body).toMatchObject({state: 'completed', queuedForReview: true,stale:true});
+  expect(f.context(['small.txt'])).toMatchObject({stale: expect.stringContaining('pinned plan base')});
+  const done = f.complete('Fixed step 10', edits, [{path: 'new.txt', content: 'new\n'}]);
+  expect(done).toMatchObject({state: 'completed', queuedForReview: true,stale:true});
   const change = f.n.changes(f.claude).at(-1)!;
   expect(change.stale).toBe(true);
   expect(change.files).toEqual([{path: 'new.txt', content: 'new\n'}, {path: 'big.py', content: big.replace('# résumé 10\n    return x + 10\n', '# résumé 10\n    return x * 1000\n')}]);
   // The identical retry after a lost response is still safe.
-  expect((await f.call('argon_worker_complete', {summary: 'Fixed step 10', edits, files: [{path: 'new.txt', content: 'new\n'}]})).body).toMatchObject({state: 'completed'});
+  expect(f.complete('Fixed step 10', edits, [{path: 'new.txt', content: 'new\n'}])).toMatchObject({state: 'completed'});
 
   // Pre-snapshot plans cannot reconstruct an old base; keep the exact edits as review data.
-  const legacy=await fixture();await legacy.call('argon_worker_context',{});
+  const legacy=await fixture();legacy.context();
   (legacy.n as any).db.exec('DELETE FROM native_base_files');
   writeFileSync(join(legacy.dir,'big.py'),'New source with no old snapshot\n');
-  const kept=await legacy.call('argon_worker_complete',{summary:'Legacy stale edits',edits,files:[{path:'new.txt',content:'kept\n'}]});
-  expect(kept.body).toMatchObject({state:'completed',queuedForReview:true,stale:true});
+  const kept=legacy.complete('Legacy stale edits',edits,[{path:'new.txt',content:'kept\n'}]);
+  expect(kept).toMatchObject({state:'completed',queuedForReview:true,stale:true});
   const legacyChange=legacy.n.changes(legacy.claude).at(-1)!;
   expect(legacyChange).toMatchObject({stale:true,files:[{path:'new.txt',content:'kept\n'}]});
   expect(JSON.parse(legacyChange.result)).toMatchObject({unreconstructedEdits:edits,reconstructionError:expect.stringContaining('Source changed')});
-  expect((await legacy.call('argon_worker_complete',{summary:'Legacy stale edits',edits,files:[{path:'new.txt',content:'kept\n'}]})).body).toEqual(kept.body);
+  expect(legacy.complete('Legacy stale edits',edits,[{path:'new.txt',content:'kept\n'}])).toEqual(kept);
 });
 
 it('keeps the work Gemini attaches to a block as the job result, instead of only in its chat', async () => {
   const f = await fixture();
-  await f.call('argon_worker_context', {});
+  f.context();
   const details = '--- a/big.py\n+++ b/big.py\n@@ -21 +21 @@\n-    return x + 10\n+    return x * 1000\n';
-  expect((await f.call('argon_worker_block', {reason: 'Could not submit', details})).body).toMatchObject({state: 'blocked', detailsKept: true});
+  expect(f.s.workerBlock(f.id, f.grant.capability, 'Could not submit', details)).toMatchObject({state: 'blocked', detailsKept: true});
   const job = f.s.get(f.id)!;
   expect(job.detail).toContain(`argon_job(action="result", id="${f.id}")`);
   expect(JSON.parse(job.result!)).toMatchObject({blocked: true, reason: 'Could not submit', details});

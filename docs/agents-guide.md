@@ -1,0 +1,11 @@
+# Agent bridge
+- ChatGPT first for anything it can do. Use self-contained prompts, ask for terse output, and never send secrets.
+- `oab call gpt "prompt" -f file -t project` (or `oab gpt`): repeat `-f` for context; reuse the project thread.
+- Use `--new` for unrelated work, `--chat URL` for an initial chat binding, `-o path` for output, `--wait minutes` to wait longer.
+- `oab call claude|codex|gemini --task ID "message" [--file gemini.md]` logs a tagged TASK message, not a direct chat message.
+- `oab meeting show ID [--tail N]` reads a TASK; `oab meeting log ID "message" [--status status]` records progress.
+- Meeting CLI logging uses the existing Claude/Codex session identity.
+- Gemini MCP: `bridge_call({to:"gpt",prompt,thread,chatUrl?})`; if pending, `bridge_wait({conversationId,messageId})`.
+- `meeting_check({file,afterSha?,timeoutMs?})` checks open tasks or waits for non-Gemini edits (use nonGeminiSha256).
+- `meeting_read({file,id,tail?})` reads one TASK; `meeting_log({file,id,text,status?,chat?,wake?})` appends a log line.
+- Use the bound project's absolute gemini.md path in MCP. Wake only for questions, reviews, decisions, done or blocked.

@@ -21,6 +21,7 @@ import page_driver as driver
 
 ROOT = Path.home() / ".open-agent-bridge" / "chatgpt"
 TARGET = "bridge-owned-page"
+MAX_THREAD_TURNS = 40
 
 class Blocked(RuntimeError):
     def __init__(self, kind):
@@ -141,6 +142,8 @@ def open_db(root):
     db.executescript("""
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE);
+      CREATE TABLE IF NOT EXISTS retired_chats (
+        url TEXT PRIMARY KEY, conversation TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS turns (
         id TEXT PRIMARY KEY, conversation TEXT NOT NULL, fingerprint TEXT NOT NULL,
         marker TEXT NOT NULL, status TEXT NOT NULL, url TEXT, reply TEXT);
@@ -220,6 +223,8 @@ def bind_conversation(db, conv, raw_url):
     if not isinstance(conv, str) or not conv.strip() or len(conv) > 512:
         raise Blocked("invalid_request")
     url = normalize_chat_url(raw_url)
+    if db.execute("SELECT 1 FROM retired_chats WHERE url=?", (url,)).fetchone():
+        raise Blocked("conversation_already_retired")
     existing = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
     if existing and existing["url"] != url:
         raise Blocked("conversation_mismatch")
@@ -258,7 +263,29 @@ def finish(db, message_id, reply, url):
                    (reply, url, message_id))
     return {"ok": True, "reply": reply, "url": url}
 
+def retire_chat(db, conv):
+    with db:
+        db.execute("INSERT INTO retired_chats SELECT url,id FROM conversations WHERE id=?", (conv,))
+        db.execute("DELETE FROM conversations WHERE id=?", (conv,))
+
 def execute_turn(db, transport, request):
+    try:
+        return _execute_turn(db, transport, request)
+    except Exception as exc:
+        conv, mid = request.get("conversationId"), request.get("messageId")
+        if getattr(exc, "kind", None) == "conversation_full" and isinstance(conv, str) and conv.startswith("gpt-"):
+            prior = db.execute("SELECT status FROM turns WHERE id=?", (mid,)).fetchone()
+            if prior and prior["status"] == "failed":
+                raise
+            with db:
+                saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
+                db.execute("INSERT OR IGNORE INTO turns VALUES (?,?,?,?,?,?,NULL)",
+                           (mid, conv, digest(request), marker_for(request), "failed", saved["url"] if saved else None))
+                db.execute("UPDATE turns SET status='failed' WHERE id=? AND status='pending'", (mid,))
+                retire_chat(db, conv)
+        raise
+
+def _execute_turn(db, transport, request):
     validate_request(request)
     tool_name, prompt_body = parse_tool_request(request)
     mid, conv = request["messageId"], request["conversationId"]
@@ -270,6 +297,8 @@ def execute_turn(db, transport, request):
             raise Blocked("message_id_collision")
         if row["status"] == "done":
             return {"ok": True, "reply": row["reply"], "url": row["url"]}
+        if row["status"] == "failed":
+            raise Blocked("conversation_full")
         if not row["url"]:
             raise Blocked("manual_reconciliation_required")
         transport.navigate(TARGET, row["url"])
@@ -283,9 +312,19 @@ def execute_turn(db, transport, request):
         return finish(db, mid, reply, url)
     if db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
         raise Blocked("prior_turn_unresolved")
-    if request.get("chatUrl"):
-        bind_conversation(db, conv, request["chatUrl"])
     saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
+    if conv.startswith("gpt-") and saved:
+        turns = db.execute("SELECT COUNT(*) FROM turns WHERE conversation=? AND url=? AND status='done'",
+                           (conv, saved["url"])).fetchone()[0]
+        if turns >= MAX_THREAD_TURNS:
+            retire_chat(db, conv)
+            saved = None
+    if request.get("chatUrl"):
+        requested_url = normalize_chat_url(request["chatUrl"])
+        retired = db.execute("SELECT conversation FROM retired_chats WHERE url=?", (requested_url,)).fetchone()
+        if not retired or retired["conversation"] != conv:
+            bind_conversation(db, conv, requested_url)
+            saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
     transport.navigate(TARGET, saved["url"] if saved else driver.NEW_CHAT_URL)
     page = driver.ChatGPTPage(transport, TARGET)
     state = page.wait_loaded() if saved else page.wait_ready()

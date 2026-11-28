@@ -4,13 +4,10 @@ import {join} from 'node:path';
 import {Readable} from 'node:stream';
 import {DatabaseSync} from 'node:sqlite';
 import {afterEach, expect, it} from 'vitest';
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {createGateway, type AgentRunner} from '../agent-gateway/gateway.js';
 import {geminiRunner} from '../agent-gateway/gemini-runner.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
-import {createGeminiWorkerServer} from '../mcp/gemini-worker.js';
 import type {AgentRegistration} from '../types/messages.js';
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -49,18 +46,14 @@ async function serve(gemini?: AgentRunner, timeoutMs = 1000) {
   const post = (extra = {}) => request('POST', '/v1/chat/completions', {model: 'gemini', messages: [{role: 'user', content: 'Synthetic private prompt'}], ...extra});
   return {post, models: () => request('GET', '/v1/models'), logs};
 }
-const body = (r: any) => JSON.parse(r.content[0].text);
 
-it('finishes a progressing worker MCP answer beyond four hours with the same capability and no plan/change/outbox', async () => {
-  const f = fixture(), server = createGeminiWorkerServer(f.path), client = new Client({name: 'synthetic', version: '1'});
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await server.connect(a); await client.connect(b);
-  cleanup.push(async () => { await client.close(); await server.close(); });
+it('finishes a progressing worker answer beyond four hours with the same capability and no plan/change/outbox', async () => {
+  const f = fixture();
   let receipt: unknown, auth: {jobId:string;capability:string}, token: string | null | undefined, ticks = 0;
   const g = await serve(f.runner(async () => {
     if (!ticks++) {
       const grant = f.deliver(); auth = {jobId: grant.jobId, capability: grant.capability}; token = f.latest().token;
-      const context = body(await client.callTool({name: 'argon_worker_context', arguments: auth}));
+      const context = f.s.workerContext(auth.jobId, auth.capability);
       expect(context).toMatchObject({workflow: 'gateway-answer', request: 'Synthetic private prompt', paths: [], files: []});
       expect(grant.prompt).not.toContain('Synthetic private prompt');
       return;
@@ -70,8 +63,8 @@ it('finishes a progressing worker MCP answer beyond four hours with the same cap
     expect(f.latest().state).toBe('submitted');
     f.s.recordOversight(auth.jobId, {lines: [`Synthetic progress ${ticks}`], running: true, writesFolder: false});
     if (ticks <= 18) return;
-    expect(body(await client.callTool({name: 'argon_worker_context', arguments: auth}))).toMatchObject({workflow: 'gateway-answer'});
-    receipt = body(await client.callTool({name: 'argon_worker_complete', arguments: {...auth, summary: 'Synthetic answer', sources: ['https://example.com/source']}}));
+    expect(f.s.workerContext(auth.jobId, auth.capability)).toMatchObject({workflow: 'gateway-answer'});
+    receipt = f.s.workerComplete(auth.jobId, auth.capability, 'Synthetic answer', [], [], ['https://example.com/source']);
   }), 960_000);
   const response = await g.post(), answer = await response.json() as any;
   expect(response.status).toBe(200);

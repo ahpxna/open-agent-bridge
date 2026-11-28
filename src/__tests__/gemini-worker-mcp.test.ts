@@ -106,24 +106,22 @@ it('an accepted job keeps its lease without heartbeats until the four-hour cap, 
  s.workerContext(other.id,bGrant.capability);advance(4*3600_000+1);s.ready();
  expect(s.get(other.id)?.state).toBe('blocked');
 });
-it('MCP exposes worker tools plus read-only help, never coordinator, arbitrary read, audit or apply access',async()=>{
- const {path,project,s}=fixture(),a=project('A'),{id}=await a.queue(),{grant}=a.deliver(id);
+it('MCP exposes only the five bridge and meeting tools',async()=>{
+ const {path,project}=fixture(),a=project('A');
  const server=createGeminiWorkerServer(path),client=new Client({name:'Gemini-fixture',version:'1'}),[x,y]=InMemoryTransport.createLinkedPair();
  await server.connect(x);await client.connect(y);clean.push(async()=>{await client.close();await server.close();});
- expect((await client.listTools()).tools.map(t=>t.name).sort()).toEqual(['argon_worker_append_log','argon_worker_ask_chatgpt','argon_worker_block','argon_worker_chatgpt_result','argon_worker_check_meeting','argon_worker_complete','argon_worker_context','argon_worker_guide','argon_worker_heartbeat','argon_worker_message','argon_worker_next','argon_worker_ping','argon_worker_read_task','argon_worker_wait_meeting']);
+ expect((await client.listTools()).tools.map(t=>t.name).sort()).toEqual(['bridge_call','bridge_wait','meeting_check','meeting_log','meeting_read']);
  const body=(r:any)=>JSON.parse(r.content[0].text);
- expect(body(await client.callTool({name:'argon_worker_guide',arguments:{tool:'argon_worker_context'}}))).toMatchObject({tool:'argon_worker_context',description:expect.stringContaining('No folder scanning or arbitrary paths')});
- expect(body(await client.callTool({name:'argon_worker_ping',arguments:{}}))).toMatchObject({ok:true,automaticWakeup:false,chatIdentityAttested:false});
- expect((await client.callTool({name:'argon_worker_context',arguments:{jobId:id,capability:'wrong'}})).isError).toBe(true);
- expect(body(await client.callTool({name:'argon_worker_context',arguments:{jobId:id,capability:grant.capability,paths:['code.txt']}})).files[0].content).toBe('A before');
- expect(body(await client.callTool({name:'argon_worker_complete',arguments:{jobId:id,capability:grant.capability,summary:'Analysis only'}}))).toMatchObject({queuedForReview:true,applied:false});
- expect(s.get(id)?.state).toBe('completed');
- // argon_worker_append_log: wake=true or done/blocked appends " @chair"; progress lines do not.
+ expect((await client.callTool({name:'bridge_call',arguments:{to:'claude',prompt:'hello',thread:'A'}})).isError).toBe(true);
  const meetingFile=join(a.dir,'gemini.md');
  writeFileSync(meetingFile,'## TASK t1 · status: open\n### Log\n');
- await client.callTool({name:'argon_worker_append_log',arguments:{file:meetingFile,id:'t1',text:'tiến độ 1'}});
- await client.callTool({name:'argon_worker_append_log',arguments:{file:meetingFile,id:'t1',text:'cần duyệt',wake:true}});
- await client.callTool({name:'argon_worker_append_log',arguments:{file:meetingFile,id:'t1',text:'xong việc',status:'done'}});
+ const snap=body(await client.callTool({name:'meeting_check',arguments:{file:meetingFile}}));
+ expect(snap.nonGeminiSha256).toMatch(/^[0-9a-f]{64}$/);
+ expect(body(await client.callTool({name:'meeting_check',arguments:{file:meetingFile,afterSha:'0'.repeat(64)}}))).toMatchObject({changed:true});
+ expect(body(await client.callTool({name:'meeting_read',arguments:{file:meetingFile,id:'t1'}})).text).toContain('TASK t1');
+ await client.callTool({name:'meeting_log',arguments:{file:meetingFile,id:'t1',text:'tiến độ 1'}});
+ await client.callTool({name:'meeting_log',arguments:{file:meetingFile,id:'t1',text:'cần duyệt',wake:true}});
+ await client.callTool({name:'meeting_log',arguments:{file:meetingFile,id:'t1',text:'xong việc',status:'done'}});
  const logText=readFileSync(meetingFile,'utf8');
  expect(logText).toMatch(/Gemini: tiến độ 1\n/);
  expect(logText).toMatch(/Gemini: cần duyệt @chair\n/);
