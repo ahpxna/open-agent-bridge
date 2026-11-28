@@ -1,6 +1,8 @@
 """Real headless Chromium, synthetic ChatGPT-shaped page, no network or credentials."""
 import os
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +32,36 @@ document.querySelector('button').addEventListener('click',()=>{
 
 @unittest.skipUnless(os.getenv("OAB_TEST_REAL_BROWSER") == "1", "opt-in real browser fixture")
 class RealHeadless(unittest.TestCase):
+    def test_parallel_tabs_share_one_browser_and_close_independently(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory() as tmp, sync_playwright() as owner:
+            root = Path(tmp)
+            port = worker.pick_free_port()
+            pause, creation_lock = worker.AskPause(), threading.Lock()
+            barrier = threading.Barrier(3, timeout=30)
+            with worker.open_page(owner, root, "doctor", "chromium", port) as anchor:
+                worker.wait_for_cdp(port)
+                anchor.goto("about:blank")
+
+                def ask(i):
+                    with sync_playwright() as pw, worker.ask_page(pw, port, creation_lock, pause) as page:
+                        page.evaluate("(n) => { window.askMarker = n; }", i)
+                        barrier.wait()
+                        return page.evaluate("window.askMarker")
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    self.assertEqual(list(pool.map(ask, range(3))), [0, 1, 2])
+                # Query CDP, not the owner's potentially stale page event cache.
+                session = anchor.context.new_cdp_session(anchor)
+                try:
+                    targets = session.send("Target.getTargets")["targetInfos"]
+                    pages = [t for t in targets if t["type"] == "page"]
+                    self.assertTrue(all(t["url"] == "about:blank" for t in pages))
+                    self.assertLessEqual(len(pages), 2)  # anchor + optional startup tab
+                    self.assertEqual(anchor.evaluate("1 + 1"), 2)
+                finally:
+                    session.detach()
+
     def test_send_and_durable_replay(self):
         from playwright.sync_api import sync_playwright
         with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
