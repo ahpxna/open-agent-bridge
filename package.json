@@ -10,7 +10,8 @@
   "files": [
     "dist",
     "bin",
-    "plugins"
+    "plugins",
+    "drivers"
   ],
   "license": "MIT",
   "engines": {
