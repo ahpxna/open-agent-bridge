@@ -172,7 +172,7 @@ export class MeetingWatch {
     for(const a of clients)if(a.entryType==='client'&&a.projectPath){const room=roomOf(a.projectPath);if(room)files.add(room);}
     return [...files];
   }
-  scan(files:string[]):void{
+  scan(files:string[], routed:(file:string,line:string)=>boolean=()=>false):void{
     const next:State=structuredClone(this.state);let dirty=false;
     for(const file of files){
       let sig:string,mtimeMs:number;
@@ -193,7 +193,7 @@ export class MeetingWatch {
         const prevStatuses=before.statuses??{},prevUndelivered=before.undelivered??{};
         for(const t of tasks){
           const fresh=freshLines(Object.hasOwn(before.tasks,t.key)?before.tasks[t.key]:[],t.gemini);
-          const carried=[...(Object.hasOwn(prevUndelivered,t.key)?prevUndelivered[t.key]:[]),...fresh.map(i=>t.geminiText[i])];
+          const carried=[...(Object.hasOwn(prevUndelivered,t.key)?prevUndelivered[t.key]:[]),...fresh.map(i=>t.geminiText[i]).filter(line=>!routed(file,line))];
           if(!carried.length)continue;
           const prevStatus=Object.hasOwn(prevStatuses,t.key)?prevStatuses[t.key]:'';
           const statusTerminal=TERMINAL_STATUS.test(t.status)&&!TERMINAL_STATUS.test(prevStatus);

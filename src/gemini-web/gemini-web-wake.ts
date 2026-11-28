@@ -63,6 +63,7 @@ function extractChatId(lines: string[], start: number, end: number): string | un
 export function chatsToWake(
   prev: Record<string, string> | undefined,
   text: string,
+  routed: (line: string) => boolean = () => false,
 ): {next: Record<string, string>; chats: ChatToWake[]} {
   const lines = text.split('\n');
   const next: Record<string, string> = {};
@@ -70,7 +71,7 @@ export function chatsToWake(
 
   for (const task of parseMeetingFile(text)) {
     const log = task.log === undefined ? [] : lines.slice(task.log + 1, task.end).filter(l => /^\s*-\s*\[/.test(l));
-    const others = nonGeminiContent(log.join('\n')).split('\n').filter(Boolean);
+    const others = nonGeminiContent(log.filter(line => !routed(line)).join('\n')).split('\n').filter(Boolean);
     const hash = createHash('sha256').update(others.join('\n'), 'utf8').digest('hex');
     next[task.id] = hash;
 
@@ -307,7 +308,7 @@ export class GeminiWebWake {
     }
   }
 
-  scan(files: string[]): void {
+  scan(files: string[], routed: (file: string, line: string) => boolean = () => false): void {
     const next: WakeState = structuredClone(this.state);
     let dirty = false;
     const now = this.now();
@@ -316,7 +317,7 @@ export class GeminiWebWake {
       const read = readRegularMeetingFile(file);
       if (!read) continue;
       const prev = next.files[file];
-      const {next: nextHashes, chats} = chatsToWake(prev, read.text);
+      const {next: nextHashes, chats} = chatsToWake(prev, read.text, line => routed(file, line));
       if (JSON.stringify(prev) !== JSON.stringify(nextHashes)) {
         next.files[file] = nextHashes;
         dirty = true;
@@ -329,6 +330,13 @@ export class GeminiWebWake {
     }
 
     if (dirty) this.commit(next);
+  }
+
+  /** Called only by the relay; preserves the existing cooldown, pause and browser ownership. */
+  enqueueCompanyWake(chat: string, task: string, file: string): void {
+    const next = structuredClone(this.state);
+    next.due[chat] = {at: Math.max(this.now(), (next.sentAt[chat] ?? 0) + COOLDOWN_MS), task, file};
+    this.commit(next);
   }
 
   async flush(): Promise<void> {

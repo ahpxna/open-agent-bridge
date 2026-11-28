@@ -26,6 +26,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { z } from "zod";
 import { registerArgonTools } from './argon-tools.js';
+import {registerCompanyTools} from './company-tools.js';
 import { installCompactToolHelp } from './tool-help.js';
 import { detectProjectType } from "../agent/project-detector.js";
 import { RegistryClient } from "../client/registry-client.js";
@@ -1407,6 +1408,14 @@ export class McpAgentBridge {
   // ── Meta-tools ─────────────────────────────────────────────────────────────
 
   private registerMetaTools(): void {
+    registerCompanyTools(this.server, async (_file, _chat, meta) => {
+      for (const deadline = Date.now() + 10_000; !this.clientRegistration && Date.now() < deadline;) await new Promise(r => setTimeout(r, 100));
+      await this.bindRequestSession(meta);
+      const a = this.clientRegistration, session = a?.sessionContext;
+      if (!a || !session || (session.provider !== 'claude' && session.provider !== 'codex')) throw Error('Exact Claude or Codex chat identity required');
+      const name = session.provider === 'claude' ? 'Claude' : 'Codex';
+      return {author: name + ' (' + session.sessionId + ')', caller: session.sessionId, project: a.projectPath, identity: a.identity ?? 'global', registryUrl: this.options.registryUrl};
+    }, this.options.registryUrl);
     registerArgonTools(this.server,async meta=>{
       // A call can arrive while a freshly (re)started bridge is still registering its chat.
       for(const deadline=Date.now()+10_000;!this.clientRegistration&&Date.now()<deadline;)await new Promise(r=>setTimeout(r,100));
