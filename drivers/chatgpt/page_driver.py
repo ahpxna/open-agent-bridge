@@ -283,7 +283,8 @@ PICK_MENTION_FN = r"""() => {
   }[name];
   if (!aliases) return {picked: false};
   const menus = Array.from(document.querySelectorAll(
-    '[role="listbox"], [role="menu"], [data-testid*="mention" i], [data-radix-popper-content-wrapper]'
+    '[role="listbox"], [role="menu"], [data-testid*="mention" i], [data-radix-popper-content-wrapper], ' +
+    '[data-composer-overlay-floating-ui], [data-mention-list-scroll-area]'
   )).filter(visible);
   const items = [...new Set(menus.flatMap((m) => Array.from(m.querySelectorAll(
     '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], button'
@@ -294,6 +295,8 @@ PICK_MENTION_FN = r"""() => {
   const options = matches.filter((el) => !matches.some((other) => other !== el && other.contains(el)));
   if (options.length !== 1) return {picked: false, popup: menus.length > 0, count: options.length};
   const hit = options[0];
+  // The plugin list scrolls; the tool can sit below the fold.
+  hit.scrollIntoView({block: 'nearest'});
   if (!['aria-checked', 'aria-pressed'].some((attr) => hit.getAttribute(attr) === 'true')) hit.click();
   return {picked: true};
 }"""
