@@ -56,3 +56,4 @@ __pycache__/
 
 # Generated distributable plugin archives
 dist-plugin/
+*.pyc

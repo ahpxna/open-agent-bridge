@@ -136,6 +136,7 @@ export type PeerType =
   | "opencode-code"
   | "opencode-bridge"
   | "pi-code"
+  | "chatgpt-web"
   | "dashboard-ui"
   | "unknown";
 
@@ -162,6 +163,7 @@ export function getPeerType(entry: RegistryEntry): PeerType {
   if (clientName === "chatgpt-worker" || clientName === "gemini-worker") return "model-worker";
   if (clientName.includes("antigravity") || clientName === "agy") return "antigravity-inner";
   if (clientName === "pi") return "pi-code";
+  if (clientName === "chatgpt" && clientVersion === "background-web") return "chatgpt-web";
   return "unknown";
 }
 
@@ -189,6 +191,8 @@ export function getPeerTypeLabel(entry: RegistryEntry): string {
       return entry.clientInfo?.clientName === "chatgpt-worker" ? "ChatGPT worker" : "Gemini worker";
     case "pi-code":
       return "pi";
+    case "chatgpt-web":
+      return "ChatGPT (background Web)";
     case "dashboard-ui":
       return "Dashboard UI";
     default:
@@ -1730,7 +1734,7 @@ export class McpAgentBridge {
       "message_client_session",
       {
         description:
-          "Send a message to a client session (Claude Code, Codex, OpenCode, pi, Antigravity). " +
+          "Send a message to a client session (Claude Code, Codex, OpenCode, pi, Antigravity, ChatGPT). " +
           "Each pair of agents shares one thread: a new message continues it. " +
           "USE THIS when you want to proactively send a message or task to another agent. " +
           "DO NOT USE THIS to reply to a pending inbound message — use the reply tool for that instead. " +
@@ -1759,7 +1763,7 @@ export class McpAgentBridge {
         inputSchema: {
           clientId: z.string().optional().describe("Exact agentId of the target client session (from list_agents). Most reliable — use this whenever possible."),
           project: z.string().optional().describe("The target session's exact project folder path, or its project or folder name, to resolve it. Use when you don't have the exact agentId."),
-          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', or 'antigravity'. Ignored when clientId is set."),
+          clientType: z.string().optional().describe("Filter by client type when project matches multiple sessions: 'claude-code', 'opencode', 'codex', 'antigravity', or 'chatgpt'. Ignored when clientId is set."),
           message: z.string().describe("Message text to send to the target session"),
           conversationId: z.string().optional().describe("Thread to continue. Leave blank to use the thread this pair of agents already shares (it is created on first use)."),
           replyTo: z.string().optional().describe("messageId to thread this message as a reply to (optional, for in-thread continuations)"),

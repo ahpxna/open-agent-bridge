@@ -45,6 +45,7 @@ const MODULES: Array<[string[], Loader]> = [
   [["order"], async () => (await import("./commands/order.js")).registerOrderCommand],
   [["dashboard"], async () => (await import("./commands/dashboard.js")).registerDashboardCommand],
   [["codex"], async () => (await import("./commands/codex.js")).registerCodexCommand],
+  [["chatgpt"], async () => (await import("./commands/chatgpt.js")).registerChatGPTCommand],
   [["antigravity"], async () => (await import("./commands/antigravity.js")).registerAntigravityCommand],
   [["model-worker"], async () => (await import("./commands/model-worker.js")).registerModelWorkerCommand],
   [["opencode"], async () => (await import("./commands/opencode.js")).registerOpenCodeCommand],
