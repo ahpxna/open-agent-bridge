@@ -368,12 +368,12 @@ def pick_free_port():
 
 def chrome_launch_args(chrome_dir, port):
     return [
-        "open", "-g", "-na", "Google Chrome", "--args",
+        "open", "-g", "-j", "-na", "Google Chrome", "--args",
         f"--user-data-dir={chrome_dir}",
         f"--remote-debugging-port={port}",
-        "--window-position=-2400,-2400",
         "--no-first-run",
-        "about:blank",
+        # No startup window or about:blank tab; the page is created minimized over CDP.
+        "--no-startup-window",
     ]
 
 def chrome_login_args(chrome_dir):
@@ -452,7 +452,12 @@ def open_background_chrome(pw, chrome_dir):
         pid = find_chrome_pid(chrome_dir, port)
         browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
         ctx = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=False)
-        page = ctx.new_page()
+        # macOS clamps off-screen windows back onto the display, so the window is created
+        # minimized: it never appears on screen, and the page still renders as visible.
+        with ctx.expect_page(timeout=15000) as created:
+            browser.new_browser_cdp_session().send("Target.createTarget", {
+                "url": "about:blank", "newWindow": True, "windowState": "minimized", "background": True})
+        page = created.value
         yield page
     finally:
         if page is not None:
