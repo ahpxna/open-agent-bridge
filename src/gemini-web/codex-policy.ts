@@ -7,6 +7,9 @@ export type CodexEffort='low'|'medium'|'high'|'xhigh'|'ultra';
 export type CodexTaskKind='confirm'|'audit'|'default';
 export interface CodexPolicy {
   allowProjects:string[]|null;
+  trackerProject?:string|null;
+  /** The tracker's Codex app thread: reports to trackerProject are delivered into it. */
+  trackerThread?:string|null;
   effort:{confirm:CodexEffort;audit:CodexEffort;default:CodexEffort};
 }
 export type CodexPolicyLoader=()=>CodexPolicy;
@@ -23,7 +26,7 @@ export function normalizeEffort(v:unknown,fallback:CodexEffort='high'):CodexEffo
   return pickEffort(v,fallback);
 }
 
-function canonicalize(p:string):string{
+export function canonicalize(p:string):string{
   const target=resolve(p);
   let cur=target;
   while(!existsSync(cur)){
@@ -37,9 +40,11 @@ function canonicalize(p:string):string{
   }catch{return target;}
 }
 
-function parsePolicy(raw:unknown):CodexPolicy|null{
+export function parsePolicy(raw:unknown):CodexPolicy|null{
   if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
-  const r=raw as {allowProjects?:unknown;effort?:Record<string,unknown>};
+  const r=raw as {allowProjects?:unknown;trackerProject?:unknown;trackerThread?:unknown;effort?:Record<string,unknown>};
+  if(r.trackerProject!==undefined&&r.trackerProject!==null&&(typeof r.trackerProject!=='string'||!r.trackerProject.trim()))return null;
+  if(r.trackerThread!==undefined&&r.trackerThread!==null&&(typeof r.trackerThread!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r.trackerThread)))return null;
   if(r.allowProjects!==null&&r.allowProjects!==undefined){
     if(!Array.isArray(r.allowProjects)||r.allowProjects.some(p=>typeof p!=='string'||!p.trim()))return null;
   }
@@ -47,6 +52,8 @@ function parsePolicy(raw:unknown):CodexPolicy|null{
   const e=r.effort&&typeof r.effort==='object'&&!Array.isArray(r.effort)?r.effort:{};
   return {
     allowProjects,
+    trackerProject:typeof r.trackerProject==='string'?canonicalize(r.trackerProject):null,
+    trackerThread:typeof r.trackerThread==='string'?r.trackerThread.toLowerCase():null,
     effort:{
       confirm:pickEffort(e.confirm,DEFAULT_EFFORT.confirm),
       audit:pickEffort(e.audit,DEFAULT_EFFORT.audit),

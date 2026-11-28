@@ -1,0 +1,417 @@
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { ChannelMessage, OfflineClient, RegistryEntry } from "../types/messages.js";
+import { defaultDbPath } from "./channel-store.js";
+import { ChatDiscovery, type ChatDiscoveryOptions, buildDiscoveredClientAgentId } from "./chat-discovery.js";
+import { ChatWakeManager, type ChatWakeOptions, type WakeDecision, type WakeRunRecord } from "./chat-wake.js";
+
+// Heartbeats arrive every 30 s per session; the last-seen time only needs to be this exact.
+const TOUCH_INTERVAL_MS = 10 * 60_000;
+
+export interface ClientDirectoryOptions extends ChatDiscoveryOptions {
+  discovery?: ChatDiscovery | ChatDiscoveryOptions | false;
+  wake?: ChatWakeOptions;
+}
+
+export interface QueuedOfflineMessageRow {
+  messageId: string;
+  conversationId: string;
+  toAgentId: string;
+  sessionKey: string | null;
+  createdAt: number;
+}
+
+/** Client sessions that registered at least once or were discovered from local transcripts,
+ *  kept after their process exits so a message to a stopped chat can wait for it instead of
+ *  failing. Rows hold registration metadata only (project, client, chat id and title), never
+ *  message content. */
+export class ClientDirectory {
+  private readonly db: DatabaseSync;
+  private readonly touched = new Map<string, number>();
+  private readonly discovery: ChatDiscovery | null;
+  readonly wakeManager: ChatWakeManager;
+
+  constructor(dbPath: string, options: ClientDirectoryOptions = {}) {
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS known_clients (
+        agent_id TEXT PRIMARY KEY,
+        session_key TEXT,
+        last_seen INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_known_clients_session ON known_clients (session_key);
+
+      CREATE TABLE IF NOT EXISTS offline_messages (
+        message_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        to_agent_id TEXT NOT NULL,
+        session_key TEXT,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER,
+        delivered_to_agent_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_offline_messages_target
+        ON offline_messages (session_key, to_agent_id, delivered_at, created_at);
+    `);
+
+    const explicitOpts =
+      typeof options.discovery === "object" && options.discovery !== null
+        ? { ...options, ...options.discovery }
+        : options;
+    const hasExplicitRoots = Boolean(
+      explicitOpts.claudeProjectsRoot ||
+        explicitOpts.claudeRoot ||
+        explicitOpts.codexRoot ||
+        explicitOpts.codexHome ||
+        process.env.OAB_CLAUDE_PROJECTS_ROOT ||
+        process.env.OAB_CODEX_ROOT,
+    );
+    const defaultClaudeProjectsRoot =
+      hasExplicitRoots || dbPath === defaultDbPath()
+        ? explicitOpts.claudeProjectsRoot ??
+          (explicitOpts.claudeRoot ? join(explicitOpts.claudeRoot, "projects") : undefined)
+        : join(dirname(dbPath), ".claude", "projects");
+    const defaultCodexRoot =
+      hasExplicitRoots || dbPath === defaultDbPath()
+        ? explicitOpts.codexRoot ?? explicitOpts.codexHome
+        : join(dirname(dbPath), ".codex");
+
+    if (options.discovery === false) {
+      this.discovery = null;
+    } else if (options.discovery instanceof ChatDiscovery) {
+      this.discovery = options.discovery;
+    } else if (hasExplicitRoots || dbPath === defaultDbPath()) {
+      this.discovery = new ChatDiscovery(explicitOpts);
+    } else {
+      this.discovery = new ChatDiscovery({
+        ...explicitOpts,
+        claudeProjectsRoot: defaultClaudeProjectsRoot,
+        codexRoot: defaultCodexRoot,
+      });
+    }
+
+    const baseRuntimeDir =
+      options.wake?.runtimeDir ??
+      (dbPath === defaultDbPath() ? dirname(dirname(dbPath)) : join(dirname(dbPath), "runtime"));
+    this.wakeManager = new ChatWakeManager(this.db, {
+      runtimeDir: baseRuntimeDir,
+      claudeProjectsRoot: defaultClaudeProjectsRoot,
+      codexRoot: defaultCodexRoot,
+      ...(typeof explicitOpts.now === "function" ? { now: explicitOpts.now } : {}),
+      ...options.wake,
+    });
+  }
+
+  /** Whether a registry entry is a chat someone could message: not the dashboard, a bridge
+   *  daemon (its chat is listed through the inner client) or a skilled agent. */
+  static isChat(entry: RegistryEntry): boolean {
+    if (entry.entryType !== "client" || entry.agentId === "client-dashboard-ui") return false;
+    const version = entry.clientInfo?.clientVersion ?? "";
+    return !["app-server-bridge", "acp-bridge", "opencode-plugin-bridge"].includes(version) && (entry.card?.skills?.length ?? 0) === 0;
+  }
+
+  /** Remember a registered chat. A chat that comes back under another id (its folder changed)
+   *  replaces its older row, so it is listed once. */
+  record(entry: RegistryEntry, at = Date.now()): void {
+    if (!ClientDirectory.isChat(entry)) return;
+    const sessionKey = entry.sessionContext ? `${entry.sessionContext.provider}:${entry.sessionContext.sessionId}` : null;
+    if (sessionKey) this.db.prepare("DELETE FROM known_clients WHERE session_key = ? AND agent_id != ?").run(sessionKey, entry.agentId);
+    const { lastHeartbeat: _heartbeat, healthy: _healthy, ...registration } = entry;
+    this.db.prepare(`
+      INSERT INTO known_clients (agent_id, session_key, last_seen, payload_json) VALUES (?, ?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET session_key = excluded.session_key, last_seen = excluded.last_seen, payload_json = excluded.payload_json
+    `).run(entry.agentId, sessionKey, at, JSON.stringify(registration));
+    this.touched.set(entry.agentId, at);
+  }
+
+  /** Note that a known chat was alive at `at`. `force` writes even when it was noted recently
+   *  (used when it disconnects). */
+  touch(agentId: string, at = Date.now(), force = false): void {
+    if (!force && at - (this.touched.get(agentId) ?? 0) < TOUCH_INTERVAL_MS) return;
+    this.db.prepare("UPDATE known_clients SET last_seen = ? WHERE agent_id = ?").run(at, agentId);
+    this.touched.set(agentId, at);
+  }
+
+  /** Known and discovered chats that are not connected now, most recently seen first. */
+  offline(
+    liveAgentIds: ReadonlySet<string>,
+    identity?: string,
+    liveSessions: ReadonlySet<string> = new Set(),
+  ): OfflineClient[] {
+    const rows = this.db.prepare("SELECT session_key, last_seen, payload_json FROM known_clients ORDER BY last_seen DESC").all() as Array<{
+      session_key: string | null;
+      last_seen: number;
+      payload_json: string;
+    }>;
+
+    const discoveredList =
+      this.discovery && (identity === undefined || identity === "global")
+        ? this.discovery.discoverOfflineClients(identity ?? "global")
+        : [];
+    const discoveredBySession = new Map<string, OfflineClient>();
+    const discoveredByAgentId = new Map<string, OfflineClient>();
+    for (const d of discoveredList) {
+      discoveredByAgentId.set(d.agentId, d);
+      if (d.sessionContext) {
+        discoveredBySession.set(`${d.sessionContext.provider}:${d.sessionContext.sessionId}`, d);
+      }
+    }
+
+    const seenAgentIds = new Set<string>(liveAgentIds);
+    const seenSessionKeys = new Set<string>(liveSessions);
+    const result: OfflineClient[] = [];
+
+    for (const row of rows) {
+      const registration = JSON.parse(row.payload_json) as Omit<RegistryEntry, "lastHeartbeat" | "healthy">;
+      const sessionKey =
+        row.session_key ??
+        (registration.sessionContext
+          ? `${registration.sessionContext.provider}:${registration.sessionContext.sessionId}`
+          : null);
+
+      if (liveAgentIds.has(registration.agentId) || (sessionKey && seenSessionKeys.has(sessionKey))) {
+        seenAgentIds.add(registration.agentId);
+        if (sessionKey) seenSessionKeys.add(sessionKey);
+        continue;
+      }
+
+      seenAgentIds.add(registration.agentId);
+      if (sessionKey) seenSessionKeys.add(sessionKey);
+
+      if (identity !== undefined && (registration.identity ?? "global") !== identity) continue;
+
+      const disc = (sessionKey ? discoveredBySession.get(sessionKey) : undefined) ?? discoveredByAgentId.get(registration.agentId);
+      const mergedSessionContext = registration.sessionContext
+        ? {
+            ...registration.sessionContext,
+            ...(disc?.sessionContext?.title && !registration.sessionContext.title
+              ? { title: disc.sessionContext.title }
+              : {}),
+          }
+        : disc?.sessionContext;
+      const lastSeen = disc ? Math.max(row.last_seen, disc.lastHeartbeat) : row.last_seen;
+
+      result.push({
+        ...registration,
+        ...(disc?.originPath && !registration.originPath ? { originPath: disc.originPath } : {}),
+        ...(mergedSessionContext ? { sessionContext: mergedSessionContext } : {}),
+        lastHeartbeat: lastSeen,
+        healthy: false,
+        offline: true,
+      });
+    }
+
+    for (const disc of discoveredList) {
+      const sessionKey = disc.sessionContext
+        ? `${disc.sessionContext.provider}:${disc.sessionContext.sessionId}`
+        : null;
+      if (seenAgentIds.has(disc.agentId)) continue;
+      if (sessionKey && seenSessionKeys.has(sessionKey)) continue;
+      seenAgentIds.add(disc.agentId);
+      if (sessionKey) seenSessionKeys.add(sessionKey);
+      result.push(disc);
+    }
+
+    result.sort((a, b) => b.lastHeartbeat - a.lastHeartbeat);
+    return result;
+  }
+
+  /** Find an offline chat by its agentId across known_clients and discovered chats. */
+  findOfflineById(
+    agentId: string,
+    liveAgentIds: ReadonlySet<string> = new Set(),
+    liveSessions: ReadonlySet<string> = new Set(),
+  ): OfflineClient | undefined {
+    return this.offline(liveAgentIds, undefined, liveSessions).find((c) => c.agentId === agentId);
+  }
+
+  /** Record a durable offline message waiting for its target session to register or report in. */
+  enqueueOfflineMessage(params: {
+    messageId: string;
+    conversationId: string;
+    toAgentId: string;
+    sessionKey?: string | null;
+    createdAt: number;
+  }): void {
+    this.db.prepare(`
+      INSERT INTO offline_messages (message_id, conversation_id, to_agent_id, session_key, created_at, delivered_at)
+      VALUES (?, ?, ?, ?, ?, NULL)
+      ON CONFLICT(message_id) DO UPDATE SET
+        session_key = COALESCE(offline_messages.session_key, excluded.session_key)
+    `).run(
+      params.messageId,
+      params.conversationId,
+      params.toAgentId,
+      params.sessionKey ?? null,
+      params.createdAt,
+    );
+  }
+
+  /** Whether a message is currently queued for an offline chat and not yet delivered. */
+  isQueuedOffline(messageId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 FROM offline_messages WHERE message_id = ? AND delivered_at IS NULL")
+      .get(messageId);
+    return Boolean(row);
+  }
+
+  /** Sessions with undelivered queued messages whose key starts with `prefix` (e.g. "claude:"). */
+  pendingSessionKeys(prefix: string): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT session_key FROM offline_messages WHERE delivered_at IS NULL AND substr(session_key, 1, ?) = ?")
+      .all(prefix.length, prefix) as Array<{ session_key: string }>;
+    return rows.map((r) => r.session_key);
+  }
+
+  /** Pending (undelivered) messageIds queued for a session. */
+  pendingOfflineMessageIdsForSession(sessionKey: string, toAgentId?: string): string[] {
+    const rows = this.db
+      .prepare(`
+        SELECT message_id
+        FROM offline_messages
+        WHERE delivered_at IS NULL
+          AND (session_key = ? OR (? IS NOT NULL AND to_agent_id = ?))
+        ORDER BY created_at ASC, rowid ASC
+      `)
+      .all(sessionKey, toAgentId ?? null, toAgentId ?? null) as Array<{ message_id: string }>;
+    return rows.map((r) => r.message_id);
+  }
+
+  /** Update the persisted `toAgentId` of a channel message when an offline session reconnects
+   *  under its live clientAgentId, so subsequent GET /channel/conversations/:id reads match. */
+  retargetChannelMessage(messageId: string, resolvedAgentId: string): ChannelMessage | undefined {
+    const row = this.db
+      .prepare("SELECT payload_json FROM channel_messages WHERE message_id = ?")
+      .get(messageId) as { payload_json: string } | undefined;
+    if (!row) return undefined;
+    const msg = JSON.parse(row.payload_json) as ChannelMessage;
+    if (msg.toAgentId === resolvedAgentId) return msg;
+    const updated: ChannelMessage = { ...msg, toAgentId: resolvedAgentId };
+    this.db
+      .prepare("UPDATE channel_messages SET payload_json = ? WHERE message_id = ?")
+      .run(JSON.stringify(updated), messageId);
+    return updated;
+  }
+
+  maybeWakeSession(params: {
+    provider: "claude" | "codex";
+    sessionId: string;
+    cwd: string;
+    originPath?: string;
+    transcriptPath?: string;
+    identity?: string;
+    triggerMessageIds: string[];
+    isLiveInRegistry: boolean;
+    senderWakeRun?: boolean;
+    prompt?: string;
+  }): Promise<WakeDecision> {
+    return this.wakeManager.maybeWake(params);
+  }
+
+  listWakeRuns(limit = 50): WakeRunRecord[] {
+    return this.wakeManager.listWakeRuns(limit);
+  }
+
+  /** Atomically claim undelivered offline messages for a registering or hook-reporting session,
+   *  in creation order, so they are delivered once even across registry restarts. */
+  claimOfflineMessages(params: {
+    agentId?: string;
+    provider?: "claude" | "codex";
+    sessionId?: string;
+    cwd?: string;
+    identity?: string;
+    now?: number;
+  }): QueuedOfflineMessageRow[] {
+    const sessionKey =
+      params.provider && params.sessionId ? `${params.provider}:${params.sessionId}` : null;
+    const candidateAgentIds = new Set<string>();
+    if (params.agentId) candidateAgentIds.add(params.agentId);
+    if (params.provider && params.sessionId && params.cwd) {
+      const clientName = params.provider === "claude" ? "claude-code" : "codex-mcp-client";
+      candidateAgentIds.add(
+        buildDiscoveredClientAgentId(clientName, params.cwd, params.identity ?? "global", params.sessionId),
+      );
+    }
+    if (sessionKey) {
+      const known = this.db
+        .prepare("SELECT agent_id FROM known_clients WHERE session_key = ?")
+        .all(sessionKey) as Array<{ agent_id: string }>;
+      for (const r of known) candidateAgentIds.add(r.agent_id);
+      if (this.discovery) {
+        for (const d of this.discovery.discover()) {
+          if (`${d.provider}:${d.sessionId}` === sessionKey) {
+            candidateAgentIds.add(d.agentId);
+          }
+        }
+      }
+    }
+
+    if (!sessionKey && candidateAgentIds.size === 0) return [];
+
+    const now = params.now ?? Date.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(`
+          SELECT message_id, conversation_id, to_agent_id, session_key, created_at
+          FROM offline_messages
+          WHERE delivered_at IS NULL
+          ORDER BY created_at ASC, rowid ASC
+        `)
+        .all() as Array<{
+        message_id: string;
+        conversation_id: string;
+        to_agent_id: string;
+        session_key: string | null;
+        created_at: number;
+      }>;
+
+      const matched = rows.filter(
+        (r) =>
+          (sessionKey !== null && r.session_key === sessionKey) ||
+          candidateAgentIds.has(r.to_agent_id),
+      );
+
+      if (matched.length > 0) {
+        const markStmt = this.db.prepare(`
+          UPDATE offline_messages
+          SET delivered_at = ?, delivered_to_agent_id = ?
+          WHERE message_id = ? AND delivered_at IS NULL
+        `);
+        for (const row of matched) {
+          markStmt.run(now, params.agentId ?? sessionKey ?? row.to_agent_id, row.message_id);
+        }
+      }
+      this.db.exec("COMMIT");
+      return matched.map((r) => ({
+        messageId: r.message_id,
+        conversationId: r.conversation_id,
+        toAgentId: r.to_agent_id,
+        sessionKey: r.session_key,
+        createdAt: r.created_at,
+      }));
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Forget chats not seen since `before`, and clients with no session (nothing can wake or
+   *  resume them, e.g. one per `codex exec` run) not seen since `sessionlessBefore`.
+   *  Returns how many were removed. */
+  prune(before: number, sessionlessBefore = before): number {
+    const removed = this.db.prepare(
+      "DELETE FROM known_clients WHERE last_seen < ? OR (session_key IS NULL AND last_seen < ?)",
+    ).run(before, sessionlessBefore);
+    return Number(removed.changes);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

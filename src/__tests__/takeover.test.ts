@@ -34,7 +34,7 @@ it('interrupts a running headless Codex run in scope, without a failure report, 
   expect(journal.has('astra:msg-1')).toBe(true);
   expect(await interruptCodexRuns(runs,journalPath,cwd=>cwd===join(d,'elsewhere'))).toEqual([]);   // out of scope: untouched
   const stopped=await interruptCodexRuns(runs,journalPath,cwd=>cwd===project);
-  expect(stopped).toEqual([{thread:'11111111',cwd:project,journalId:'astra:msg-1'}]);
+  expect(stopped).toEqual([{thread:'11111111-1111-4111-8111-111111111111',cwd:project,journalId:'astra:msg-1'}]);
   expect(journal.has('astra:msg-1')).toBe(false);          // delivered again after the hold
   expect(readdirSync(runs).some(f=>f.endsWith('.held'))).toBe(true);
   await new Promise(r=>setTimeout(r,300));

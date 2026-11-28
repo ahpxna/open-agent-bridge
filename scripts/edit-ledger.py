@@ -19,6 +19,8 @@ Covers edits made through the Edit/Write/MultiEdit/NotebookEdit tools (Claude) a
 apply_patch (Codex). Shell commands that write files (sed -i, scripts) are not seen.
 Store: ~/AgentBridge/runtime/edit-history (override with EDIT_LEDGER_HOME).
 """
+from __future__ import annotations  # `str | None` hints on the macOS system python3 (3.9)
+
 import argparse
 import datetime as dt
 import difflib

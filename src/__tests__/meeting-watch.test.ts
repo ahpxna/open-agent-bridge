@@ -1,0 +1,105 @@
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {afterEach, describe, expect, it} from 'vitest';
+import {chairTarget, meetingRoom, MeetingWatch, parseMeetingFile} from '../gemini-web/meeting-watch.js';
+import type {AgentRegistration} from '../types/messages.js';
+
+const SESSION='7c9caba7-f4d1-499b-9bfd-06a26a1db74a';
+const file=(geminiLines:string[])=>[
+  '# gemini.md · meeting room',
+  'Gemini: add `- [MM-DD HH:MM] Gemini: …` lines to their Log.',
+  '## TASK 20261125-0251-wake · status: open',
+  `From: user → Claude chat "AgentBridge" (chair, session ${SESSION}) · 02:51`,
+  'Split (proposed): Gemini (now): read the file',
+  '### Result',
+  '- [11-25 02:40] Gemini: not in the Log, not counted',
+  '### Log',
+  '- [11-25 02:51] Claude: mở họp',
+  '```',
+  '- [11-25 02:52] Gemini: example inside a code block, not counted',
+  '```',
+  '~~~',
+  '- [11-25 02:52] Gemini: example inside a tilde block, not counted',
+  '~~~',
+  ...geminiLines,
+  '## TASK 20261125-0140-other · status: done',
+  'From: user → Codex chat "Optimixer" (chair) · 01:40',
+  '### Log',
+  '- [11-25 01:50] Gemini: xong việc khác',
+].join('\n');
+const client=(agentId:string,sessionId:string,projectPath='/x/source'):AgentRegistration=>({agentId,name:agentId,url:'',wsUrl:'',port:0,projectPath,projectName:'',projectType:'',registeredAt:0,entryType:'client',
+  card:{} as AgentRegistration['card'],sessionContext:{provider:'claude',sessionId}});
+
+let dir='';
+afterEach(()=>{if(dir)rmSync(dir,{recursive:true,force:true});dir='';});
+
+describe('gemini.md meeting watch', () => {
+  it('reads Gemini Log lines and the chair per TASK, and wakes only the named session', () => {
+    const [wake,other]=parseMeetingFile(file(['- [11-25 03:00] Gemini: đã đọc file']));
+    expect(wake).toMatchObject({id:'20261125-0251-wake',status:'open',provider:'claude',chair:'AgentBridge',session:SESSION});
+    expect(wake.gemini).toHaveLength(1);
+    expect(other).toMatchObject({provider:'codex',chair:'Optimixer',session:undefined});
+    expect(parseMeetingFile(`## TASK t · status: open\n### Log\nFrom: user → Claude chat "X" (chair, session ${SESSION})`)[0].provider).toBeUndefined();
+    const room=(p:string)=>p.startsWith('/x/')?'/x/gemini.md':undefined;
+    const clients=[client('a',SESSION),client('b','11111111-1111-1111-1111-111111111111')];
+    expect(chairTarget(clients,'global','/x/gemini.md',wake,room)?.agentId).toBe('a');
+    expect(chairTarget(clients,'global','/x/gemini.md',{...wake,session:'22222222-2222-2222-2222-222222222222'},room)).toBeUndefined();
+    expect(chairTarget([client('a',SESSION,'/y')],'global','/x/gemini.md',wake,room)).toBeUndefined();
+    expect(chairTarget([{...client('c',SESSION),sessionContext:undefined}],'global','/x/gemini.md',{id:'t',chair:'AgentBridge'},room)).toBeUndefined();
+    // Untitled chats with no session in From: the one whose transcript holds the TASK id is the chair.
+    const bare={...wake,session:undefined};
+    expect(chairTarget(clients,'global','/x/gemini.md',bare,room,a=>a.agentId==='b')?.agentId).toBe('b');
+    expect(chairTarget(clients,'global','/x/gemini.md',bare,room,()=>false)).toBeUndefined();
+  });
+
+  it('wakes once per settled Gemini write, never for the baseline, and keeps the wake until done', () => {
+    dir=mkdtempSync(join(tmpdir(),'meeting-'));const path=join(dir,'gemini.md'),state=join(dir,'state.json');
+    let now=Date.now()+60_000;
+    const watch=new MeetingWatch(state,30_000,120_000,()=>now);
+    writeFileSync(path,file([]));
+    watch.scan([path]);
+    expect(watch.pending()).toEqual([]);
+    // Untagged progress line must NOT wake, and stays pending to ride along with the next wake.
+    writeFileSync(path,file(['- [11-25 02:59] Gemini: đang kiểm tra']));
+    now+=60_000;utimesSync(path,new Date(now),new Date(now-60_000));
+    watch.scan([path]);
+    expect(watch.pending()).toEqual([]);
+    writeFileSync(path,file(['- [11-25 02:59] Gemini: đang kiểm tra','- [11-25 03:00] Gemini: đã đọc file @Claude']));
+    utimesSync(path,new Date(now),new Date(now-5_000));
+    watch.scan([path]);
+    expect(watch.pending()).toEqual([]);
+    now+=30_000;
+    watch.scan([path]);watch.scan([path]);
+    const [w,...rest]=new MeetingWatch(state,30_000,120_000,()=>now).pending();
+    expect(rest).toEqual([]);
+    expect(w).toMatchObject({key:'20261125-0251-wake',session:SESSION,fresh:2,lines:['- [11-25 02:59] Gemini: đang kiểm tra','- [11-25 03:00] Gemini: đã đọc file @Claude']});
+    watch.done(w);
+    expect(new MeetingWatch(state,30_000,120_000,()=>now).pending()).toEqual([]);
+    // A TASK Gemini opened names no chair: its wake goes to the latest open TASK's chair, marked inferred.
+    writeFileSync(path,file(['- [11-25 02:59] Gemini: đang kiểm tra','- [11-25 03:00] Gemini: đã đọc file @Claude'])+'\n## TASK g-own · status: open\nFrom: user → Gemini chat (c_457f612352b3f7de)\n### Log\n- [11-25 04:00] Gemini: mở việc mới @Claude');
+    now+=60_000;utimesSync(path,new Date(now),new Date(now-60_000));watch.scan([path]);
+    expect(watch.pending()).toMatchObject([{id:'g-own',provider:'claude',session:SESSION,inferredFrom:'20261125-0251-wake'}]);
+    // Branch hint rate-limit persists in the same state file (once per 24 h per chat).
+    expect(watch.branchHintDue(SESSION)).toBe(true);
+    watch.markBranchHint(SESSION);
+    expect(new MeetingWatch(state,30_000,120_000,()=>now).branchHintDue(SESSION)).toBe(false);
+    now+=86_400_000;
+    expect(new MeetingWatch(state,30_000,120_000,()=>now).branchHintDue(SESSION)).toBe(true);
+    // A subfolder meets in the nearest real gemini.md above it; a link is never a room; a subproject with its own room keeps it.
+    const tmp=realpathSync(tmpdir()),real=realpathSync(dir);
+    mkdirSync(join(dir,'source'));symlinkSync(path,join(dir,'source','gemini.md'));mkdirSync(join(dir,'sub'));writeFileSync(join(dir,'sub','gemini.md'),'');
+    expect(meetingRoom(join(dir,'source'),tmp)).toBe(join(real,'gemini.md'));
+    expect(meetingRoom(join(dir,'sub'),tmp)).toBe(join(real,'sub','gemini.md'));
+    expect(meetingRoom(join(dir,'source'),real)).toBeUndefined();
+    // A repo in a plain folder meets there; a repo inside another repo never meets in the outer one's room.
+    mkdirSync(join(dir,'repo','.git'),{recursive:true});mkdirSync(join(dir,'repo','inner','.git'),{recursive:true});writeFileSync(join(dir,'repo','gemini.md'),'');
+    expect(meetingRoom(join(dir,'repo','inner'),tmp)).toBeUndefined();
+    rmSync(join(dir,'repo','gemini.md'));
+    expect(meetingRoom(join(dir,'repo'),tmp)).toBe(join(real,'gemini.md'));
+    // Home itself a repo (dotfiles): ~/dev/inner, a repo, never meets in ~/dev/gemini.md.
+    mkdirSync(join(dir,'.git'));mkdirSync(join(dir,'dev','inner','.git'),{recursive:true});writeFileSync(join(dir,'dev','gemini.md'),'');
+    expect(meetingRoom(join(dir,'dev','inner'),real)).toBeUndefined();
+    expect(meetingRoom('/','/')).toBeUndefined(); // ends at the filesystem root instead of looping
+  });
+});

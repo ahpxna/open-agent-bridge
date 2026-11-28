@@ -62,7 +62,8 @@ export class DefaultClientProfileResolver implements ClientProfileResolver {
   resolve(input: ResolveClientProfileInput): ClientBehaviorProfile {
     const normalized = input.clientName.toLowerCase();
 
-    if (normalized === "claude-code" || normalized === "claude") {
+    // Claude Desktop's chat ("claude-ai") has no inbox socket: its messages wait in channel_inbox.
+    if (normalized === "claude-code" || normalized === "claude" || normalized === "claude-ai") {
       return this.claudeProfile;
     }
 

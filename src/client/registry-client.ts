@@ -1,5 +1,6 @@
 // Client for querying the local registry
-import type { RegistryEntry, AgentListFilter } from "../types/messages.js";
+import type { RegistryEntry, AgentListFilter, OfflineClient, ChannelMessage } from "../types/messages.js";
+import type { WakeRunRecord } from "../registry/chat-wake.js";
 
 const DEFAULT_REGISTRY_URL = "http://localhost:4999";
 
@@ -16,6 +17,44 @@ export class RegistryClient {
     const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error(`Registry error: ${res.status}`);
     return res.json() as Promise<RegistryEntry[]>;
+  }
+
+  /** Chats that registered before or were discovered on disk and are not connected now, most recently seen first. */
+  async listOfflineClients(identity?: string): Promise<OfflineClient[]> {
+    const res = await fetch(`${this.registryUrl}/clients/offline${identity ? `?identity=${encodeURIComponent(identity)}` : ""}`, { signal: AbortSignal.timeout(10_000) });
+    // A registry started before the client directory existed knows no offline chats.
+    if (res.status === 404) return [];
+    if (!res.ok) throw new Error(`Registry error: ${res.status}`);
+    return res.json() as Promise<OfflineClient[]>;
+  }
+
+  /** Recent offline-chat wake runs recorded by the registry (metadata and usage only). */
+  async listWakeRuns(limit?: number): Promise<WakeRunRecord[]> {
+    const query = typeof limit === "number" ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    const res = await fetch(`${this.registryUrl}/clients/wakes${query}`, { signal: AbortSignal.timeout(10_000) });
+    if (res.status === 404) return [];
+    if (!res.ok) throw new Error(`Registry error: ${res.status}`);
+    return res.json() as Promise<WakeRunRecord[]>;
+  }
+
+  /** Report a SessionStart or UserPromptSubmit hook check-in so queued offline messages for this
+   *  exact provider + sessionId are delivered in order once. */
+  async reportSessionHook(params: {
+    provider: "claude" | "codex";
+    sessionId: string;
+    hookEventName?: "SessionStart" | "UserPromptSubmit" | string;
+    agentId?: string;
+    cwd?: string;
+    title?: string;
+  }): Promise<{ ok: boolean; delivered: ChannelMessage[]; count: number }> {
+    const res = await fetch(`${this.registryUrl}/clients/session-hook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`Registry error: ${res.status}`);
+    return res.json() as Promise<{ ok: boolean; delivered: ChannelMessage[]; count: number }>;
   }
 
   async getAgent(agentId: string): Promise<RegistryEntry> {

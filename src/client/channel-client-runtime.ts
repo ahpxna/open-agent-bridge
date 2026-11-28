@@ -4,6 +4,22 @@ import { ChannelTransport } from "./channel-transport.js";
 import { ConversationSessionStore, type ConversationSessionState, type ListedConversationSession, type ResolvedReplyContext } from "./conversation-session-store.js";
 import type { AgentMessage, AgentRegistration, ChannelAck, ChannelDeliveryState, ChannelMessage } from "../types/messages.js";
 
+export const TRACKER_THREAD='01a15485-e8fb-79f2-944e-ff9d49d36b13';
+export const TRACKER_BATCH_MS=60*60_000;
+export { quietNotice, hookNotesDir, noteForSession } from "../shared/quiet-notes.js";
+import { quietNotice, noteForSession } from "../shared/quiet-notes.js";
+/** Only what the user or a waiting agent must see now bypasses batching: replies, remote user
+ * commands, errors and reports that need the user. Every tracker wakeup is a whole Codex turn over
+ * its long chat, so progress, quota changes (the status line shows them) and blockers that do not
+ * need the user wait for the next batch. */
+export function trackerImmediate(m:ChannelMessage):boolean{
+  if(quietNotice(m))return false;
+  if(m.replyTo||m.expectsResponse||m.kind==='error'||m.meta?.requiresUserAction)return true;
+  const text=m.content.replace(/\b(?:no|without|none|không(?: có)?)\s+(?:current\s+)?(?:user action|user input)(?:\s*[:=]\s*(?:none|no))?\b/gi,'')
+    .replace(/\b(?:user action|needs? user)\s*[:=]\s*(?:none|no|false|không)\b/gi,'');
+  return /LỆNH USER|(?:need|require|await|waiting for)[^\n]{0,35}(?:user|approval|permission|login)|(?:user|human) (?:must|action|approval)|cần (?:user|người dùng)/i.test(text);
+}
+
 export interface ChannelClientRuntimeOptions {
   transport: ChannelTransport;
   reconnectDelayMs?: number;
@@ -149,6 +165,10 @@ export class ChannelClientRuntime {
     return this.conversationStore.getConversation(conversationId);
   }
 
+  getMessageAckState(conversationId: string, messageId: string): ChannelDeliveryState | undefined {
+    return this.conversationStore.getMessageAckState(conversationId, messageId);
+  }
+
   listPendingConversations(): ListedConversationSession[] {
     return this.conversationStore.listPendingConversations();
   }
@@ -203,7 +223,14 @@ export class ChannelClientRuntime {
     }
     this.activeRegistration = registration;
     this.currentAgentId = registration.agentId;
-    await this.transport.registerClient(registration);
+    try {
+      await this.transport.registerClient(registration);
+    } catch (err) {
+      // Not registered: a later call must try again instead of returning early above.
+      this.activeRegistration = null;
+      this.currentAgentId = null;
+      throw err;
+    }
     // Connect WS now that currentAgentId is set — connectWebSocket will send identify on open.
     this.connect();
     // Wait for the WS to be open (and identify sent) before returning.
@@ -447,6 +474,14 @@ export class ChannelClientRuntime {
       this.emittedMessageIds.add(message.messageId);
       setTimeout(() => this.emittedMessageIds.delete(message.messageId), this.emittedMessageTtlMs);
       this.emitConversationUpdate(updatedState);
+      // The relay owns durable tracker batches, including messages arriving over a live
+      // MCP socket. Keep the inbox current without waking a turn for every report.
+      if(this.activeRegistration?.sessionContext?.sessionId===TRACKER_THREAD&&!trackerImmediate(message))return;
+      if(quietNotice(message)){
+        const session=this.activeRegistration?.sessionContext?.sessionId;
+        if(session&&this.activeRegistration?.sessionContext?.provider!=='codex')noteForSession(session,message);
+        return;
+      }
       this.emitter.emit("channel.message", message);
       return;
     }

@@ -51,8 +51,8 @@ describe('codex exec delivery',()=>{
     try{
       const project=join(dir,'proj');mkdirSync(project);
       const db=(router as any).db;
-      db.prepare("INSERT INTO session_routes VALUES('k','s',?,?,'bound','created-named','t',NULL)").run(project,phantom);
-      db.prepare("INSERT INTO session_routes VALUES('k2','s2',?,?,'bound','imported','u',NULL)").run(project,known);
+      db.prepare("INSERT INTO session_routes(source_key,source_id,cwd,thread_id,state,origin,title,detail) VALUES('k','s',?,?,'bound','created-named','t',NULL)").run(project,phantom);
+      db.prepare("INSERT INTO session_routes(source_key,source_id,cwd,thread_id,state,origin,title,detail) VALUES('k2','s2',?,?,'bound','imported','u',NULL)").run(project,known);
       db.prepare("INSERT INTO conversation_routes VALUES('c','global','k',?)").run(phantom);
       const deliver=codexExec(fakeCodex(dir),join(dir,'runs'),t=>router.cwdOf(t),5000);
       const used=await deliver(phantom,'wake');

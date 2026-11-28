@@ -303,3 +303,29 @@ describe("ChannelStore — findExpiredAwaitingReply", () => {
     expect(found.map((m) => m.messageId)).not.toContain("msg-pending");
   });
 });
+
+describe("ChannelStore — listing between writes", () => {
+  let tmpDir: string;
+  let store: ChannelStore;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "channel-store-list-"));
+    store = new ChannelStore(join(tmpDir, "test.sqlite"));
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("shows every write, its own or another registry's on the same DB, in the next listing", () => {
+    store.createMessage({ conversationId: "c1", messageId: "m1", fromAgentId: "a", toAgentId: "b", content: "q", kind: "chat", expectsResponse: true });
+    expect(store.listConversations({ pendingOnly: true }).map((c) => c.conversationId)).toEqual(["c1"]);
+    store.addAck({ conversationId: "c1", messageId: "m1", state: "answered", actorId: "b", actorType: "client", timestamp: Date.now() });
+    expect(store.listConversations({ pendingOnly: true })).toEqual([]);
+
+    const other = new ChannelStore(join(tmpDir, "test.sqlite"));
+    other.createMessage({ conversationId: "c1", messageId: "m2", fromAgentId: "a", toAgentId: "b", content: "again", kind: "chat", expectsResponse: true });
+    const listed = store.listConversations({ pendingOnly: true });
+    expect(listed.map((c) => [c.conversationId, c.pendingMessageIds])).toEqual([["c1", ["m2"]]]);
+  });
+});

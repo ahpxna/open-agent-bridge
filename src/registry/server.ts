@@ -1,20 +1,33 @@
 // Registry HTTP server — central discovery service on :4999
 import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import { permitsRegistryRequest } from "./browser-boundary.js";
 import { AgentStore } from "./store.js";
 import { RegistryEventBus } from "./events.js";
-import { ChannelStore } from "./channel-store.js";
+import { ChannelStore, defaultDbPath } from "./channel-store.js";
+import { ClientDirectory, type ClientDirectoryOptions } from "./client-directory.js";
+import { buildDiscoveredClientAgentId } from "./chat-discovery.js";
+import { CLAUDE_RESUME_TEXT, ClaudeQuotaResumer, type ClaudeLimitStop } from "./claude-resume.js";
+import { mountControlApi, type ControlOptions } from "./control-api.js";
+import { loadCodexPolicy } from "../gemini-web/codex-policy.js";
+import { clearBatchMark, markBatch, noteForSession, quietNotice } from "../shared/quiet-notes.js";
+import { buildHeldDigest } from "./held-digest.js";
+import { confirmOnMac, formatUserCommand, pickCommandTarget, type UserCommandInput } from "./user-command.js";
 import type { RegistryEvent } from "./events.js";
 import type {
   AgentRegistration,
   AgentListFilter,
   AgentMessage,
   ChannelAck,
+  ChannelDeliveryState,
   ChannelMessage,
+  RegistryEntry,
+  WakeAttemptReceipt,
 } from "../types/messages.js";
 
 const REGISTRY_PORT = 4999;
@@ -22,10 +35,29 @@ const HEALTH_CHECK_INTERVAL_MS = 60_000;
 const ACK_SWEEP_INTERVAL_MS = 60_000;
 const CONVERSATION_CLEANUP_INTERVAL_MS = 60 * 60_000; // hourly
 const CONVERSATION_RETENTION_MS = 30 * 24 * 60 * 60_000; // 30 days
+const SESSIONLESS_CLIENT_RETENTION_MS = 24 * 60 * 60_000; // clients nothing can resume: 1 day
 // Resolved (answered/failed) threads are pruned aggressively so a burst of
 // handled traffic never buries or stalls fresh messages in any inbox.
 const TERMINAL_SWEEP_INTERVAL_MS = 5 * 60_000; // every 5 min
 const TERMINAL_RETENTION_MS = 60 * 60_000; // keep resolved threads 60 min
+/** Ack author of a message held for a Claude chat at its usage limit (see holdForLimit). */
+const HOLD_ACTOR = "registry-hold";
+/** Ack author of a worker's progress note batched for a Claude chat (see holdAsBatch). */
+const BATCH_ACTOR = "registry-batch";
+/** Batched notes reach an idle Claude chat as one turn at the latest this long after the oldest. */
+const BATCH_MAX_WAIT_MS = Number(process.env.OAB_BATCH_MAX_WAIT_MS) || 60 * 60_000;
+/** Senders whose progress notes are batched: worker runs (`oab codex run`, Codex, Antigravity). */
+const BATCH_SENDER = /^client-(codex|antigravity)/;
+/** What a batched digest says about why its messages waited. */
+const BATCH_REASON =
+  "was idle: workers' progress notes are batched, and reach a chat with its next prompt, with a message that needs it now, or at most once an hour";
+const CLAUDE_RESUME_INTERVAL_MS = 60_000;
+const clockET = (ms: number) => new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "America/New_York" });
+/** The user's own command, typed in their tracker chat while away and relayed by it. */
+const REMOTE_COMMAND = /^\s*L[ỆE]NH USER\b/i;
+/** What a woken offline chat is told when the registry wakes it to continue after the limit. */
+const CLAUDE_RESUME_WAKE_PROMPT =
+  `${CLAUDE_RESUME_TEXT}\n\n(Agent Bridge: your Claude usage limit has reset. This chat stopped on it mid-task: continue that task from where it stopped.)`;
 
 // Resolve the built dashboard. In a production/global install it ships next to
 // the compiled server at dist/dashboard (`build:all` copies it there). In dev
@@ -41,29 +73,350 @@ const dashboardDir =
     .map((u) => fileURLToPath(u))
     .find((p) => existsSync(p)) ?? fileURLToPath(new URL("../dashboard", import.meta.url));
 
+export interface RegistryServerOptions extends ClientDirectoryOptions {
+  dbPath?: string;
+  /** Mount the hand-edit control panel API. It opens the real runtime stores, so only the registry service enables it. */
+  control?: boolean | ControlOptions;
+  /** Tell Claude chats the usage limit stopped to continue once it resets. Only the registry service enables it. */
+  claudeResume?: boolean;
+  /** Where the tracker chat is named (default ~/AgentBridge/runtime/codex-policy.json). */
+  codexPolicyPath?: string;
+}
+
 export class RegistryServer {
   private eventBus = new RegistryEventBus();
   private store = new AgentStore(this.eventBus);
-  private channelStore = new ChannelStore();
+  private channelStore: ChannelStore;
+  private directory: ClientDirectory;
   private app = express();
   private httpServer: ReturnType<typeof createServer> | null = null;
   private healthCheckTimer: NodeJS.Timeout | null = null;
   private ackSweepTimer: NodeJS.Timeout | null = null;
   private conversationCleanupTimer: NodeJS.Timeout | null = null;
   private terminalSweepTimer: NodeJS.Timeout | null = null;
+  private claudeResumeTimer: NodeJS.Timeout | null = null;
+  private claudeResumer: ClaudeQuotaResumer | null = null;
+  /** Proves a post came from this process: only the registry may mark a quota resume. */
+  private readonly internalKey = randomUUID();
   private wsClients = new Set<WebSocket>();
   private agentWsMap = new Map<string, WebSocket>();
+  private control: { close(): void } | null = null;
 
-  constructor(private readonly port = REGISTRY_PORT) {
-    this.setupRoutes();
+  constructor(private readonly port = REGISTRY_PORT, private readonly options: RegistryServerOptions = {}) {
+    const dbPath = options.dbPath ?? defaultDbPath();
+    this.channelStore = new ChannelStore(dbPath);
+    this.directory = new ClientDirectory(dbPath, options);
+    if (options.claudeResume) {
+      this.claudeResumer = new ClaudeQuotaResumer({
+        statePath: join(dirname(dbPath), "claude-resume.json"),
+        send: (stop) => this.sendClaudeResume(stop),
+        log: (line) => console.error(`[Registry] ${line}`),
+      });
+    }
+    this.eventBus.on("event", (event: RegistryEvent) => this.noteClient(event));
+    this.setupRoutes(options.control);
   }
 
-  private setupRoutes(): void {
+  /** Keep the directory of known chats current and drain queued offline messages on registration. */
+  private noteClient(event: RegistryEvent): void {
+    try {
+      const agentId = (event.data as { agentId?: string } | null)?.agentId;
+      if (event.type === "agent.registered") {
+        const entry = event.data as RegistryEntry;
+        this.directory.record(entry);
+        // A new client registers before its socket identifies; the identify handler delivers then.
+        // Claiming here would mark the queue delivered while nothing can receive it yet.
+        if (!this.agentWsMap.has(entry.agentId)) return;
+        this.deliverOfflineQueueForSession({
+          agentId: entry.agentId,
+          provider: entry.sessionContext?.provider,
+          sessionId: entry.sessionContext?.sessionId,
+          cwd: entry.projectPath,
+          identity: entry.identity,
+          trigger: "agent.registered",
+        });
+      } else if (agentId && event.type === "agent.heartbeat") {
+        this.directory.touch(agentId);
+      } else if (agentId && (event.type === "agent.deregistered" || event.type === "agent.removed")) {
+        this.directory.touch(agentId, Date.now(), true);
+      }
+    } catch (err) {
+      console.error(`[Registry] client directory update failed: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  private liveSets(): { liveIds: Set<string>; liveSessions: Set<string> } {
+    const entries = this.store.list();
+    const liveIds = new Set(entries.map((e) => e.agentId));
+    const liveSessions = new Set(
+      entries
+        .map((e) => (e.sessionContext ? `${e.sessionContext.provider}:${e.sessionContext.sessionId}` : null))
+        .filter((k): k is string => Boolean(k)),
+    );
+    return { liveIds, liveSessions };
+  }
+
+  /** Deliver any durably queued offline messages for the registering or hook-reporting session,
+   *  in creation order and exactly once across registry restarts. */
+  private deliverOfflineQueueForSession(params: {
+    agentId?: string;
+    provider?: "claude" | "codex";
+    sessionId?: string;
+    cwd?: string;
+    identity?: string;
+    trigger: string;
+    /** Return the digest for the caller to show (the chat's prompt hook) instead of pushing it as a turn. */
+    inline?: boolean;
+  }): ChannelMessage[] {
+    // A Claude chat still at its usage limit keeps its queue: each delivery would only start a
+    // turn that fails on the limit. The resume tick delivers it once the limit resets.
+    if (params.provider === "claude" && params.sessionId && this.claudeResumer?.limitedUntil(params.sessionId) !== undefined) return [];
+    const claimed = this.directory.claimOfflineMessages({
+      agentId: params.agentId,
+      provider: params.provider,
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      identity: params.identity,
+    });
+    if (claimed.length === 0) return [];
+
+    const liveMatch =
+      (params.agentId ? this.store.get(params.agentId) : undefined) ??
+      (params.provider && params.sessionId
+        ? this.store.findBySession(params.provider, params.sessionId, params.identity ?? "global")
+        : undefined);
+    const resolvedAgentId = liveMatch?.agentId ?? params.agentId;
+
+    const pending: ChannelMessage[] = [];
+    let hold: "limit" | "batch" | undefined;
+    for (const row of claimed) {
+      const msg = this.channelStore.getMessage(row.messageId);
+      if (!msg) continue;
+      const acks = this.channelStore.getConversation(row.conversationId)?.acknowledgements.filter((a) => a.messageId === msg.messageId) ?? [];
+      // A held or batched message is delivered even after its asker stopped waiting (its content
+      // still matters to the chat); only an answer settles it.
+      const holder = acks.find((a) => a.actorId === HOLD_ACTOR || a.actorId === BATCH_ACTOR)?.actorId;
+      if (holder) {
+        if (acks.some((a) => a.state === "answered")) continue;
+        hold = holder === HOLD_ACTOR ? "limit" : (hold ?? "batch");
+      } else if (acks.some((a) => ["delivered_to_bridge", "displayed_to_client", "answered", "failed"].includes(a.state))) continue;
+      pending.push(msg);
+    }
+    // Everything that waited for a Claude chat reaches it as one turn, not one turn per message.
+    const claude = (params.provider ?? liveMatch?.sessionContext?.provider) === "claude";
+    const claudeSession = params.provider === "claude" ? params.sessionId : liveMatch?.sessionContext?.sessionId;
+    if (claude && claudeSession) clearBatchMark(claudeSession);
+    if (claude && (hold || pending.length > 1 || params.inline)) {
+      const reason = hold === "limit" ? "was at its Claude usage limit" : hold === "batch" ? BATCH_REASON : "was not running";
+      return this.deliverDigest(pending, resolvedAgentId, reason, params.trigger, params.inline);
+    }
+
+    const delivered: ChannelMessage[] = [];
+    for (const msg of pending) {
+      const outboundMsg: ChannelMessage =
+        resolvedAgentId && msg.toAgentId !== resolvedAgentId
+          ? (this.directory.retargetChannelMessage(msg.messageId, resolvedAgentId) ?? {
+              ...msg,
+              toAgentId: resolvedAgentId,
+            })
+          : msg;
+
+      const ack = this.channelStore.addAck({
+        conversationId: msg.conversationId,
+        messageId: msg.messageId,
+        state: "delivered_to_bridge",
+        actorId: resolvedAgentId ?? (params.provider && params.sessionId ? `${params.provider}:${params.sessionId}` : "registry"),
+        actorType: "registry",
+        timestamp: Date.now(),
+        detail: `Delivered queued offline message on ${params.trigger}`,
+      });
+
+      this.eventBus.broadcast({
+        type: "channel.message",
+        timestamp: new Date().toISOString(),
+        data: outboundMsg,
+      });
+      this.eventBus.broadcast({
+        type: "channel.ack",
+        timestamp: new Date().toISOString(),
+        data: ack,
+      });
+
+      const wsTarget = resolvedAgentId ?? outboundMsg.toAgentId;
+      if (wsTarget) {
+        this.sendToAgent(wsTarget, {
+          type: "channel.message",
+          timestamp: new Date().toISOString(),
+          data: outboundMsg,
+        });
+      }
+
+      delivered.push(outboundMsg);
+    }
+    return delivered;
+  }
+
+  /** One message carrying every queued message for a Claude chat (held-digest.ts). The originals
+   *  are acked as shown (or superseded), so no chat bridge surfaces them one by one later. */
+  private deliverDigest(pending: ChannelMessage[], agentId: string | undefined, reason: string, trigger: string, inline = false): ChannelMessage[] {
+    if (pending.length === 0) return [];
+    const toAgentId = agentId ?? pending[pending.length - 1]!.toAgentId!;
+    // Inline digests go into a prompt hook's added context, which Claude Code keeps short.
+    const { text, superseded } = buildHeldDigest(pending, reason, toAgentId, inline ? 8_000 : undefined);
+    const { message: digest } = this.channelStore.createMessage({
+      fromAgentId: "agent-bridge-digest",
+      fromAgentName: "Agent Bridge",
+      toAgentId,
+      kind: "chat",
+      content: text,
+      expectsResponse: false,
+      requiresAck: false,
+      identity: pending[0]!.identity,
+      meta: { heldDigest: true, folded: pending.map((m) => m.messageId) },
+    });
+    const now = new Date().toISOString();
+    for (const m of pending) {
+      if (m.toAgentId !== toAgentId) this.directory.retargetChannelMessage(m.messageId, toAgentId);
+      const replaced = superseded.includes(m.messageId);
+      const ack = this.channelStore.addAck({
+        conversationId: m.conversationId,
+        messageId: m.messageId,
+        state: replaced ? "failed" : "displayed_to_client",
+        actorId: "registry",
+        actorType: "registry",
+        timestamp: Date.now(),
+        detail: replaced
+          ? `Superseded by a later question from the same sender; shown inside digest ${digest.messageId} (${trigger})`
+          : `Shown inside digest ${digest.messageId}, one turn for ${pending.length} waiting message(s) (${trigger})`,
+      });
+      this.eventBus.broadcast({ type: "channel.ack", timestamp: now, data: ack });
+    }
+    if (inline) {
+      // The caller shows it inside the chat's current prompt; terminal, so no chat bridge's
+      // catch-up sync pushes it as a turn later.
+      const ack = this.channelStore.addAck({
+        conversationId: digest.conversationId,
+        messageId: digest.messageId,
+        state: "displayed_to_client",
+        actorId: "registry",
+        actorType: "registry",
+        timestamp: Date.now(),
+        detail: `Shown inline with the chat's prompt (${trigger}); it started no turn`,
+      });
+      this.eventBus.broadcast({ type: "channel.ack", timestamp: now, data: ack });
+    } else {
+      this.eventBus.broadcast({ type: "channel.message", timestamp: now, data: digest });
+      this.sendToAgent(toAgentId, { type: "channel.message", timestamp: now, data: digest });
+    }
+    console.error(`[Registry] Delivered ${pending.length} waiting message(s) to ${toAgentId} as one digest${inline ? " inline" : ""} (${trigger})`);
+    return [digest];
+  }
+
+  /** A message for a Claude chat that the usage limit stops: kept until the limit resets, then
+   *  delivered with the others in one digest. Acked as shown (by HOLD_ACTOR) so no chat bridge's
+   *  catch-up sync pushes it into the stopped chat as a turn that would fail. */
+  private holdForLimit(message: ChannelMessage, sessionId: string, until: number): NonNullable<ChannelMessage["held"]> {
+    const at = clockET(until);
+    const pendingFromSender = this.queueForClaude(message, sessionId, HOLD_ACTOR,
+      `Held: the chat is at its Claude usage limit until about ${at} ET; it gets this with the other held messages as one digest turn then`);
+    return { kind: "limit", until, reason: `Claude usage limit until about ${at} ET`, pendingFromSender };
+  }
+
+  /** A worker's progress note for a Claude chat that is not waiting for it: it starts no turn. The
+   *  chat reads it with its next prompt (argon-team hook), with the next message that needs the chat
+   *  now, or in one digest turn once the oldest note has waited BATCH_MAX_WAIT_MS. */
+  private holdAsBatch(message: ChannelMessage, sessionId: string): NonNullable<ChannelMessage["held"]> {
+    const sessionKey = `claude:${sessionId}`;
+    const waiting = this.directory.pendingOfflineMessageIdsForSession(sessionKey).map((id) => this.channelStore.getMessage(id)?.createdAt ?? Date.now());
+    const until = Math.min(message.createdAt || Date.now(), ...waiting) + BATCH_MAX_WAIT_MS;
+    const at = clockET(until);
+    const pendingFromSender = this.queueForClaude(message, sessionId, BATCH_ACTOR,
+      `Batched progress note: the chat reads it with its next prompt or next urgent message, or with the other notes as one turn by about ${at} ET; it started no turn`);
+    markBatch(sessionId);
+    return {
+      kind: "batch",
+      until,
+      reason: `progress note batched; the chat reads it with its next prompt or next urgent message, at the latest about ${at} ET`,
+      pendingFromSender,
+    };
+  }
+
+  /** Queue a message for a Claude chat's session, acked as shown by `actor` so no chat bridge's
+   *  catch-up sync pushes it into the chat as a turn of its own. Returns how many messages from the
+   *  same sender now wait there. */
+  private queueForClaude(message: ChannelMessage, sessionId: string, actor: string, detail: string): number {
+    const sessionKey = `claude:${sessionId}`;
+    this.directory.enqueueOfflineMessage({
+      messageId: message.messageId,
+      conversationId: message.conversationId,
+      toAgentId: message.toAgentId!,
+      sessionKey,
+      createdAt: message.createdAt,
+    });
+    const ack = this.channelStore.addAck({
+      conversationId: message.conversationId,
+      messageId: message.messageId,
+      state: "displayed_to_client",
+      actorId: actor,
+      actorType: "registry",
+      timestamp: Date.now(),
+      detail,
+    });
+    this.eventBus.broadcast({ type: "channel.ack", timestamp: new Date().toISOString(), data: ack });
+    return this.directory
+      .pendingOfflineMessageIdsForSession(sessionKey)
+      .filter((id) => this.channelStore.getMessage(id)?.fromAgentId === message.fromAgentId).length;
+  }
+
+  /** A worker's progress note that no one waits on: batched for a Claude chat (holdAsBatch).
+   *  Questions, answers to the chat's own questions, errors, the user's commands and anything that
+   *  needs the user go through at once. */
+  private batchable(message: ChannelMessage): boolean {
+    if (message.kind !== "chat" || message.expectsResponse || !BATCH_SENDER.test(message.fromAgentId)) return false;
+    const meta = message.meta ?? {};
+    if (meta.requiresUserAction || meta.userRemoteCommand || meta.claudeQuotaResume === true || REMOTE_COMMAND.test(message.content)) return false;
+    if (message.replyTo) {
+      const asked = this.channelStore.getMessage(message.replyTo);
+      if (asked?.expectsResponse && asked.fromAgentId === message.toAgentId) return false;
+    }
+    return true;
+  }
+
+  /** Every minute: deliver what waits for live Claude chats — at once when their usage limit has
+   *  reset or something urgent waits, and batched progress notes once the oldest is due. */
+  private flushHeldClaude(now = Date.now()): void {
+    for (const key of this.directory.pendingSessionKeys("claude:")) {
+      const sessionId = key.slice("claude:".length);
+      if (this.claudeResumer?.limitedUntil(sessionId) !== undefined) continue;
+      const live = this.store.findBySession("claude", sessionId);
+      if (!live || !this.agentWsMap.has(live.agentId)) continue;
+      const waiting = this.directory
+        .pendingOfflineMessageIdsForSession(key)
+        .map((id) => this.channelStore.getMessage(id))
+        .filter((m): m is ChannelMessage => Boolean(m));
+      const notesOnly = waiting.length > 0 && waiting.every((m) => this.batchable(m));
+      if (notesOnly && now - Math.min(...waiting.map((m) => m.createdAt)) < BATCH_MAX_WAIT_MS) continue;
+      this.deliverOfflineQueueForSession({
+        agentId: live.agentId,
+        provider: "claude",
+        sessionId,
+        cwd: live.projectPath,
+        identity: live.identity,
+        trigger: notesOnly ? "batch interval" : "queued messages due",
+      });
+    }
+  }
+
+  private setupRoutes(control?: boolean | ControlOptions): void {
     // Refuse browser cross-origin access and DNS-rebinding Host values before reading a body.
     this.app.use((req, res, next) => {
       if (!permitsRegistryRequest(req)) { res.status(403).json({error: "Registry accepts local clients and its same-origin dashboard only"}); return; }
       next();
     });
+    // The control API parses its own bodies, so it goes before the shared JSON parser.
+    if (control) {
+      this.control = mountControlApi(this.app, { registryUrl: `http://localhost:${this.port}`, ...(control === true ? {} : control) });
+    }
     this.app.use(express.json({limit: "1mb"}));
 
     // Dashboard static files
@@ -110,6 +463,61 @@ export class RegistryServer {
       };
       res.json(this.store.list(filter));
     });
+
+    // Chats that registered before or were discovered on disk and are not connected now.
+    // A message sent to one waits in the channel store and is replayed when that chat reconnects.
+    this.app.get("/clients/offline", (req, res) => {
+      const { liveIds, liveSessions } = this.liveSets();
+      res.json(
+        this.directory.offline(
+          liveIds,
+          typeof req.query.identity === "string" ? req.query.identity : undefined,
+          liveSessions,
+        ),
+      );
+    });
+
+    // Recent offline-chat wake attempts and usage metadata (local only, behind permitsRegistryRequest).
+    this.app.get("/clients/wakes", (req, res) => {
+      const rawLimit = typeof req.query.limit === "string" ? Number.parseInt(req.query.limit, 10) : 50;
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 50;
+      res.json(this.directory.listWakeRuns(limit));
+    });
+
+    // SessionStart / UserPromptSubmit hook report-in: drains queued offline messages for this session in order once.
+    const handleSessionHook = (req: express.Request, res: express.Response) => {
+      const body = (req.body ?? {}) as {
+        provider?: "claude" | "codex";
+        sessionId?: string;
+        agentId?: string;
+        hookEventName?: string;
+        event?: string;
+        cwd?: string;
+        title?: string;
+        identity?: string;
+        /** argon-team prompt hook: return what waits as one digest for the prompt to show. */
+        inline?: boolean;
+      };
+      if (!body.sessionId && !body.agentId) {
+        res.status(400).json({ error: "sessionId or agentId is required" });
+        return;
+      }
+      // A prompt hook that gave up waiting would never show what it collects: leave it queued.
+      if (body.inline === true && (req.destroyed || req.socket.destroyed)) return;
+      const trigger = body.hookEventName ?? body.event ?? "SessionStart";
+      const delivered = this.deliverOfflineQueueForSession({
+        agentId: body.agentId,
+        provider: body.provider,
+        sessionId: body.sessionId,
+        cwd: body.cwd,
+        identity: body.identity,
+        trigger,
+        inline: body.inline === true && body.provider === "claude",
+      });
+      res.json({ ok: true, delivered, count: delivered.length });
+    };
+    this.app.post("/clients/session-hook", handleSessionHook);
+    this.app.post("/hooks/session", handleSessionHook);
 
     // Get specific agent
     this.app.get("/agents/:id", (req, res) => {
@@ -178,7 +586,7 @@ export class RegistryServer {
 
     // Task lifecycle events from agents
     this.app.post("/events", (req, res) => {
-      const { agentId, agentName, taskId, state, skillId, timestamp, payload, clientId, clientName } = req.body as {
+      const { agentId, agentName, taskId, state, skillId, timestamp, payload, clientId, clientName, provider, sessionId, hookEventName } = req.body as {
         agentId: string;
         agentName: string;
         taskId: string;
@@ -188,6 +596,9 @@ export class RegistryServer {
         payload?: unknown;
         clientId?: string;
         clientName?: string;
+        provider?: "claude" | "codex";
+        sessionId?: string;
+        hookEventName?: string;
       };
 
       const event: RegistryEvent = {
@@ -197,6 +608,21 @@ export class RegistryServer {
       };
 
       this.eventBus.broadcast(event);
+
+      if (
+        (state === "SessionStart" || state === "UserPromptSubmit" || hookEventName === "SessionStart" || hookEventName === "UserPromptSubmit") &&
+        (sessionId || agentId)
+      ) {
+        const delivered = this.deliverOfflineQueueForSession({
+          agentId,
+          provider,
+          sessionId,
+          trigger: hookEventName ?? state,
+        });
+        res.json({ ok: true, delivered, count: delivered.length });
+        return;
+      }
+
       res.json({ ok: true });
     });
 
@@ -270,13 +696,36 @@ export class RegistryServer {
       res.json({ ok: true, conversationId: message.conversationId, messageId: message.messageId, deduplicated: !created });
     });
 
-    this.app.post("/channel/messages", (req, res) => {
+    // `oab order`: the user's own command typed at this Mac, in the orchestration form. It counts as
+    // the user's command only after they confirm it in a macOS dialog, so no script or agent can forge one.
+    this.app.post("/user/command", async (req, res) => {
+      const c = req.body as UserCommandInput;
+      const text = typeof c?.text === "string" ? c.text.trim() : "";
+      if (!text || text.length > 8000) { res.status(400).json({ error: "text (1-8000 characters) is required" }); return; }
+      const project = (typeof c.project === "string" ? c.project : "").replace(/\/+$/, "");
+      const target = typeof c.to === "string" && c.to ? this.store.get(c.to) : pickCommandTarget(this.store.list(), project);
+      if (!target) { res.status(404).json({ error: `No live Claude or Codex chat for ${project || "that project"}; pass --to <agentId> (oab list)` }); return; }
+      const content = formatUserCommand(c, project || target.projectPath);
+      if (!await confirmOnMac(`Gửi lệnh này tới ${target.name}?\n\n${content}`)) { res.status(403).json({ error: "Not sent: not confirmed in the macOS dialog" }); return; }
+      const address = this.httpServer?.address();
+      const port = address && typeof address === "object" ? address.port : this.port;
+      const sent = await fetch(`http://localhost:${port}/channel/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-oab-internal": this.internalKey },
+        body: JSON.stringify({ fromAgentId: "codex-progress-tracker", fromAgentName: "User (oab order)", toAgentId: target.agentId,
+          kind: "chat", content, expectsResponse: false, meta: { userCommandSource: "console" } }),
+      });
+      res.status(sent.status).json({ to: target.agentId, name: target.name, ...(await sent.json().catch(() => ({}))) });
+    });
+
+    this.app.post("/channel/messages", async (req, res) => {
       const body = req.body as Partial<ChannelMessage>;
 
       if (!body.content || !body.fromAgentId || !body.kind) {
         res.status(400).json({ error: "fromAgentId, kind and content are required" });
         return;
       }
+      body.meta = this.registryMeta(body, req.get("x-oab-internal") === this.internalKey);
 
       const revived = body.conversationId
         ? this.channelStore.reviveConversation(body.conversationId)
@@ -300,6 +749,10 @@ export class RegistryServer {
         identity: body.identity,
       });
 
+      let queuedOfflineAck: ChannelAck | undefined;
+      let wakeReceipt: WakeAttemptReceipt | undefined;
+      let heldReceipt: ChannelMessage["held"];
+
       // Idempotency: if a duplicate `messageId` was posted, suppress all broadcasts.
       // The 200 response below still echoes the canonical persisted message so the
       // caller can treat the retry as success.
@@ -314,23 +767,154 @@ export class RegistryServer {
           });
         }
 
-        this.eventBus.broadcast({
-          type: "channel.message",
-          timestamp: new Date().toISOString(),
-          data: message,
-        });
+        const isLiveTarget = message.toAgentId ? Boolean(this.store.get(message.toAgentId)) : false;
+        const { liveIds, liveSessions } = this.liveSets();
+        const offlineTarget =
+          !isLiveTarget && message.toAgentId
+            ? this.directory.findOfflineById(message.toAgentId, liveIds, liveSessions)
+            : undefined;
+        const metaProvider =
+          typeof message.meta?.targetProvider === "string"
+            ? (message.meta.targetProvider as "claude" | "codex")
+            : offlineTarget?.sessionContext?.provider;
+        const metaSessionId =
+          typeof message.meta?.targetSessionId === "string"
+            ? message.meta.targetSessionId
+            : offlineTarget?.sessionContext?.sessionId;
+        const sessionKey = metaProvider && metaSessionId ? `${metaProvider}:${metaSessionId}` : null;
+        const isOfflineQueued =
+          !isLiveTarget && Boolean(offlineTarget || message.meta?.queuedOffline || (metaProvider && metaSessionId));
 
-        // Targeted delivery via sendToAgent (auto-evicts dead WS).
-        if (message.toAgentId) {
-          this.sendToAgent(message.toAgentId, {
+        // A quiet notice to a Claude chat costs it no turn: it becomes a one-line note its next
+        // prompt shows (argon-team hook) and stays in the inbox. Done here, not in each chat's own
+        // bridge process, so chats started before this rule follow it too.
+        const claudeTarget = (isLiveTarget ? this.store.get(message.toAgentId!) : offlineTarget)?.sessionContext;
+        const quietSession = quietNotice(message) && claudeTarget?.provider === "claude" ? claudeTarget.sessionId : undefined;
+        // A Claude chat stopped by the usage limit cannot take a turn: hold the message (the
+        // sender is told at once) instead of starting a turn that fails, once per message.
+        const limitUntil =
+          !quietSession && claudeTarget?.provider === "claude" && message.toAgentId && message.meta?.claudeQuotaResume !== true
+            ? this.claudeResumer?.limitedUntil(claudeTarget.sessionId)
+            : undefined;
+        // A live Claude chat: workers' progress notes wait for its next prompt instead of each
+        // starting a turn, and a message it must see now brings the waiting notes along.
+        const claudeLive =
+          isLiveTarget && claudeTarget?.provider === "claude" && message.meta?.claudeQuotaResume !== true
+            ? claudeTarget.sessionId
+            : undefined;
+        if (limitUntil !== undefined) {
+          heldReceipt = this.holdForLimit(message, claudeTarget!.sessionId, limitUntil);
+        } else if (claudeLive && !quietSession && this.batchable(message)) {
+          heldReceipt = this.holdAsBatch(message, claudeLive);
+        } else if (claudeLive && !quietSession && this.directory.pendingOfflineMessageIdsForSession(`claude:${claudeLive}`).length > 0) {
+          this.directory.enqueueOfflineMessage({
+            messageId: message.messageId,
+            conversationId: message.conversationId,
+            toAgentId: message.toAgentId!,
+            sessionKey: `claude:${claudeLive}`,
+            createdAt: message.createdAt,
+          });
+          this.deliverOfflineQueueForSession({
+            agentId: message.toAgentId,
+            provider: "claude",
+            sessionId: claudeLive,
+            identity: message.identity,
+            trigger: "a message that needs the chat now",
+          });
+        } else if (quietSession && noteForSession(quietSession, message)) {
+          const ack = this.channelStore.addAck({
+            conversationId: message.conversationId,
+            messageId: message.messageId,
+            // Terminal for every chat bridge's catch-up sync, so no chat surfaces it as a turn later.
+            state: "displayed_to_client",
+            actorId: "registry",
+            actorType: "registry",
+            timestamp: Date.now(),
+            detail: "Quiet notice: shown as a note on the chat's next prompt; it started no turn",
+          });
+          this.eventBus.broadcast({ type: "channel.ack", timestamp: new Date().toISOString(), data: ack });
+        } else if (isOfflineQueued && message.toAgentId) {
+          this.directory.enqueueOfflineMessage({
+            messageId: message.messageId,
+            conversationId: message.conversationId,
+            toAgentId: message.toAgentId,
+            sessionKey,
+            createdAt: message.createdAt,
+          });
+          queuedOfflineAck = this.channelStore.addAck({
+            conversationId: message.conversationId,
+            messageId: message.messageId,
+            state: "queued-offline" as ChannelDeliveryState,
+            actorId: "registry",
+            actorType: "registry",
+            timestamp: Date.now(),
+            detail: "Queued for offline chat; will deliver on registration or session hook",
+          });
+          this.eventBus.broadcast({
+            type: "channel.ack",
+            timestamp: new Date().toISOString(),
+            data: queuedOfflineAck,
+          });
+
+          if (message.meta?.wakeIfOffline === true && metaProvider && metaSessionId) {
+            const wakeKey = `${metaProvider}:${metaSessionId}`;
+            const targetCwd =
+              (typeof message.meta?.targetProject === "string" ? message.meta.targetProject : undefined) ??
+              offlineTarget?.projectPath ??
+              "";
+            try {
+              const pendingIds = this.directory.pendingOfflineMessageIdsForSession(wakeKey, message.toAgentId);
+              const decision = await this.directory.maybeWakeSession({
+                provider: metaProvider,
+                sessionId: metaSessionId,
+                cwd: targetCwd,
+                originPath: offlineTarget?.originPath,
+                transcriptPath: offlineTarget?.sessionContext?.transcriptPath,
+                identity: message.identity ?? offlineTarget?.identity ?? "global",
+                triggerMessageIds: pendingIds.length > 0 ? pendingIds : [message.messageId],
+                // The chat may be live under another agent id (its folder changed).
+                isLiveInRegistry: liveSessions.has(wakeKey),
+                senderWakeRun: message.meta?.senderWakeRun === true,
+                ...(message.meta?.claudeQuotaResume === true ? { prompt: CLAUDE_RESUME_WAKE_PROMPT } : {}),
+              });
+              wakeReceipt = {
+                started: decision.started,
+                sessionKey: decision.sessionKey,
+                provider: decision.provider,
+                sessionId: decision.sessionId,
+                ...(decision.runId !== undefined ? { runId: decision.runId } : {}),
+                ...(decision.reason ? { reason: decision.reason } : {}),
+              };
+            } catch {
+              // The message is already queued; a failed wake attempt must not fail the send.
+              wakeReceipt = { started: false, sessionKey: wakeKey, provider: metaProvider, sessionId: metaSessionId, reason: "wake-error" };
+            }
+          }
+        } else {
+          this.eventBus.broadcast({
             type: "channel.message",
             timestamp: new Date().toISOString(),
             data: message,
           });
+
+          // Targeted delivery via sendToAgent (auto-evicts dead WS).
+          if (message.toAgentId) {
+            this.sendToAgent(message.toAgentId, {
+              type: "channel.message",
+              timestamp: new Date().toISOString(),
+              data: message,
+            });
+          }
         }
       }
 
-      res.status(created ? 201 : 200).json({ ...message, deduplicated: !created });
+      res.status(created ? 201 : 200).json({
+        ...message,
+        ...(queuedOfflineAck ? { deliveryState: "queued-offline", ack: queuedOfflineAck } : {}),
+        ...(heldReceipt ? { deliveryState: "held", held: heldReceipt } : {}),
+        ...(wakeReceipt ? { wake: wakeReceipt } : {}),
+        deduplicated: !created,
+      });
     });
 
     this.app.post("/channel/acks", (req, res) => {
@@ -340,8 +924,23 @@ export class RegistryServer {
         return;
       }
 
+      const normalizedState: ChannelDeliveryState =
+        body.state === "queued" && this.directory.isQueuedOffline(body.messageId)
+          ? ("queued-offline" as ChannelDeliveryState)
+          : body.state;
+
+      if ((normalizedState as string) === "queued-offline") {
+        const existing = this.channelStore.getConversation(body.conversationId);
+        const lastAck = existing?.acknowledgements.filter((a) => a.messageId === body.messageId).at(-1);
+        if ((lastAck?.state as string | undefined) === "queued-offline") {
+          res.status(201).json(lastAck);
+          return;
+        }
+      }
+
       const ack = this.channelStore.addAck({
         ...body,
+        state: normalizedState,
         timestamp: body.timestamp ?? Date.now(),
       });
 
@@ -480,16 +1079,8 @@ export class RegistryServer {
     // WebSocket server on /ws path
     const wss = new WebSocketServer({ server: this.httpServer, path: "/ws",
       verifyClient: ({req}: {req: import("node:http").IncomingMessage}) => permitsRegistryRequest(req) });
+    wss.on("error", () => {});
 
-    // WebSocket keepalive: ping every 15s, terminate if no pong within 15s.
-    // Worst-case zombie window is ~30s (one missed cycle + the next), versus
-    // ~50s with the previous 25s interval.
-    //
-    // When we terminate a zombie, we also evict its entry from agentWsMap so
-    // targeted delivery doesn't silently write into a dead socket while waiting
-    // for the natural `close` event to fire. Without this, every agentWsMap
-    // lookup between terminate() and the close handler would race with a
-    // half-open socket whose readyState may still report OPEN.
     const wsPingInterval = setInterval(() => {
       for (const client of wss.clients) {
         if ((client as any)._isAlive === false) {
@@ -558,17 +1149,21 @@ export class RegistryServer {
             }
 
             identifiedAgentId = msg.agentId;
-            // Stamp the agentId on the WS itself so the keepalive interval
-            // (which iterates wss.clients, not agentWsMap) can evict the
-            // routing entry in O(1) when a zombie is terminated.
             (ws as any)._identifiedAgentId = msg.agentId;
             this.agentWsMap.set(msg.agentId, ws);
             console.error(`[Registry WS] Agent identified: ${msg.agentId}`);
 
-            // Exact agent IDs supersede earlier connections above. Distinct session IDs
-            // must coexist even when their project and provider match.
-
             ws.send(JSON.stringify({ type: "identified", agentId: msg.agentId }));
+
+            const entry = this.store.get(msg.agentId);
+            this.deliverOfflineQueueForSession({
+              agentId: msg.agentId,
+              provider: entry?.sessionContext?.provider,
+              sessionId: entry?.sessionContext?.sessionId,
+              cwd: entry?.projectPath,
+              identity: entry?.identity,
+              trigger: "ws.identify",
+            });
             return;
           }
 
@@ -596,12 +1191,8 @@ export class RegistryServer {
             this.agentWsMap.delete(identifiedAgentId);
             const entry = this.store.get(identifiedAgentId);
             if (entry?.entryType === "client") {
-              // Client sessions are bound to their CLI process. Remove immediately on WS drop
-              // so the dashboard and list_agents never show a zombie entry when the CLI dies.
               this.store.deregister(identifiedAgentId);
             } else {
-              // Agents may still serve HTTP after losing their WS — just mark unhealthy so the
-              // dashboard reflects the disconnect without waiting 2 minutes for the health check.
               this.store.markUnhealthy(identifiedAgentId);
             }
             console.error(`[Registry WS] Disconnected: ${identifiedAgentId}`);
@@ -647,37 +1238,30 @@ export class RegistryServer {
       this.store.healthCheck();
     }, HEALTH_CHECK_INTERVAL_MS);
 
-    // Ack sweeper: every minute, mark as `failed` any message that requested a
-    // response, has passed its expiresAt deadline, and never reached a terminal
-    // ack. This unblocks senders waiting on the conversation state machine and
-    // gives the dashboard a definitive end-state instead of a "pending forever".
     this.ackSweepTimer = setInterval(() => this.sweepExpiredAcks(), ACK_SWEEP_INTERVAL_MS);
 
-    // Conversation cleanup: hourly, delete conversations whose last activity is
-    // older than the retention window. Bounds SQLite growth on long-running
-    // registries without affecting any active conversation.
     this.conversationCleanupTimer = setInterval(
       () => this.sweepStaleConversations(),
       CONVERSATION_CLEANUP_INTERVAL_MS,
     );
 
-    // Terminal sweep: every few minutes, delete answered/failed threads older
-    // than the short terminal-retention window so resolved traffic can't
-    // saturate inboxes or slow the per-call conversation scan.
     this.terminalSweepTimer = setInterval(
       () => this.sweepTerminalConversations(),
       TERMINAL_SWEEP_INTERVAL_MS,
     );
 
+    // Always on: batched progress notes are due even where the usage-limit resumer is off.
+    const resumer = this.claudeResumer;
+    this.claudeResumeTimer = setInterval(() => {
+      (resumer ? resumer.tick() : Promise.resolve())
+        .then(() => this.flushHeldClaude())
+        .catch((err: unknown) => console.error("[Registry] Claude resume check failed:", err instanceof Error ? err.message : err));
+    }, CLAUDE_RESUME_INTERVAL_MS);
+
     console.error(`[Registry] Listening on http://localhost:${this.port}`);
     console.error(`[Registry] Dashboard: http://localhost:${this.port}/dashboard`);
   }
 
-  /** Send a payload directly to the WS mapped for `agentId`. Returns false and
-   *  evicts the entry from `agentWsMap` if the socket is missing, not OPEN, or
-   *  the synchronous send throws. The keepalive interval still catches zombies
-   *  whose readyState wrongly reports OPEN within ~30 s, but this helper covers
-   *  the cases visible at send time without waiting for the next ping cycle. */
   private sendToAgent(agentId: string, payload: unknown): boolean {
     const ws = this.agentWsMap.get(agentId);
     if (!ws) return false;
@@ -702,9 +1286,58 @@ export class RegistryServer {
       if (removed > 0) {
         console.error(`[Registry] Cleanup removed ${removed} stale conversation(s) older than ${CONVERSATION_RETENTION_MS / (24 * 60 * 60_000)} day(s)`);
       }
+      const forgotten = this.directory.prune(cutoff, Date.now() - SESSIONLESS_CLIENT_RETENTION_MS);
+      if (forgotten > 0) console.error(`[Registry] Cleanup forgot ${forgotten} chat(s) not seen for ${CONVERSATION_RETENTION_MS / (24 * 60 * 60_000)} day(s)`);
     } catch (err: unknown) {
       console.error("[Registry] Conversation cleanup failed:", err instanceof Error ? err.message : err);
     }
+  }
+
+  /** Flags only the registry sets, whatever the sender put there: `userRemoteCommand` when the
+   *  user's tracker chat (codex-policy trackerThread) relays the user's own command, and
+   *  `claudeQuotaResume` on this process's own continue-after-the-limit posts. */
+  private registryMeta(body: Partial<ChannelMessage>, internal: boolean): Record<string, unknown> | undefined {
+    const { userRemoteCommand: _claimed, claudeQuotaResume, ...meta } = body.meta ?? {};
+    if (internal && claudeQuotaResume === true) meta.claudeQuotaResume = true;
+    // `oab order`: only this process posts it, after the user clicked Gửi in the macOS dialog.
+    if (internal && meta.userCommandSource === "console") meta.userRemoteCommand = true;
+    else delete meta.userCommandSource;
+    const session = body.fromAgentId ? this.store.get(body.fromAgentId)?.sessionContext : undefined;
+    if (session?.provider === "codex" && REMOTE_COMMAND.test((body.content ?? "").normalize("NFC"))) {
+      let tracker: string | null | undefined;
+      try {
+        tracker = loadCodexPolicy(this.options.codexPolicyPath).trackerThread;
+      } catch {
+        tracker = undefined;
+      }
+      if (tracker && session.sessionId.toLowerCase() === tracker) meta.userRemoteCommand = true;
+    }
+    return Object.keys(meta).length > 0 || body.meta ? meta : undefined;
+  }
+
+  /** "tiếp tục" to the exact chat the usage limit stopped: straight in when it is live, otherwise
+   *  queued for it with a guarded wake (the same path as any message to an offline chat). */
+  private async sendClaudeResume(stop: ClaudeLimitStop): Promise<boolean> {
+    const live = this.store.findBySession("claude", stop.sessionId);
+    const toAgentId = live?.agentId ?? buildDiscoveredClientAgentId("claude-code", stop.cwd, "global", stop.sessionId);
+    const address = this.httpServer?.address();
+    const port = address && typeof address === "object" ? address.port : this.port;
+    const res = await fetch(`http://localhost:${port}/channel/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-oab-internal": this.internalKey },
+      body: JSON.stringify({
+        fromAgentId: "claude-quota-resume",
+        fromAgentName: "Claude quota watcher",
+        toAgentId,
+        kind: "chat",
+        content: CLAUDE_RESUME_TEXT,
+        expectsResponse: false,
+        requiresAck: false,
+        meta: { claudeQuotaResume: true, targetProvider: "claude", targetSessionId: stop.sessionId, targetProject: stop.cwd, wakeIfOffline: true },
+      }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    return res.ok;
   }
 
   private sweepTerminalConversations(): void {
@@ -758,15 +1391,23 @@ export class RegistryServer {
     if (this.terminalSweepTimer) {
       clearInterval(this.terminalSweepTimer);
     }
+    if (this.claudeResumeTimer) {
+      clearInterval(this.claudeResumeTimer);
+    }
 
-    // Close all WS clients
     for (const ws of this.wsClients) {
       ws.terminate();
     }
     this.wsClients.clear();
 
-    await new Promise<void>((resolve, reject) => {
-      this.httpServer?.close((err) => (err ? reject(err) : resolve()));
-    });
+    this.directory.close();
+    this.control?.close();
+    this.control = null;
+
+    if (this.httpServer?.listening) {
+      await new Promise<void>((resolve, reject) => {
+        this.httpServer?.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   }
 }

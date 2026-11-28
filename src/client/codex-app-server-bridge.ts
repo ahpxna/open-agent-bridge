@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { CodexAppServerClient, type InjectionContext } from "./codex-app-server-client.js";
 import { ChannelTransport } from "./channel-transport.js";
-import { ChannelClientRuntime } from "./channel-client-runtime.js";
+import { ChannelClientRuntime, TRACKER_THREAD, quietNotice, trackerImmediate } from "./channel-client-runtime.js";
 import { BoundedIdSet } from "./bounded-id-set.js";
 import { RegistryClient } from "./registry-client.js";
 import { buildInjectionPrompt } from "./injection-prompt.js";
@@ -560,6 +560,9 @@ export class CodexAppServerBridge extends EventEmitter {
   // ── Message injection ───────────────────────────────────────────────────────
 
   private enqueueOrInject(message: ChannelMessage): void {
+    if(this.client.currentThreadId===TRACKER_THREAD&&!trackerImmediate(message))return;
+    // A quiet bridge notice needs no action: it stays in the inbox and never starts a Codex turn.
+    if(quietNotice(message))return;
     if (this.pendingQueue.some((item) => item.message.messageId === message.messageId)) {
       console.error(`[Bridge] Skipping already-queued ${message.messageId}`);
       return;

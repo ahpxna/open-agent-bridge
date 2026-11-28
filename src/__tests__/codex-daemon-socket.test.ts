@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
-import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon } from "../client/codex-daemon-socket.js";
+import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon, isCodexExecCommand } from "../client/codex-daemon-socket.js";
 
 // A fake app-server daemon on a socket we own — never the user's real one.
 const T0 = Date.UTC(2026, 9, 15, 21, 0, 0);
@@ -194,5 +194,19 @@ describe("codexDaemonSocketPath", () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("isCodexExecCommand", () => {
+  it("recognizes headless codex exec runs, including flags before exec and paths with spaces", () => {
+    expect(isCodexExecCommand("codex exec -m gpt-6-astra -c model_reasoning_effort=high -s workspace-write do it")).toBe(true);
+    expect(isCodexExecCommand("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c x=1 exec resume abc go")).toBe(true);
+    expect(isCodexExecCommand("/Users/me/Library/Application Support/bin/codex e --json go")).toBe(true);
+  });
+  it("leaves interactive Codex, its app server and other programs alone", () => {
+    expect(isCodexExecCommand("codex")).toBe(false);
+    expect(isCodexExecCommand("codex app-server --listen unix")).toBe(false);
+    expect(isCodexExecCommand("codex -m o3 explain exec")).toBe(false);
+    expect(isCodexExecCommand("/opt/homebrew/bin/node /x/codex-cli/index.js exec")).toBe(false);
   });
 });

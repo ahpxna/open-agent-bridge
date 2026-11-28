@@ -14,6 +14,18 @@ import { collectPendingForClient } from "../../client/antigravity-pending.js";
 import { AntigravityLsBridgeService } from "../../client/antigravity-ls-bridge-service.js";
 import { lsTargetFromEnv, readAgyConversation, writeAgyConversation } from "../../client/antigravity-ls-client.js";
 import { RegistryClient } from "../../client/registry-client.js";
+import {
+  AGY_GROUP_TITLE,
+  AGY_HOOK_PROCEED,
+  agyBlocked,
+  agyStatePath,
+  fetchAgyUsage,
+  findAgyBinary,
+  recordAgyEdit,
+  runAntigravity,
+} from "../../gemini-web/antigravity-run.js";
+import { AGY_WORKER_ID, AntigravityWorker } from "../../gemini-web/antigravity-worker.js";
+import { ChannelTransport } from "../../client/channel-transport.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -97,9 +109,19 @@ async function resolveClientId(
     );
     if (match) return match.agentId;
   }
-  const session = await registry.findClientSession({ project });
-  return session?.agentId;
+  // Another agent (a Claude chat, say) may share the project: only agy sessions are ours.
+  const project_ = project.toLowerCase();
+  const agy = (await registry.listAgents()).find(
+    (a) =>
+      a.entryType === "client" &&
+      /antigravity|^agy$/i.test(a.clientInfo?.clientName ?? "") &&
+      (a.projectPath.toLowerCase().includes(project_) || a.projectName.toLowerCase().includes(project_)),
+  );
+  return agy?.agentId;
 }
+
+/** A headless `oab antigravity run` is one bounded job: no attach, no channel turns. */
+const headlessRun = () => process.env.OAB_AGY_RUN === "1";
 
 export function registerAntigravityCommand(program: Command): void {
   const antigravity = program
@@ -119,10 +141,12 @@ export function registerAntigravityCommand(program: Command): void {
         console.error(chalk.red("✗") + ` plugin not found at ${pluginDir}`);
         process.exit(1);
       }
+      const agy = findAgyBinary();
       try {
-        execFileSync("agy", ["plugin", "install", pluginDir], { stdio: "inherit" });
+        if (!agy) throw new Error("agy not found");
+        execFileSync(agy, ["plugin", "install", pluginDir], { stdio: "inherit" });
       } catch {
-        console.error(chalk.red("✗") + " `agy plugin install` failed — is agy ≥ 1.3 on PATH?");
+        console.error(chalk.red("✗") + " `agy plugin install` failed — is agy ≥ 1.3 installed (PATH, OAB_AGY_BINARY, or the Gemini app)?");
         process.exit(1);
       }
       // Where the sidecar lived before plugins carried it; agy no longer loads it.
@@ -151,6 +175,10 @@ export function registerAntigravityCommand(program: Command): void {
     .option("--identity <id>", "Channel namespace to resolve the session for (default: global)")
     .action(async (options) => {
       const payload = parseHookPayload(await readStdin());
+      if (headlessRun()) {
+        emitHookOutput({});
+        return;
+      }
       recordAgyConversation(payload);
       // Plugin hooks run in the plugin's directory, not the workspace.
       const project: string = options.project ?? payload.workspacePaths?.[0] ?? process.cwd();
@@ -191,6 +219,10 @@ export function registerAntigravityCommand(program: Command): void {
     .option("--identity <id>", "Channel namespace to resolve the session for (default: global)")
     .action(async (options) => {
       const payload = parseHookPayload(await readStdin());
+      if (headlessRun()) {
+        emitHookOutput({});
+        return;
+      }
       const attached = recordAgyConversation(payload);
       const project: string = options.project ?? payload.workspacePaths?.[0] ?? process.cwd();
       let pending = 0;
@@ -202,6 +234,117 @@ export function registerAntigravityCommand(program: Command): void {
         console.error("[antigravity hook-session-start]", err instanceof Error ? err.message : err);
       }
       emitHookOutput(buildSessionStartHookOutput(pending, { attached }));
+    });
+
+  // ── antigravity run — one bounded headless agy job, like `oab codex run` ───────
+  antigravity
+    .command("run")
+    .description(
+      "Run one headless Antigravity job (no app window): [--model M|flash|flash-low|sonnet|opus|gpt] [--effort E] " +
+        "[--mode plan|accept-edits] [--conversation ID] [--timeout S] [--skip-permissions] [--oab-force] -- <prompt>. " +
+        "Plan mode, the default, is read-only. " +
+        "Refuses when the model group's quota is low, gives agy its Claude contact (and a progress file when it edits), " +
+        "ledgers its edits, and on an early stop prints a takeover note (a quota stop is recorded account-wide)",
+    )
+    .argument("[args...]", "options and prompt")
+    .allowUnknownOption(true)
+    .helpOption(false)
+    .action(async (args: string[]) => {
+      process.exit(await runAntigravity(args ?? []));
+    });
+
+  // ── antigravity usage — quota per model group (local command: no model turn) ──
+  antigravity
+    .command("usage")
+    .description("Show Antigravity's quota per model group (no model turn) and refresh the cache the live worker status reads")
+    .option("--json", "Print the raw reading")
+    .action(async (options) => {
+      const agy = findAgyBinary();
+      if (!agy) {
+        console.error(chalk.red("✗") + " agy not found (set OAB_AGY_BINARY, or install the Gemini or Antigravity app)");
+        process.exit(127);
+      }
+      const usage = await fetchAgyUsage(agy, dirname(agyStatePath()));
+      if (!usage) {
+        console.error(chalk.red("✗") + " could not read `agy -p /usage`");
+        process.exit(1);
+      }
+      if (options.json) {
+        console.log(JSON.stringify(usage, null, 2));
+        return;
+      }
+      for (const g of usage.groups) {
+        const buckets = g.buckets
+          .map((b) => `${b.window === "5h" ? "5-hour" : "weekly"} ${Math.round(b.remaining * 100)}% left (resets ${new Date(b.resetAt).toLocaleString()})`)
+          .join(" · ");
+        const blocked = agyBlocked(usage, g.group);
+        console.log(`${AGY_GROUP_TITLE[g.group]}: ${buckets} — ${blocked ? chalk.yellow(`runs refused: ${blocked.reason}`) : chalk.green("OK to start")}`);
+      }
+    });
+
+  // ── antigravity hook-pre-tool — edit ledger for agy's file edits ─────────────
+  antigravity
+    .command("hook-pre-tool")
+    .description("PreToolUse hook: snapshot the files an agy edit tool changes into the edit ledger (never blocks the tool)")
+    .action(async () => {
+      try {
+        const id = recordAgyEdit(await readStdin());
+        if (id) console.error(`[antigravity] edit ledger ${id}`);
+      } catch (err) {
+        console.error("[antigravity hook-pre-tool]", err instanceof Error ? err.message : err);
+      }
+      emitHookOutput(AGY_HOOK_PROCEED); // `{}` would deny the tool
+    });
+
+  // ── antigravity serve — Antigravity as a peer that takes tasks ───────────────
+  antigravity
+    .command("serve")
+    .description(
+      "Register the Antigravity worker: any local agent (Claude, Codex, the Gemini relay) can hand it a task with " +
+        "message_client_session; each task runs in headless agy (read-only unless the task says mode: accept-edits) and the answer comes back as the reply",
+    )
+    .option("--registry-url <url>", "Registry URL", "http://localhost:4999")
+    .option("--identity <id>", "Channel namespace", "global")
+    .option("--project <path>", "Folder the worker registers under (tasks run in the sender's folder)", join(homedir(), "AgentBridge"))
+    .option("--agent-id <id>", "Registry id of the worker", AGY_WORKER_ID)
+    .option("--poll-interval-ms <n>", "Polling interval in ms", "1500")
+    .option("--timeout <s>", "Longest run per task in seconds", "1800")
+    .option("--once", "Run one poll, wait for the queued tasks, and exit")
+    .action(async (options) => {
+      const worker = new AntigravityWorker({
+        registryUrl: options.registryUrl,
+        identity: options.identity,
+        projectPath: resolve(options.project),
+        agentId: options.agentId,
+        timeoutS: Number(options.timeout),
+      });
+      const transport = new ChannelTransport({ registryUrl: options.registryUrl });
+      const stop = () => {
+        void transport.deregisterClient(worker.agentId).catch(() => {}).finally(() => process.exit(0));
+      };
+      process.on("SIGTERM", stop);
+      process.on("SIGINT", stop);
+      if (options.once) {
+        await worker.tick();
+        await worker.idle();
+        return;
+      }
+      console.error(chalk.green("✓") + ` Antigravity worker ${worker.agentId} running (identity ${options.identity}). Ctrl-C to stop.`);
+      let usageAt = 0;
+      for (;;) {
+        // The quota reading is a local agy command (no model turn); the live worker status shows it.
+        const agy = Date.now() - usageAt >= 600_000 ? findAgyBinary() : null;
+        if (agy) {
+          usageAt = Date.now();
+          void fetchAgyUsage(agy, dirname(agyStatePath())).catch(() => null);
+        }
+        try {
+          await worker.tick();
+        } catch (err) {
+          console.error("[antigravity serve]", err instanceof Error ? err.message : err);
+        }
+        await new Promise((r) => setTimeout(r, Number(options.pollIntervalMs)));
+      }
     });
 
   // ── antigravity ls-push ──────────────────────────────────────────────────────

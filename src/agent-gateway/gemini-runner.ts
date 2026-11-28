@@ -3,6 +3,7 @@ import {realpathSync} from 'node:fs';
 import {GeminiWebStore} from '../gemini-web/store.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {AgentError, type AgentRunner} from './gateway.js';
+import {eventContext} from '../shared/events.js';
 
 export interface GeminiChat {title: string; folder: string; identity?: string;}
 interface PollOptions {pollMs?: number; now?: () => number; wait?: (ms: number) => Promise<void>;}
@@ -24,21 +25,34 @@ export function geminiRunner(statePath: string, chat?: GeminiChat, options: Poll
       if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new AgentError('Invalid Gemini timeout', 400, 'invalid_request');
       const content = [system?.trim(), prompt].filter(Boolean).join('\n\n');
       if (!content.trim() || content.length > 256_000) throw new AgentError('Gemini requires 1–256000 characters', 400, 'invalid_request');
-      const started = now(), deadline = started + timeoutMs;
+      const started = now();
+      let deadline = started + timeoutMs, previousState = 'queued';
+      const observed = new Set<string>();
       id = 'argon-' + randomUUID().replaceAll('-', '');
       store.enqueue({messageId: id, conversationId: 'gateway-' + id, fromAgentId: 'agent-gateway', toAgentId: 'gemini-web-argon',
         identity, kind: 'task_request', content, createdAt: started, expiresAt: deadline, requiresAck: false, expectsResponse: false,
-        meta: {workflow: 'gateway-answer', nativeRoute: route, responseFormat: json ? 'json' : 'text'}});
+        meta: {...eventContext(), workflow: 'gateway-answer', nativeRoute: route, responseFormat: json ? 'json' : 'text'}});
       for (;;) {
         const job = store.get(id);
         if (!job) throw unavailable();
         if (job.state === 'completed' && job.result) return {text: job.result, model: 'gemini', inputTokens: Math.ceil(content.length / 4), outputTokens: Math.ceil(job.result.length / 4)};
         if (now() >= deadline) {
-          store.endAnswer(id);
-          throw new AgentError('Gemini did not answer in time', 504, 'timeout');
+          store.endAnswer(id, 'Gateway answer inactivity deadline exceeded; inspect the existing Task before retrying');
+          throw new AgentError('Gemini made no observable progress before its inactivity deadline; inspect its existing Task before retrying', 504, 'gemini_stalled');
         }
         if (job.state === 'blocked') throw new AgentError('Gemini could not complete the answer', quota.test(job.detail ?? '') ? 429 : 503, quota.test(job.detail ?? '') ? 'rate_limit' : 'gemini_unavailable');
         if (job.state === 'cancelled' || !store.nativeDriverActive() || native.accountUnavailable(route.account, identity)) throw unavailable();
+        const oversight = store.oversight(id);
+        let progressed = job.state !== previousState;
+        previousState = job.state;
+        for (const line of [...oversight.lines, ...oversight.notes]) {
+          const value = line.trim();
+          if (value && !observed.has(value)) { observed.add(value); progressed = true; }
+        }
+        if (progressed) {
+          deadline = now() + timeoutMs;
+          if (!store.renewGatewayAnswer(id, deadline)) throw new AgentError('Gemini answer lease expired; inspect its existing Task before retrying', 504, 'gemini_stalled');
+        }
         await wait(Math.min(options.pollMs ?? 250, deadline - now()));
       }
     } catch (error) {

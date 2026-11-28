@@ -51,19 +51,28 @@ async function serve(gemini?: AgentRunner, timeoutMs = 1000) {
 }
 const body = (r: any) => JSON.parse(r.content[0].text);
 
-it('answers through the worker MCP, cites URLs, advertises gemini and creates no plan/change/outbox', async () => {
+it('finishes a progressing worker MCP answer beyond four hours with the same capability and no plan/change/outbox', async () => {
   const f = fixture(), server = createGeminiWorkerServer(f.path), client = new Client({name: 'synthetic', version: '1'});
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a); await client.connect(b);
   cleanup.push(async () => { await client.close(); await server.close(); });
-  let receipt: unknown;
+  let receipt: unknown, auth: {jobId:string;capability:string}, token: string | null | undefined, ticks = 0;
   const g = await serve(f.runner(async () => {
-    const grant = f.deliver(), auth = {jobId: grant.jobId, capability: grant.capability};
-    const context = body(await client.callTool({name: 'argon_worker_context', arguments: auth}));
-    expect(context).toMatchObject({workflow: 'gateway-answer', request: 'Synthetic private prompt', paths: [], files: []});
-    expect(grant.prompt).not.toContain('Synthetic private prompt');
+    if (!ticks++) {
+      const grant = f.deliver(); auth = {jobId: grant.jobId, capability: grant.capability}; token = f.latest().token;
+      const context = body(await client.callTool({name: 'argon_worker_context', arguments: auth}));
+      expect(context).toMatchObject({workflow: 'gateway-answer', request: 'Synthetic private prompt', paths: [], files: []});
+      expect(grant.prompt).not.toContain('Synthetic private prompt');
+      return;
+    }
+    f.advance(900_000);
+    expect(f.latest().token).toBe(token);
+    expect(f.latest().state).toBe('submitted');
+    f.s.recordOversight(auth.jobId, {lines: [`Synthetic progress ${ticks}`], running: true, writesFolder: false});
+    if (ticks <= 18) return;
+    expect(body(await client.callTool({name: 'argon_worker_context', arguments: auth}))).toMatchObject({workflow: 'gateway-answer'});
     receipt = body(await client.callTool({name: 'argon_worker_complete', arguments: {...auth, summary: 'Synthetic answer', sources: ['https://example.com/source']}}));
-  }));
+  }), 960_000);
   const response = await g.post(), answer = await response.json() as any;
   expect(response.status).toBe(200);
   expect(answer.model).toBe('gemini');

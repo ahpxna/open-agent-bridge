@@ -35,9 +35,16 @@ it('holds an uncertain creation after restart instead of creating another chat',
  const x=setup(),s=x.sender();let attempts=0;x.api.create=async()=>{attempts++;throw Error('response lost');};
  await expect(x.open().route(s,'a')).rejects.toThrow('response lost');await expect(x.open().route(s,'a')).rejects.toThrow('unresolved');expect(attempts).toBe(1);
 });
-it('does not replace a deleted or mismatched imported target',async()=>{
+it('holds a broken imported target until an explicit fresh pairing repairs it in the same folder',async()=>{
  const x=setup(),s=x.sender();x.imports.push({source_path:sourcePath(s.sessionContext!,'/project'),imported_thread_id:randomUUID(),imported_at:1});
  await expect(x.open().route(s,'a')).rejects.toThrow('not found');expect(x.creates()).toBe(0);
+ const old=x.imports[0].imported_thread_id,router=x.open();
+ await expect(router.pair(s,{fresh:true,reason:''})).rejects.toThrow('reason');
+ const paired=await router.pair(s,{fresh:true,reason:'broken context window'});
+ expect(paired).toMatchObject({cwd:'/project',state:'bound',origin:'created'});expect(paired.thread_id).not.toBe(old);
+ expect(router.partner(s)?.threadId).toBe(paired.thread_id);
+ expect(await x.open().route(s,'repaired')).toBe(paired.thread_id);expect(x.creates()).toBe(1);
+ expect(x.imports[0].imported_thread_id).toBe(old);
 });
 it('refuses missing source identity and a conversation collision',async()=>{
  const x=setup(),router=x.open();await expect(router.route({...x.sender(),sessionContext:undefined},'x')).rejects.toThrow('exact source');

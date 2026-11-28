@@ -173,15 +173,14 @@ export class ConversationService {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < timeoutMs) {
-      const snapshot = this.getSnapshot(conversationId);
-      const state = snapshot?.conversation.lastAckState;
+      const state = this.runtime.getMessageAckState(conversationId, messageId);
       if (state && states.includes(state)) {
         return state;
       }
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
 
-    return this.getSnapshot(conversationId)?.conversation.lastAckState;
+    return this.runtime.getMessageAckState(conversationId, messageId);
   }
 
   private requireSnapshot(conversationId: string): ConversationSnapshot {

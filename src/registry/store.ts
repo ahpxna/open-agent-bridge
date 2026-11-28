@@ -23,7 +23,19 @@ export class AgentStore {
         (existing.entryType ?? "agent") === "agent" &&
         existing.projectPath === registration.projectPath;
 
-      if (sameProjectAgent) {
+      const sameClientSession =
+        registration.entryType === "client" &&
+        existing.entryType === "client" &&
+        (registration.identity ?? "global") === (existing.identity ?? "global") &&
+        Boolean(
+          registration.sessionContext?.sessionId &&
+            existing.sessionContext?.sessionId &&
+            registration.sessionContext.provider === existing.sessionContext.provider &&
+            registration.sessionContext.sessionId === existing.sessionContext.sessionId &&
+            (registration.clientInfo?.clientVersion ?? "") === (existing.clientInfo?.clientVersion ?? ""),
+        );
+
+      if (sameProjectAgent || sameClientSession) {
         toRemove.push(existingId);
       }
     }
@@ -77,6 +89,20 @@ export class AgentStore {
 
   get(agentId: string): RegistryEntry | undefined {
     return this.agents.get(agentId);
+  }
+
+  findBySession(provider: "claude" | "codex", sessionId: string, identity = "global"): RegistryEntry | undefined {
+    for (const entry of this.agents.values()) {
+      if (
+        entry.entryType === "client" &&
+        (entry.identity ?? "global") === identity &&
+        entry.sessionContext?.provider === provider &&
+        entry.sessionContext?.sessionId === sessionId
+      ) {
+        return entry;
+      }
+    }
+    return undefined;
   }
 
   list(filter?: AgentListFilter): RegistryEntry[] {

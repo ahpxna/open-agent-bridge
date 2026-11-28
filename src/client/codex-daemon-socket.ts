@@ -14,6 +14,7 @@
  * to `idle` and take the next turn, the same queueing Claude Code applies.
  */
 
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +46,8 @@ export interface CodexDaemonOptions {
   discoveryTimeoutMs?: number;
   /** When this adapter process started (ms epoch). Default: from process.uptime(). */
   startedAt?: number;
+  /** Journaled callers must not retry when turn/start may already have been accepted. */
+  rejectAmbiguous?: boolean;
 }
 
 /**
@@ -59,6 +62,43 @@ export function codexSupportsDaemon(versionOutput: string | null | undefined): b
   return major * 1e6 + minor * 1e3 + patch >= 162_000;
 }
 
+const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image", "--enable", "--disable", "--add-dir", "--local-provider"]);
+
+/** True for the command line of a headless `codex exec` run (`[path/]codex [flags] exec …`). */
+export function isCodexExecCommand(command: string): boolean {
+  // The binary path may contain spaces; its last segment is `codex`.
+  const rest = /(?:^|\/)codex(?=\s|$)(.*)$/s.exec(command.trim())?.[1] ?? null;
+  if (rest === null) return false;
+  const words = rest.trim().split(/\s+/);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w.startsWith("-")) {
+      if (CODEX_VALUE_FLAGS.has(w)) i++;
+      continue;
+    }
+    return w === "exec" || w === "e";
+  }
+  return false;
+}
+
+let headlessParent: boolean | undefined;
+/**
+ * True when this adapter runs under a headless `codex exec` (an `oab codex run` or a bridge
+ * wakeup). Such a run has no live session to push a reply into: it must receive the reply
+ * inside the tool call that asked, even while a Codex app daemon is running for other chats.
+ */
+export function codexHeadlessParent(ppid: number = process.ppid): boolean {
+  if (headlessParent !== undefined && ppid === process.ppid) return headlessParent;
+  let result = false;
+  try {
+    result = isCodexExecCommand(execFileSync("ps", ["-ww", "-o", "command=", "-p", String(ppid)], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }));
+  } catch {
+    // ps unavailable or the parent is gone: treat as interactive.
+  }
+  if (ppid === process.ppid) headlessParent = result;
+  return result;
+}
+
 /** The daemon's control socket, or null when no Codex daemon is running. */
 export function codexDaemonSocketPath(env: NodeJS.ProcessEnv = process.env): string | null {
   const home = env.CODEX_HOME ?? join(homedir(), ".codex");
@@ -71,13 +111,14 @@ export function codexDaemonSocketPath(env: NodeJS.ProcessEnv = process.env): str
  * `true` once the daemon accepted the turn; `false` when there is no daemon,
  * no loaded thread for the project, a newer session owns the project, the
  * thread stayed busy past `idleWaitMs`, or anything failed — so the caller can
- * leave the message pending and retry later. Never throws.
+ * leave the message pending and retry later. With rejectAmbiguous, a lost
+ * turn/start acknowledgement rejects instead, so journaled callers retain it.
  */
 export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptions): Promise<boolean> {
   const socketPath = options.socketPath === undefined ? codexDaemonSocketPath() : options.socketPath;
   if (!socketPath) return Promise.resolve(false);
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws+unix://${socketPath}:/`);
     const pending = new Map<number, (msg: RpcMessage) => void>();
     /** Latest status per thread, including changes that land mid-discovery. */
@@ -87,13 +128,14 @@ export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptio
     let started = false;
     let settled = false;
 
-    const done = (ok: boolean) => {
+    const done = (ok: boolean, refused = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(discoveryTimer);
       ws.close();
-      resolve(ok);
+      if (!ok && started && !refused && options.rejectAmbiguous) reject(Error('Codex daemon turn/start acceptance is uncertain; retained for inspection, do not resend'));
+      else resolve(ok);
     };
     // ponytail: one flat budget covers connect + waiting for idle; a thread busy
     // longer than this stays pending for the next registry sync instead of
@@ -114,7 +156,7 @@ export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptio
       if (started || !threadId) return;
       started = true;
       const res = await call("turn/start", { threadId, input: [{ type: "text", text: content }] });
-      done(!res.error);
+      done(!res.error, !!res.error);
     };
 
     ws.on("message", (raw) => {

@@ -31,8 +31,11 @@ When the Gemini Argon Worker Local MCP is connected, call
 `argon_job(action=handoff, id, token=<private controller lease>)` after claiming.
 Send its returned `prompt` with the job-scoped `capability` into the verified chat;
 NEVER send the private controller lease. Keep both delivery checkpoints above.
-Gemini calls `argon_worker_context`, then returns its proposal directly with
-`argon_worker_complete`. Follow queue status; do not scrape the rendered answer
+Gemini calls `argon_worker_context` (paged under the app's 32 KB tool-result cut;
+it follows `next.cursor`), then returns its proposal directly with
+`argon_worker_complete` (whole `files`, or exact-text `edits` for large files). A
+block can carry Gemini's unsubmitted work in `details`; read it with
+`argon_job(action="result", id)`. Follow queue status; do not scrape the rendered answer
 or call complete a second time. If no MCP is connected, retain the existing
 UI result path. MCP does not wake a chat or attest its stable native ID.
 

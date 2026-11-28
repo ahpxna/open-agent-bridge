@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { WebSocket } from 'ws';
@@ -8,6 +8,21 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentRegistration } from '../types/messages.js';
 import { codexDaemonSocketPath } from '../client/codex-daemon-socket.js';
+import { findRollout, firstLine } from './codex-handoff.js';
+import { codexCliHome, codexDesktopHome } from './codex-quota.js';
+
+/** A Codex CLI twin chat (headless `oab codex run`) lives in its own home, which the desktop
+ * app-server cannot load ("thread not loaded"); its persisted session record names its id and folder. */
+export function cliThreadMeta(thread:string):{id:string;cwd:string}|undefined{
+  // A thread's id and folder never change: found once, it is not looked up on every tick again.
+  const known=cliMetaCache.get(thread);if(known)return known;
+  if(findRollout(thread,codexDesktopHome()))return undefined;
+  const path=findRollout(thread,codexCliHome());if(!path)return undefined;
+  try{const meta=JSON.parse(firstLine(path))?.payload;
+    if(typeof meta?.id!=='string'||typeof meta?.cwd!=='string')return undefined;
+    const hit={id:meta.id as string,cwd:meta.cwd as string};cliMetaCache.set(thread,hit);return hit;}catch{return undefined;}
+}
+const cliMetaCache=new Map<string,{id:string;cwd:string}>();
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export interface SessionContext { provider: 'claude' | 'codex'; sessionId: string; transcriptPath?: string; title?: string; }
@@ -30,11 +45,30 @@ export function sessionContext(env: NodeJS.ProcessEnv = process.env, provider?: 
   return undefined;
 }
 export interface ImportRecord { source_path: string; imported_thread_id: string; imported_at: number; title?: string; }
-export function readImports(path = join(process.env.CODEX_HOME ?? join(homedir(),'.codex'),'external_agent_session_imports.json')): ImportRecord[] {
-  if (!existsSync(path)) return [];
-  const data = JSON.parse(readFileSync(path,'utf8'));
-  if (!Array.isArray(data.records)) throw Error('Unrecognized Codex import history; routing held');
-  return data.records.filter((r:ImportRecord)=>typeof r.source_path==='string'&&uuid.test(r.imported_thread_id));
+export function readImports(path?:string): ImportRecord[] {
+  const file=path??join(process.env.CODEX_HOME ?? join(homedir(),'.codex'),'external_agent_session_imports.json');
+  let records:ImportRecord[]=[];
+  if(existsSync(file)){
+    const data=JSON.parse(readFileSync(file,'utf8'));
+    if(!Array.isArray(data.records))throw Error('Unrecognized Codex import history; routing held');
+    records=data.records.filter((r:ImportRecord)=>typeof r.source_path==='string'&&uuid.test(r.imported_thread_id));
+  }
+  // Explicit bridge bindings are recorded in our DB, never written into Codex's
+  // private import file. A caller supplying an import fixture gets that file only.
+  const routes=(process.env.OAB_GEMINI_STATE??join(homedir(),'AgentBridge/runtime/gemini-web.sqlite'))+'.routes.sqlite';
+  if(!path&&existsSync(routes)){
+    const db=new DatabaseSync(routes,{readOnly:true});
+    try{
+      const cols=db.prepare('PRAGMA table_info(session_routes)').all() as {name:string}[];
+      if(cols.some(c=>c.name==='source_path')){
+        const bound=db.prepare("SELECT source_path,thread_id,title FROM session_routes WHERE state='bound' AND source_path IS NOT NULL").all() as {source_path:string;thread_id:string;title:string}[];
+        const explicit=new Set(bound.map(r=>canonical(r.source_path)));
+        records=records.filter(r=>!explicit.has(canonical(r.source_path)));
+        records.push(...bound.filter(r=>uuid.test(r.thread_id)).map(r=>({source_path:r.source_path,imported_thread_id:r.thread_id,imported_at:Date.now(),title:r.title})));
+      }
+    }finally{db.close();}
+  }
+  return records;
 }
 function canonical(path:string):string { return existsSync(path) ? realpathSync(path) : path; }
 /** Main checkout of the repository containing `dir` (via the shared git common dir). */
@@ -43,6 +77,16 @@ export function repositoryRoot(dir:string):string|undefined {
   try{
     const common=execFileSync('git',['-C',dir,'rev-parse','--path-format=absolute','--git-common-dir'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:5000}).trim();
     return basename(common)==='.git'?canonical(dirname(common)):canonical(common);
+  }catch{return undefined;}
+}
+/** The same folder in the main checkout when `dir` lies in a linked git worktree; undefined in
+ * the main checkout itself, outside git, or for a bare repository's worktrees. */
+export function worktreeOrigin(dir:string):string|undefined {
+  if(!existsSync(dir))return undefined;
+  try{
+    const [top,gitDir,common]=execFileSync('git',['-C',dir,'rev-parse','--path-format=absolute','--show-toplevel','--git-dir','--git-common-dir'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:5000}).trim().split('\n');
+    if(!top||!gitDir||!common||canonical(gitDir)===canonical(common)||basename(common)!=='.git')return undefined;
+    return join(canonical(dirname(common)),relative(canonical(top),canonical(dir)));
   }catch{return undefined;}
 }
 /** True when both folders are worktrees (or the main checkout) of one git repository.
@@ -59,6 +103,18 @@ export function sourcePath(source:SessionContext,cwd:string):string {
     return canonical(source.transcriptPath);
   }
   return join(homedir(),'.claude','projects',cwd.replace(/[^a-zA-Z0-9]/g,'-'),source.sessionId+'.jsonl');
+}
+/** Reverse lookup uses only the exact import record, never a project/title guess. */
+export function pairedClaude(sender:AgentRegistration,agents:AgentRegistration[],imports=readImports()):AgentRegistration {
+  if(sender.sessionContext?.provider!=='codex')throw Error('Exact Codex session required');
+  const paths=[...new Set(imports.filter(r=>r.imported_thread_id===sender.sessionContext!.sessionId).map(r=>canonical(r.source_path)))];
+  if(paths.length!==1)throw Error('Missing or ambiguous imported Claude counterpart; routing held');
+  const matches=agents.filter(a=>a.sessionContext?.provider==='claude'
+    &&(a.identity??'global')===(sender.identity??'global')
+    &&(canonical(a.projectPath)===canonical(sender.projectPath)||sameRepository(a.projectPath,sender.projectPath))
+    &&sourcePath(a.sessionContext,a.projectPath)===paths[0]);
+  if(matches.length!==1)throw Error('Exact imported Claude registration missing or ambiguous; routing held');
+  return matches[0];
 }
 export interface ThreadApi {
   read(id:string):Promise<{id:string;cwd:string}>;
@@ -131,9 +187,68 @@ export class SessionRouter {
     this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS session_routes(source_key TEXT PRIMARY KEY,source_id TEXT NOT NULL,cwd TEXT NOT NULL,thread_id TEXT,state TEXT NOT NULL,origin TEXT NOT NULL,title TEXT,detail TEXT);
       CREATE TABLE IF NOT EXISTS conversation_routes(conversation TEXT NOT NULL,identity TEXT NOT NULL,source_key TEXT NOT NULL,thread_id TEXT NOT NULL,PRIMARY KEY(conversation,identity));`);
+    const cols=this.db.prepare('PRAGMA table_info(session_routes)').all() as {name:string}[];
+    if(!cols.some(c=>c.name==='source_path'))this.db.exec('ALTER TABLE session_routes ADD COLUMN source_path TEXT');
   }
   close():void{this.db.close();}
   list():any[]{return this.db.prepare('SELECT * FROM session_routes').all();}
+  partner(sender:AgentRegistration):{threadId:string;cwd:string;state:string;origin:string}|null{
+    if(sender.sessionContext?.provider!=='claude')return null;
+    const path=sourcePath(sender.sessionContext,canonical(sender.projectPath));
+    const key=createHash('sha256').update(JSON.stringify([sender.identity??'global',path,sender.sessionContext.sessionId])).digest('hex');
+    const row=this.db.prepare('SELECT * FROM session_routes WHERE source_key=?').get(key) as any;
+    return row?{threadId:row.thread_id,cwd:row.cwd,state:row.state,origin:row.origin}:null;
+  }
+  /** An operator explicitly repairs this exact source chat's broken/missing/stale
+   * partner. Old chats are untouched. Reservation precedes external creation. */
+  async pair(sender:AgentRegistration,options:{thread?:string;fresh?:boolean;reason:string}):Promise<any>{
+    const source=sender.sessionContext;
+    if(source?.provider!=='claude'||!uuid.test(source.sessionId))throw Error('Exact Claude session required');
+    if(!options.reason.trim()||!!options.thread===!!options.fresh)throw Error('Choose --thread or --fresh and supply a reason');
+    const cwd=canonical(sender.projectPath),path=sourcePath(source,cwd);
+    const key=createHash('sha256').update(JSON.stringify([sender.identity??'global',path,source.sessionId])).digest('hex');
+    if(options.thread){
+      if(!uuid.test(options.thread))throw Error('Invalid Codex thread ID');
+      const thread=await this.api.read(options.thread);
+      if(thread.id!==options.thread||canonical(thread.cwd)!==cwd)throw Error('Codex chat belongs to a different folder');
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const row=this.db.prepare('SELECT * FROM session_routes WHERE source_key=?').get(key) as any;
+      if(row?.state==='pairing'||row?.state==='creating')throw Error('Partner creation is already in progress; inspect it before retrying');
+      if(options.thread&&this.list().some(r=>r.source_key!==key&&r.thread_id===options.thread))throw Error('Codex chat already paired');
+      this.db.prepare("INSERT INTO session_routes(source_key,source_id,cwd,thread_id,state,origin,title,detail,source_path) VALUES(?,?,?,NULL,'pairing','created',?,?,?) ON CONFLICT(source_key) DO UPDATE SET state='pairing',source_path=excluded.source_path,cwd=excluded.cwd,detail=excluded.detail")
+        .run(key,source.sessionId,cwd,source.title??`${sender.projectName} · Claude ${source.sessionId.slice(0,8)}`,JSON.stringify({reason:options.reason,previousThread:row?.thread_id??null}),path);
+      this.db.exec('COMMIT');
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+    try{
+      const thread=options.thread??await this.api.create(cwd);
+      if(!uuid.test(thread))throw Error('Invalid created thread ID');
+      this.db.exec('BEGIN IMMEDIATE');try{
+        if(this.list().some(r=>r.source_key!==key&&r.thread_id===thread))throw Error('Codex chat already paired');
+        const result=this.db.prepare("UPDATE session_routes SET thread_id=?,state='bound',origin=? WHERE source_key=? AND state='pairing'").run(thread,options.fresh?'created':'explicit',key);
+        if(!result.changes)throw Error('Pair changed while creating its partner');
+        this.db.prepare('UPDATE conversation_routes SET thread_id=? WHERE source_key=?').run(thread,key);
+        this.db.exec('COMMIT');
+      }catch(e){this.db.exec('ROLLBACK');throw e;}
+      return this.list().find(r=>r.source_key===key);
+    }catch(e){this.db.prepare("UPDATE session_routes SET state='uncertain',detail=detail||? WHERE source_key=? AND state='pairing'").run('; '+String(e),key);throw e;}
+  }
+  async userPair(key:string,threadId:string,expectedThread:string,detail:string|null='user-ui manually paired this chat'){
+    if(!uuid.test(threadId))throw Error('Invalid Codex thread ID');
+    const row=this.list().find(r=>r.source_key===key);
+    if(!row||row.thread_id!==expectedThread||row.state!=='bound')throw Error('Pair changed or is unresolved');
+    const thread=await this.api.read(threadId);
+    if(thread.id!==threadId||canonical(thread.cwd)!==canonical(row.cwd))throw Error('Codex chat belongs to a different folder');
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      if(this.list().some(r=>r.source_key!==key&&r.thread_id===threadId))throw Error('Codex chat already paired');
+      const result=this.db.prepare("UPDATE session_routes SET thread_id=?,detail=? WHERE source_key=? AND thread_id=? AND state='bound' AND cwd=? AND detail IS ? AND origin=?").run(threadId,detail,key,expectedThread,row.cwd,row.detail,row.origin);
+      if(!result.changes)throw Error('Pair changed');
+      this.db.prepare('UPDATE conversation_routes SET thread_id=? WHERE source_key=?').run(threadId,key);
+      this.db.exec('COMMIT');return this.list().find(r=>r.source_key===key);
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
   cwdOf(thread:string):string|undefined{return (this.db.prepare("SELECT cwd FROM session_routes WHERE thread_id=? AND state='bound'").get(thread) as any)?.cwd;}
   /** A created partner Codex never persisted (no turn yet) is replaced once by the chat
    * Codex actually saved for the same source route. Imported partners are never rebound. */
@@ -157,7 +272,10 @@ export class SessionRouter {
     if(!source||!uuid.test(source.sessionId))throw Error('Missing exact source session ID; reconnect this chat MCP. No shared fallback.');
     const identity=sender.identity??'global';const cwd=canonical(sender.projectPath);
     if(source.provider==='codex'){
-      const thread=await this.api.read(source.sessionId);
+      const thread=await this.api.read(source.sessionId).catch(error=>{
+        const cli=/not loaded|no rollout/i.test(String(error))?cliThreadMeta(source.sessionId):undefined;
+        if(!cli)throw error;return cli;
+      });
       if(thread.id!==source.sessionId||canonical(thread.cwd)!==cwd)throw Error('Codex source identity/cwd mismatch');
       this.remember(conversation,identity,'codex:'+source.sessionId,source.sessionId);return source.sessionId;
     }
@@ -170,7 +288,7 @@ export class SessionRouter {
       const candidates=this.imports().filter(r=>canonical(r.source_path)===path).sort((a,b)=>b.imported_at-a.imported_at);
       const imported=candidates[0];
       const title=source.title||imported?.title||`${sender.projectName} · Claude ${source.sessionId.slice(0,8)}`;
-      const reservation=this.db.prepare('INSERT OR IGNORE INTO session_routes VALUES(?,?,?,?,?,?,?,NULL)').run(key,source.sessionId,cwd,imported?.imported_thread_id??null,imported?'bound':'creating',imported?'imported':'created',title);
+      const reservation=this.db.prepare('INSERT OR IGNORE INTO session_routes(source_key,source_id,cwd,thread_id,state,origin,title,detail,source_path) VALUES(?,?,?,?,?,?,?,NULL,?)').run(key,source.sessionId,cwd,imported?.imported_thread_id??null,imported?'bound':'creating',imported?'imported':'created',title,path);
       if(reservation.changes&&!imported){
         // Durable reservation BEFORE creation. A crash/timeout cannot create another chat on retry.
         try{
@@ -181,6 +299,7 @@ export class SessionRouter {
       row=this.db.prepare('SELECT * FROM session_routes WHERE source_key=?').get(key) as any;
     }
     if(row.state!=='bound'||!row.thread_id)throw Error('Session creation unresolved; inspect route before retrying. No replacement chat created.');
+    this.db.prepare('UPDATE session_routes SET source_path=? WHERE source_key=? AND source_path IS NULL').run(path,key);
     let thread:{id:string;cwd:string}|undefined;
     try{thread=await this.api.read(row.thread_id);}
     catch(error){

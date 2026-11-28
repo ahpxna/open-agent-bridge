@@ -38,6 +38,9 @@ importers:
       glob:
         specifier: ^11.1.0
         version: 11.1.0
+      playwright-core:
+        specifier: 1.64.0-alpha-1790635538000
+        version: 1.64.0-alpha-1790635538000
       uuid:
         specifier: ^11.1.1
         version: 11.1.1

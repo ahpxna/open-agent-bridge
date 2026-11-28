@@ -79,4 +79,19 @@ describe('codex policy', () => {
       rmSync(dir, {recursive: true, force: true});
     }
   });
+
+  it('reads the tracker thread as a lowercase id and fails closed on anything else', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oab-policy-'));
+    try {
+      const file = join(dir, 'codex-policy.json'), load = codexPolicyLoader(file);
+      writeFileSync(file, JSON.stringify({allowProjects: ['/proj'], trackerProject: '/proj/cha', trackerThread: '01A15485-E8FB-79F2-944E-FF9D49D36B13'}));
+      expect(load()).toMatchObject({trackerProject: '/proj/cha', trackerThread: '01a15485-e8fb-79f2-944e-ff9d49d36b13'});
+      writeFileSync(file, JSON.stringify({allowProjects: ['/proj']}));
+      expect(codexPolicyLoader(file)().trackerThread).toBeNull();
+      writeFileSync(file, JSON.stringify({allowProjects: ['/proj'], trackerThread: 'latest'}));
+      expect(codexPolicyLoader(file)().allowProjects).toEqual([]);
+    } finally {
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
 });
