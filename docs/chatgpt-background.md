@@ -25,3 +25,5 @@ Limitations: native macOS ChatGPT Desktop transport is not implemented; ordinary
 Rollback: stop the new provider and switch back to production. No existing AppOS, Bridge registry schema, Codex or Claude paths are modified. Retain the private profile and SQLite ledger unless explicitly deleting them.
 
 Recovery: stop the provider, then run `node dist/cli/index.js chatgpt recover --project "$PWD" --identity private --message-id ID --url https://chatgpt.com/c/ID`. The worker verifies the exact saved user-message marker before binding and collecting; restart the provider to deliver the cached response. A provider-wide OS file lease prevents competing Bridge daemons; it releases on parent exit. Login/recover require the provider to be stopped.
+
+The macOS CI job uses a real headless Chromium with a fully intercepted synthetic page; it checks DOM submission, exact conversation binding, durable cached replay and no duplicate send. It does not contact the real ChatGPT service or test real account authentication. Run locally with `OAB_TEST_REAL_BROWSER=1 python -m unittest discover -s drivers/chatgpt -p 'test_*.py'` using the installed virtual environment.
