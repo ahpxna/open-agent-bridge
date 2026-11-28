@@ -31,11 +31,47 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                       separators=(",", ":")).encode()).hexdigest()
 
+TOOL_ALIASES = {
+    "websearch": "websearch", "web search": "websearch", "web_search": "websearch",
+    "@websearch": "websearch", "@web search": "websearch",
+    "browser": "browser", "@browser": "browser",
+    "github": "github", "@github": "github",
+}
+
 def safe_chat_url(url):
     p = urlsplit(url)
     if p.scheme != "https" or p.netloc != "chatgpt.com" or p.username or p.password:
         raise Blocked("unexpected_chat_origin")
     return driver.conversation_url(url)
+
+def normalize_chat_url(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        raise Blocked("invalid_conversation_url")
+    s = raw.strip()
+    if "://" not in s and "/" not in s:
+        s = f"https://chatgpt.com/c/{s}"
+    url = safe_chat_url(s)
+    if not url:
+        raise Blocked("invalid_conversation_url")
+    return url
+
+def parse_tool_request(request):
+    req_tool = request.get("requiredTool")
+    explicit = None
+    if req_tool is not None and str(req_tool).strip():
+        explicit = TOOL_ALIASES.get(str(req_tool).strip().lower())
+        if not explicit:
+            raise Blocked("unsupported_tool")
+    prompt = request["prompt"]
+    first, sep, rest = prompt.partition("\n")
+    first_norm = first.strip().lower()
+    mentioned = TOOL_ALIASES.get(first_norm) if first_norm.startswith("@") else None
+    body = rest.strip() if mentioned and sep else prompt.strip()
+    if mentioned and not body:
+        raise Blocked("invalid_request")
+    if explicit and mentioned and explicit != mentioned:
+        raise Blocked("invalid_request")
+    return (explicit or mentioned), body
 
 def marker_for(request):
     return "[OAB turn " + digest([request["conversationId"], request["messageId"]]) + "]"
@@ -51,10 +87,10 @@ def validate_request(request):
         raise Blocked("invalid_request")
     if len(request["prompt"]) > driver.MAX_TYPED_CHARS - 200:
         raise Blocked("prompt_too_long")
-    # Upstream mention handling silently fell back to plain text; never claim
-    # that the connector was selected. Explicit connector requests fail closed.
-    first = request["prompt"].split("\n", 1)[0].strip().lower()
-    if request.get("requiredTool") or first.startswith(("@github", "@websearch", "@web search", "@browser")):
+    if request.get("chatUrl") is not None and str(request.get("chatUrl")).strip():
+        normalize_chat_url(str(request["chatUrl"]))
+    tool_name, _ = parse_tool_request(request)
+    if tool_name and os.getenv("OAB_CHATGPT_ALLOW_TOOLS", "0").strip().lower() not in {"1", "true", "yes", "on"}:
         raise Blocked("required_tool_not_verified")
 
 @contextlib.contextmanager
@@ -180,7 +216,10 @@ def wait_for_answer(page, marker, assistants_before=None):
             raise Blocked("no_verified_reply")
         time.sleep(driver.POLL_SECONDS)
 
-def bind_url(db, conv, message_id, url):
+def bind_conversation(db, conv, raw_url):
+    if not isinstance(conv, str) or not conv.strip() or len(conv) > 512:
+        raise Blocked("invalid_request")
+    url = normalize_chat_url(raw_url)
     existing = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
     if existing and existing["url"] != url:
         raise Blocked("conversation_mismatch")
@@ -190,9 +229,28 @@ def bind_url(db, conv, message_id, url):
             bound = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
             if not bound or bound["url"] != url:
                 raise Blocked("conversation_already_owned")
-            db.execute("UPDATE turns SET url=? WHERE id=?", (url, message_id))
     except sqlite3.IntegrityError:
         raise Blocked("conversation_already_owned") from None
+    return url
+
+def bind_url(db, conv, message_id, url):
+    bind_conversation(db, conv, url)
+    with db:
+        db.execute("UPDATE turns SET url=? WHERE id=?", (url, message_id))
+
+def activate_tool(page, tool_name, timeout=3.0):
+    if not tool_name:
+        return
+    opened = page._eval(driver.OPEN_TOOLS_MENU_FN)
+    if not opened.get("ok"):
+        raise Blocked("required_tool_not_verified")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        picked = page._eval(driver.PICK_MENTION_FN % json.dumps(tool_name))
+        if picked.get("picked"):
+            return
+        time.sleep(0.2)
+    raise Blocked("required_tool_not_verified")
 
 def finish(db, message_id, reply, url):
     with db:
@@ -202,6 +260,7 @@ def finish(db, message_id, reply, url):
 
 def execute_turn(db, transport, request):
     validate_request(request)
+    tool_name, prompt_body = parse_tool_request(request)
     mid, conv = request["messageId"], request["conversationId"]
     fingerprint = digest(request)
     marker = marker_for(request)
@@ -224,17 +283,26 @@ def execute_turn(db, transport, request):
         return finish(db, mid, reply, url)
     if db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
         raise Blocked("prior_turn_unresolved")
+    if request.get("chatUrl"):
+        bind_conversation(db, conv, request["chatUrl"])
     saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
     transport.navigate(TARGET, saved["url"] if saved else driver.NEW_CHAT_URL)
     page = driver.ChatGPTPage(transport, TARGET)
     state = page.wait_loaded() if saved else page.wait_ready()
-    if state.get("streaming") or state.get("composerText") or state.get("attachments"):
+    if state.get("streaming"):
         raise Blocked("chat_not_idle")
+    if state.get("composerText") or state.get("attachments"):
+        # A restored draft or file left by an unsent turn; nothing was sent, so clear it.
+        page._eval(driver.CLEAR_COMPOSER_FN)
+        state = page.state()
+        if state.get("composerText") or state.get("attachments"):
+            raise Blocked("chat_not_idle")
     if not saved and (safe_chat_url(state["url"]) or state.get("userCount")):
         raise Blocked("new_chat_not_empty")
     page.ensure_model_and_effort()
-    # Marker is first line; do not use upstream's unverified mention typing.
-    text = marker + "\n" + request["prompt"].strip()
+    activate_tool(page, tool_name)
+    # Marker is first line; tool selection is verified via UI before inserting body text.
+    text = marker + "\n" + prompt_body
     typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
     # The exact composer check below verifies content; innerText lengths differ for ProseMirror paragraphs.
     if not typed.get("ok"):
@@ -434,6 +502,10 @@ def open_page(pw, root, mode, transport_kind):
         ctx.close()
 
 def run(args, request=None):
+    if args.mode == "bind":
+        with locked_profile(args.profile) as root, contextlib.closing(open_db(root)) as db:
+            url = bind_conversation(db, args.conversation, args.url)
+            return {"ok": True, "conversation": args.conversation, "url": url}
     from playwright.sync_api import sync_playwright
     transport_kind = select_transport()
     with (service_lease(args.profile) if args.mode in ("login", "recover") else contextlib.nullcontext()), locked_profile(args.profile) as root:
@@ -487,9 +559,10 @@ def run(args, request=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["login", "doctor", "turn", "recover", "lease"])
+    parser.add_argument("mode", choices=["login", "doctor", "turn", "recover", "bind", "lease"])
     parser.add_argument("--profile", required=True)
     parser.add_argument("--message-id")
+    parser.add_argument("--conversation")
     parser.add_argument("--url")
     args = parser.parse_args()
     os.umask(0o077)

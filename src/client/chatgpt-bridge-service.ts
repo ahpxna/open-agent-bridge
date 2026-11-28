@@ -55,13 +55,16 @@ function pythonPath(o: ChatGPTOptions): string {
   return o.python ?? resolve(homedir(), ".open-agent-bridge", "chatgpt-venv", "bin", "python");
 }
 
-export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "turn" | "recover",
+export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "turn" | "recover" | "bind",
                                  request?: object): Promise<WorkerResult> {
   return new Promise((resolveResult, reject) => {
     const args = [workerPath, mode, "--profile", profileKey(o)];
     if (mode === "recover") {
       const r = request as { messageId: string; url: string };
       args.push("--message-id", r.messageId, "--url", r.url);
+    } else if (mode === "bind") {
+      const r = request as { conversation: string; url: string };
+      args.push("--conversation", r.conversation, "--url", r.url);
     }
     const child = spawn(pythonPath(o), args, {
       shell: false,
@@ -226,6 +229,7 @@ export class ChatGPTBridgeService {
       result = await runChatGPTWorker(this.o, "turn", {
         conversationId: m.conversationId, messageId: m.messageId, sender: m.fromAgentId,
         prompt: m.content, requiredTool: m.meta?.requiredTool ?? null,
+        chatUrl: typeof m.meta?.chatUrl === "string" ? m.meta.chatUrl : null,
       });
     } catch {
       // A crash can occur after dispatch. Worker journal decides recovery next scan.
