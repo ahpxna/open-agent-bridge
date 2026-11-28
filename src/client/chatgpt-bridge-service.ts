@@ -131,6 +131,7 @@ export class ChatGPTBridgeService {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
   private stopped = false;
+  private stopping?: Promise<void>;
   private worker?: ChildProcess;
   private rescan = false;
   private pauseKind?: string;
@@ -225,6 +226,7 @@ export class ChatGPTBridgeService {
   async start(): Promise<void> {
     try {
       await this.startWorker();
+      if (this.stopped) throw new Error("ChatGPT worker stopped during startup");
       await this.startRegistered();
     } catch (err) {
       await this.stop();
@@ -250,6 +252,7 @@ export class ChatGPTBridgeService {
         capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
         defaultInputModes: ["text"], defaultOutputModes: ["text"], skills: [] },
     });
+    if (this.stopped) throw new Error("ChatGPT worker stopped during registration");
     this.timer = setInterval(() => this.kick(), 15_000);
     this.kick();
   }
@@ -307,6 +310,9 @@ export class ChatGPTBridgeService {
     }
     const slots = (this.o.maxParallel ?? DEFAULT_CHATGPT_PARALLEL) - this.active.size;
     for (const m of readyChatGPTMessages(candidates, new Set(this.active.keys()), slots, this.blockedUntil)) {
+      if (this.stopped) return;
+      if (!this.pauseKind) await this.ack(m, "delivered_to_bridge", "Queued for dedicated ChatGPT Web session");
+      if (this.stopped) return;
       const task = this.handle(m).catch((err: unknown) => {
         console.error("[chatgpt] turn failed:", err instanceof Error ? err.name : "error");
         this.blockedUntil.set(m.messageId, Date.now() + 60_000);
@@ -326,10 +332,8 @@ export class ChatGPTBridgeService {
     await this.transport.postChannelAck({ conversationId: m.conversationId, messageId: m.messageId,
       actorId: this.agentId, actorType: "bridge", state, detail });
   }
-  private async handle(m: ChannelMessage): Promise<boolean> {
-    if (this.pauseKind) { await this.failPaused(m, this.pauseKind); return true; }
-    await this.ack(m, "delivered_to_bridge", "Queued for dedicated ChatGPT Web session");
-    if (this.pauseKind) { await this.failPaused(m, this.pauseKind); return true; }
+  private async handle(m: ChannelMessage): Promise<void> {
+    if (this.pauseKind) { await this.failPaused(m, this.pauseKind); return; }
     let result: WorkerResult;
     try {
       result = await this.workerTurn({
@@ -340,7 +344,7 @@ export class ChatGPTBridgeService {
     } catch {
       // A crash can occur after dispatch. Worker journal decides recovery next scan.
       this.blockedUntil.set(m.messageId, Date.now() + 60_000);
-      return false;
+      return;
     }
     if (!result.ok) {
       if (isChatGPTAuthFailure(result.kind)) {
@@ -350,25 +354,25 @@ export class ChatGPTBridgeService {
           this.kick();
         }
         await this.failPaused(m, this.pauseKind, result.uncertain);
-        return true;
+        return;
       }
       if (this.pauseKind) {
         await this.failPaused(m, this.pauseKind, result.uncertain);
-        return true;
+        return;
       }
       if (result.uncertain || result.recoverable) {
         console.error("[chatgpt] pending " + m.messageId + ": " + result.kind + "; no resend");
         this.blockedUntil.set(m.messageId, Date.now() + 60_000);
-        return false;
+        return;
       }
       await this.ack(m, "failed", "ChatGPT: " + (result.kind ?? "unknown_error") +
         (result.uncertain ? "; manual reconciliation required; not resent" : ""));
       this.blockedUntil.delete(m.messageId);
-      return true;
+      return;
     }
     if (typeof result.reply !== "string" || !result.reply.trim()) {
       await this.ack(m, "failed", "ChatGPT returned no verified response");
-      return true;
+      return;
     }
     // Stable message ID uses registry's existing idempotent create contract.
     await this.transport.postChannelMessage({
@@ -379,10 +383,13 @@ export class ChatGPTBridgeService {
     });
     await this.ack(m, "answered", "Verified ChatGPT response");
     this.blockedUntil.delete(m.messageId);
-    return true;
+    return;
   }
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
     this.stopped = true;
+    return this.stopping ??= this.shutdown();
+  }
+  private async shutdown(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     // Drain admitted asks, then close stdin so the worker tears down Chrome.
     await this.running;
