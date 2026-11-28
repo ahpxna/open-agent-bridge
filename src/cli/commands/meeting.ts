@@ -15,6 +15,11 @@ function resolveAuthor(env: NodeJS.ProcessEnv = process.env): string {
   throw new Error('Refusing to log without CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID');
 }
 
+export function logMeetingTask(id: string, text: string, opts: {status?: string; file?: string}, author = resolveAuthor()): void {
+  appendLog(resolveMeetingFile(opts.file), id, author, text, opts.status);
+  process.stdout.write('logged\n');
+}
+
 export function registerMeetingCommand(program: Command): void {
   const meeting = program.command('meeting').description('Read or update one TASK in gemini.md without loading the whole file');
 
@@ -45,10 +50,7 @@ export function registerMeetingCommand(program: Command): void {
     .option('--file <path>', 'Explicit gemini.md path (default: meetingRoom(cwd))')
     .action((id: string, text: string, opts: {status?: string; file?: string}) => {
       try {
-        const file = resolveMeetingFile(opts.file);
-        const who = resolveAuthor();
-        appendLog(file, id, who, text, opts.status);
-        process.stdout.write('logged\n');
+        logMeetingTask(id, text, opts);
       } catch (err) {
         console.error(`oab meeting log: ${err instanceof Error ? err.message : String(err)}`);
         process.exit(1);

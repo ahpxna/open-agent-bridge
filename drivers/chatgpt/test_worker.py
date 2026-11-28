@@ -52,6 +52,51 @@ class Contracts(unittest.TestCase):
             transport.navigate.assert_not_called()
             db.close()
 
+    def test_shared_thread_rotates_after_forty_turns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = worker.open_db(Path(tmp))
+            conv, url = "gpt-project", "https://chatgpt.com/c/12345678"
+            worker.bind_conversation(db, conv, url)
+            with db:
+                for i in range(40):
+                    db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,?)",
+                               (str(i), conv, "fingerprint", "marker", "done", url, "reply"))
+            transport = Mock()
+            with patch.object(worker.driver, "ChatGPTPage") as page:
+                page.return_value.wait_ready.side_effect = worker.Blocked("stop_before_send")
+                with self.assertRaisesRegex(worker.Blocked, "stop_before_send"):
+                    worker.execute_turn(db, transport, {**self.req, "conversationId": conv, "chatUrl": url})
+            transport.navigate.assert_called_once_with(worker.TARGET, worker.driver.NEW_CHAT_URL)
+            self.assertIsNone(db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone())
+            with self.assertRaises(worker.Blocked):
+                worker.bind_conversation(db, "gpt-other", url)
+            db.close()
+
+    def test_full_thread_rotates_without_replaying_failed_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = worker.open_db(Path(tmp))
+            conv, url = "gpt-project", "https://chatgpt.com/c/12345678"
+            req = {**self.req, "conversationId": conv}
+            worker.bind_conversation(db, conv, url)
+            transport = Mock()
+            with patch.object(worker.driver, "ChatGPTPage") as page:
+                page.return_value.wait_loaded.side_effect = worker.Blocked("conversation_full")
+                with self.assertRaisesRegex(worker.Blocked, "conversation_full"):
+                    worker.execute_turn(db, transport, req)
+                self.assertIsNone(db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone())
+                page.return_value.wait_ready.side_effect = worker.Blocked("stop_before_send")
+                with self.assertRaisesRegex(worker.Blocked, "stop_before_send"):
+                    worker.execute_turn(db, transport, {**req, "messageId": "next"})
+                transport.navigate.assert_called_with(worker.TARGET, worker.driver.NEW_CHAT_URL)
+            worker.bind_conversation(db, conv, "https://chatgpt.com/c/87654321")
+            transport.reset_mock()
+            with self.assertRaisesRegex(worker.Blocked, "conversation_full"):
+                worker.execute_turn(db, transport, req)
+            transport.navigate.assert_not_called()
+            self.assertEqual(db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()["url"],
+                             "https://chatgpt.com/c/87654321")
+            db.close()
+
     def test_profile_lock(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker,"ROOT",Path(tmp)):
             with worker.locked_profile("a"*64):
