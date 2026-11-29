@@ -75,6 +75,14 @@ function trackerCall(input: CallInput, context: CallContext): CallResult {
   } finally {bell.close();}
   return {text: 'queued for tracker'};
 }
+/** P3 supplies the Gemini-chat transport; this branch must fail explicitly until it lands. */
+function geminiChatCall(_input: CallInput, _context: CallContext): CallResult {
+  throw Error('Gemini chat is offline: its service is not integrated on this branch');
+}
+async function staffCall(input: CallInput, context: CallContext): Promise<CallResult> {
+  // Gemini chat is unavailable until P3 lands, leaving ChatGPT as the only eligible employee.
+  return chatgptCall(input, context);
+}
 type Handler = (input: CallInput, context: CallContext) => CallResult | Promise<CallResult>;
 const boss = (role: BossRole): Handler => (input, context) => bossCall(role, input, context);
 /** The only target dispatch table. The CLI's existing GPT flags remain implemented by registerGptCommand. */
@@ -83,10 +91,13 @@ export const CALL_TARGETS = {
   codex: boss('codex'),
   gemini: boss('gemini'),
   chatgpt: chatgptCall,
+  'gemini-chat': geminiChatCall,
+  staff: staffCall,
   tracker: trackerCall,
 } satisfies Record<string, Handler>;
 export type CallTarget = keyof typeof CALL_TARGETS;
-export const callTargetNames = [...Object.keys(CALL_TARGETS), 'gpt'] as [string, ...string[]];
+const targetNames = Object.keys(CALL_TARGETS);
+export const callTargetNames: [string, ...string[]] = [targetNames[0]!, ...targetNames.slice(1), 'gpt'];
 export async function dispatchCall(to: string, input: CallInput, context: CallContext): Promise<CallResult> {
   const name = to === 'gpt' ? 'chatgpt' : to;
   if (!Object.hasOwn(CALL_TARGETS, name)) throw Error('Unknown call target: ' + to);
