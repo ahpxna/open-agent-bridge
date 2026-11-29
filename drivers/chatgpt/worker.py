@@ -632,13 +632,18 @@ def terminate_pid(pid, wait_seconds=5.0):
         pass
 
 @contextlib.contextmanager
-def open_background_chrome(pw, chrome_dir, port=None):
+def open_background_chrome(pw, chrome_dir, port=None, reclaim_stale=False):
     if chrome_dir.is_symlink():
         raise Blocked("unsafe_profile")
     chrome_dir.mkdir(mode=0o700, exist_ok=True)
     chrome_dir.chmod(0o700)
-    if find_chrome_pid(chrome_dir) is not None:
-        raise Blocked("profile_busy")
+    stale = find_chrome_pid(chrome_dir)
+    if stale is not None:
+        if not reclaim_stale:
+            raise Blocked("profile_busy")
+        terminate_pid(stale)
+        if find_chrome_pid(chrome_dir) is not None:
+            raise Blocked("profile_busy")
     port = port if port is not None else pick_free_port()
     subprocess.run(chrome_launch_args(chrome_dir, port), check=True)
     pid = None
@@ -666,7 +671,7 @@ def open_background_chrome(pw, chrome_dir, port=None):
         terminate_pid(pid or find_chrome_pid(chrome_dir, port))
 
 @contextlib.contextmanager
-def open_page(pw, root, mode, transport_kind, port=None):
+def open_page(pw, root, mode, transport_kind, port=None, reclaim_stale=False):
     if transport_kind == "chrome-cdp":
         chrome_dir = root / "chrome"
         if chrome_dir.is_symlink():
@@ -680,7 +685,7 @@ def open_page(pw, root, mode, transport_kind, port=None):
             print("Sign in manually in the dedicated Chrome window, quit it (Cmd+Q), then press Enter here.",
                   file=sys.stderr, flush=True)
             input()
-        with open_background_chrome(pw, chrome_dir, port) as page:
+        with open_background_chrome(pw, chrome_dir, port, reclaim_stale=reclaim_stale) as page:
             yield page
         return
     # This profile is never a personal/default browser profile.
@@ -820,7 +825,7 @@ def serve(args):
         with contextlib.closing(open_db(root)):
             pass
         port = pick_free_port()
-        with sync_playwright() as pw, open_page(pw, root, "doctor", transport_kind, port) as anchor:
+        with sync_playwright() as pw, open_page(pw, root, "doctor", transport_kind, port, reclaim_stale=True) as anchor:
             wait_for_cdp(port)
             transport = HeadlessTransport(anchor, pause)
             transport.navigate(TARGET, driver.NEW_CHAT_URL)
