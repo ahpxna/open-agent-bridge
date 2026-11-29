@@ -13,6 +13,7 @@ import {parseMeetingFile} from './meeting-watch.js';
 const CHAT_ID_RE = /c_([0-9a-f]{16})/;
 const OPEN_STATUS_RE = /^(open|doing)\b/i;
 const COOLDOWN_MS = 60_000;
+const DEBOUNCE_MS = 20_000;
 const QUOTA_COOLDOWN_MS = 15 * 60_000;
 const ERROR_COOLDOWN_MS = 5 * 60_000;
 const NAV_TIMEOUT_MS = 30_000;
@@ -318,7 +319,8 @@ export class GeminiWebWake {
       }
       for (const {chat, task} of chats) {
         const lastSent = next.sentAt[chat] ?? 0;
-        next.due[chat] = {at: Math.max(now, lastSent + COOLDOWN_MS), task, file};
+        // Debounce 20s so back-to-back writes in gemini.md coalesce into one wake (keep COOLDOWN_MS at 60s).
+        next.due[chat] = {at: Math.max(now + DEBOUNCE_MS, lastSent + COOLDOWN_MS), task, file};
         dirty = true;
       }
     }

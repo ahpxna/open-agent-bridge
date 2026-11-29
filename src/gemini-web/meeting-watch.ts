@@ -10,7 +10,7 @@ export const projectRoot=(p:string)=>canonicalize(p).replace(/\/\.claude\/worktr
 
 /** One `## TASK` block of a gemini.md meeting file (rules: "Meetings in gemini.md", argon-workflow skill).
  * `key` is the id, suffixed when a file repeats it; `gemini` holds a short hash of each Gemini Log line. */
-export interface MeetingTask {key:string; id:string; status:string; provider?:'claude'|'codex'; chair?:string; session?:string; worktree?:string; gemini:string[];
+export interface MeetingTask {key:string; id:string; status:string; provider?:'claude'|'codex'; geminiChair?:boolean; chair?:string; session?:string; worktree?:string; gemini:string[];
   /** Line span of the block ([start, end) over text.split('\n')), its `### Log` line, and the Gemini Log lines' text. */
   start:number; end:number; log?:number; geminiText:string[];}
 /** A Gemini Log line: `- [time] Gemini:` or, naming its chat, `- [time] Gemini (c_…):`. */
@@ -44,6 +44,7 @@ export function parseMeetingFile(text:string):MeetingTask[]{
       task.provider=from[1].toLowerCase() as 'claude'|'codex';task.chair=from[2];task.session=SESSION.exec(line)?.[1]?.toLowerCase();
       task.worktree=/\bworktree\s+(\/[^\s,;)]+)/i.exec(line)?.[1];continue;
     }
+    if(inHeader&&!task.provider&&/^From:/i.test(line)&&/\bGemini\b/i.test(line)){task.geminiChair=true;continue;}
     if(inLog&&GEMINI_LOG_LINE.test(line)){task.gemini.push(lineHash(line));task.geminiText.push(line.trim());}
   }
   return tasks;
@@ -215,7 +216,8 @@ export class MeetingWatch {
           const statusTerminal=TERMINAL_STATUS.test(t.status)&&!TERMINAL_STATUS.test(prevStatus);
           const tagged=carried.some(line=>WAKE_TAG.test(line));
           if(!tagged&&!statusTerminal){nextUndelivered[t.key]=carried;continue;}
-          const chair=t.provider?t:latest,inferred=!t.provider&&!!latest;
+          // Never fall back to an older Claude/Codex chair when the TASK's From line explicitly names Gemini as chair.
+          const chair=t.provider?t:(t.geminiChair?undefined:latest),inferred=!t.provider&&!t.geminiChair&&!!latest;
           if(chair?.provider)next.pending.push({event:randomUUID(),file,key:t.key,id:t.id,status:t.status,provider:chair.provider,chair:chair.chair,session:chair.session,worktree:chair.worktree,fresh:carried.length,lines:carried,since:now,...(inferred?{inferredFrom:chair.id}:{})});
         }
       }

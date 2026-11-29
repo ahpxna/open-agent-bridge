@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {existsSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {askChatGPT, buildPrompt, waitChatGPT, type ChatGPTPoll, type ChatGPTAsk} from '../client/chatgpt-ask.js';
@@ -116,7 +116,9 @@ export interface BatchCallResult {
   dispatched: Array<{thread: string; conversationId?: string; messageId?: string; text: string; isError?: boolean}>;
 }
 /** Black-box parallel fan-out API for agents: queues every item into its own ChatGPT/staff thread
- * immediately (worker paces sends 1-by-1 internally while waiting for all replies in parallel). */
+ * immediately (worker paces sends 1-by-1 internally while waiting for all replies in parallel).
+ * When --task is set, spawns ONE single batch-waiter that consolidates all answers into 1 summary file
+ * and writes ONE @chair wake line to gemini.md only when the entire batch settles. */
 export async function dispatchBatchCall(
   items: BatchCallItem[],
   opts: {task?: string; file?: string},
@@ -124,20 +126,16 @@ export async function dispatchBatchCall(
 ): Promise<BatchCallResult> {
   if (!Array.isArray(items) || items.length === 0) throw Error('items must be a non-empty array');
   const dispatched: BatchCallResult['dispatched'] = [];
+  const meetingFile = opts.task ? callMeeting({prompt: items[0]!.prompt, task: opts.task, file: opts.file}, context) : undefined;
+  const tracked: Array<{thread: string; conversationId: string; messageId: string}> = [];
   for (const item of items) {
     const target = (item.to ?? 'chatgpt').trim() || 'chatgpt';
     try {
       if (target === 'chatgpt' || target === 'gpt' || target === 'staff') {
-        const file = opts.task ? callMeeting({prompt: item.prompt, task: opts.task, file: opts.file}, context) : undefined;
         const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(item.prompt), item.thread, item.chatUrl);
-        if (file) {
-          const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
-          const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
-            '--task', opts.task!, '--meeting', file, '--registry-url', context.registryUrl], {detached: true, stdio: 'ignore'});
-          child.unref();
-        }
+        tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
-          text: file ? `queued -> ${ids.conversationId} (logs to TASK ${opts.task})` : `queued -> ${ids.conversationId}:${ids.messageId}`});
+          text: meetingFile ? `queued -> ${ids.conversationId} (1 batch-waiter -> TASK ${opts.task})` : `queued -> ${ids.conversationId}:${ids.messageId}`});
       } else {
         const res = await dispatchCall(target, {prompt: item.prompt, task: opts.task, thread: item.thread, chatUrl: item.chatUrl, file: opts.file, waitSec: 0}, context);
         dispatched.push({thread: item.thread, text: res.text, isError: res.isError});
@@ -145,6 +143,16 @@ export async function dispatchBatchCall(
     } catch (error) {
       dispatched.push({thread: item.thread, text: error instanceof Error ? error.message : String(error), isError: true});
     }
+  }
+  if (meetingFile && opts.task && tracked.length > 0) {
+    const batchDir = join(dirname(meetingFile), 'runtime', 'chatgpt-answers');
+    mkdirSync(batchDir, {recursive: true, mode: 0o700});
+    const batchId = `${opts.task}-batch-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const manifestPath = join(batchDir, `${batchId}.json`);
+    writeFileSync(manifestPath, JSON.stringify({batchId, task: opts.task, meetingFile, registryUrl: context.registryUrl, items: tracked}, null, 2), {mode: 0o600});
+    const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
+    const child = spawn(process.execPath, [cli, 'call', 'batch-wait', manifestPath], {detached: true, stdio: 'ignore'});
+    child.unref();
   }
   return {dispatched};
 }

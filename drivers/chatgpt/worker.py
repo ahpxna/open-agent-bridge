@@ -101,7 +101,8 @@ def marker_for(request):
     return "[OAB turn " + digest([request["conversationId"], request["messageId"]]) + "]"
 
 def marker_matches(state, marker):
-    return str(state.get("lastUserHead") or "").split("\n", 1)[0].strip() == marker
+    lines = [ln.strip() for ln in str(state.get("lastUserHead") or "").splitlines()[:2]]
+    return any(ln == marker for ln in lines)
 
 def validate_request(request):
     for k in ("conversationId", "messageId", "sender", "prompt"):
@@ -472,10 +473,23 @@ def _execute_turn(db, transport, request, dispatch_lock=None):
         if not saved and (safe_chat_url(state["url"]) or state.get("userCount")):
             raise Blocked("new_chat_not_empty")
         page.ensure_model_and_effort()
-        activate_tool(page, tool_name)
-        # Marker is first line; tool selection is verified via UI before inserting body text.
         text = marker + "\n" + prompt_body
-        typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
+        kb = getattr(getattr(transport, "page", None), "keyboard", None)
+        if tool_name and kb is not None:
+            # Activate @github / @websearch / @browser as a live blue pill chip in ChatGPT UI:
+            # type @<tool>, pick mention or press Space so the blue chip appears, then Shift+Enter + append body.
+            page._eval(driver.FOCUS_COMPOSER_FN)
+            kb.type("@" + tool_name, delay=30)
+            time.sleep(0.45)
+            picked = page._eval(driver.PICK_MENTION_FN % json.dumps(tool_name))
+            if not picked.get("picked"):
+                kb.press("Space")
+            time.sleep(0.25)
+            kb.press("Shift+Enter")
+            typed = page._eval(driver.APPEND_TEXT_FN % json.dumps(text))
+        else:
+            activate_tool(page, tool_name)
+            typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
         # The exact composer check below verifies content; innerText lengths differ for ProseMirror paragraphs.
         if not typed.get("ok"):
             raise Blocked("composer_write_unverified")
@@ -489,7 +503,7 @@ def _execute_turn(db, transport, request, dispatch_lock=None):
                 raise Blocked("send_not_ready")
             time.sleep(driver.POLL_SECONDS)
         # Check the prepared DOM text immediately before creating a durable fence.
-        # Normalize only browser line endings; no fuzzy matching.
+        # Normalize only browser line endings; allow leading blue @tool chip when tool_name is active.
         exact = transport.page.evaluate(r"""() => {
           const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
           const e = all.find(x => x.getClientRects().length);
@@ -500,7 +514,8 @@ def _execute_turn(db, transport, request, dispatch_lock=None):
           if (lines.length && lines.every(p => p.tagName === "P")) return lines.map(p => p.textContent).join("\n");
           return e.innerText ?? e.textContent ?? '';
         }""")
-        if not isinstance(exact, str) or exact.replace("\r\n", "\n").strip() != text.strip():
+        exact_norm = exact.replace("\r\n", "\n").strip() if isinstance(exact, str) else ""
+        if not exact_norm or (exact_norm != text.strip() and not (tool_name and exact_norm.endswith(text.strip()))):
             raise Blocked("composer_content_mismatch")
         with db:
             db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,NULL)",
