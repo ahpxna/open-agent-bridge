@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
@@ -24,6 +26,7 @@ TARGET = "bridge-owned-page"
 MAX_THREAD_TURNS = 40
 BIND_URL_WAIT_SECONDS = 600
 SIDEBAR_SCAN_LIMIT = 5
+AUTH_FAILURES = frozenset({"login_required", "challenge"})
 
 SIDEBAR_LINKS_FN = r"""() => {
   const seen = new Set();
@@ -169,16 +172,47 @@ def open_db(root):
     """)
     return db
 
+class AskPause:
+    """One fail-closed authentication latch for the lifetime of a provider."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reason = None
+
+    def stop(self, kind):
+        with self.lock:
+            if self.reason is None:
+                self.reason = kind
+            return self.reason
+
+    def check(self):
+        if self.reason:
+            raise Blocked(self.reason)
+
+    def observe(self, state):
+        if state.get("challenge"):
+            raise Blocked(self.stop("challenge"))
+        if state.get("loggedOut"):
+            raise Blocked(self.stop("login_required"))
+
+    def send(self, page, fn):
+        # Linearize dispatch with the authentication latch. A send already in
+        # progress is fenced in SQLite; no new send begins after the latch.
+        with self.lock:
+            self.check()
+            return page.evaluate(fn)
+
+
 class HeadlessTransport:
     """Implements the small AppOS page-driver interface, using only Playwright.
-    No bring_to_front, OS keyboard, clipboard, CDP port, or global mouse."""
+    No bring_to_front, OS keyboard, clipboard, or global mouse."""
     WHERE = "the dedicated Open Agent Bridge ChatGPT browser"
-    def __init__(self, page):
+    def __init__(self, page, pause=None):
         self.page = page
         self.expected = None
+        self.pause = pause
 
     def tabs(self):
-        return [] if self.page.is_closed() else [{"targetId": TARGET}]
+        return [] if self.page.is_closed() or (self.pause and self.pause.reason) else [{"targetId": TARGET}]
 
     @staticmethod
     def _json(raw):
@@ -187,6 +221,8 @@ class HeadlessTransport:
     def navigate(self, target, url):
         if target != TARGET:
             raise Blocked("wrong_target")
+        if self.pause:
+            self.pause.check()
         self.expected = safe_chat_url(url)
         if url != driver.NEW_CHAT_URL and not self.expected:
             raise Blocked("invalid_conversation_url")
@@ -201,10 +237,29 @@ class HeadlessTransport:
     def _run(self, args, *, json_output=False):
         if "--target-id" not in args or args[args.index("--target-id") + 1] != TARGET:
             raise Blocked("wrong_target")
-        self.assert_target()
+        if self.pause:
+            self.pause.check()
+            # A saved chat can redirect to the sign-in page; detect that
+            # before the expected-conversation guard rejects the navigation.
+            location = urlsplit(self.page.url)
+            if (location.hostname in {"auth.openai.com", "auth0.openai.com"}
+                    or location.hostname == "chatgpt.com" and location.path.startswith("/auth/login")):
+                raise Blocked(self.pause.stop("login_required"))
         command = args[0]
         if command == "evaluate":
             fn = args[args.index("--fn") + 1]
+            if self.pause and fn == driver.PAGE_STATE_FN:
+                # Read-only and only on the trusted origin, even if the
+                # conversation redirected. Check blockers before URL matching.
+                safe_chat_url(self.page.url)
+                state = self.page.evaluate(fn)
+                if isinstance(state, dict):
+                    self.pause.observe(state)
+                self.assert_target()
+                return {"result": state}
+            self.assert_target()
+            if self.pause and fn == driver.CLICK_FN % json.dumps("send"):
+                return {"result": self.pause.send(self.page, fn)}
             return {"result": self.page.evaluate(fn)}
         # No fallback to OS input, other pages, or file chooser.
         raise Blocked("unsupported_transport_command")
@@ -349,24 +404,32 @@ def execute_turn(db, transport, request):
                 retire_chat(db, conv)
         raise
 
+def inspect_turn(db, request):
+    mid, conv = request["messageId"], request["conversationId"]
+    row = db.execute("SELECT * FROM turns WHERE id=?", (mid,)).fetchone()
+    if row:
+        if row["fingerprint"] != digest(request):
+            raise Blocked("message_id_collision")
+        if row["status"] == "failed":
+            raise Blocked("conversation_full")
+        if row["status"] == "pending" and not row["url"]:
+            raise Blocked("manual_reconciliation_required")
+    elif db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
+        raise Blocked("prior_turn_unresolved")
+    return row
+
 def _execute_turn(db, transport, request):
     validate_request(request)
     tool_name, prompt_body = parse_tool_request(request)
     mid, conv = request["messageId"], request["conversationId"]
     fingerprint = digest(request)
     marker = marker_for(request)
-    row = db.execute("SELECT * FROM turns WHERE id=?", (mid,)).fetchone()
+    row = inspect_turn(db, request)
     if row:
-        if row["fingerprint"] != fingerprint:
-            raise Blocked("message_id_collision")
         if row["status"] == "done":
             return {"ok": True, "reply": row["reply"], "url": row["url"]}
-        if row["status"] == "failed":
-            raise Blocked("conversation_full")
         if row["status"] == "abandoned":
             raise Blocked("turn_abandoned")
-        if not row["url"]:
-            raise Blocked("manual_reconciliation_required")
         transport.navigate(TARGET, row["url"])
         page = driver.ChatGPTPage(transport, TARGET)
         state = page.wait_loaded()
@@ -376,8 +439,6 @@ def _execute_turn(db, transport, request):
         if url != row["url"]:
             raise Blocked("conversation_mismatch")
         return finish(db, mid, reply, url)
-    if db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
-        raise Blocked("prior_turn_unresolved")
     saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
     if conv.startswith("gpt-") and saved:
         turns = db.execute("SELECT COUNT(*) FROM turns WHERE conversation=? AND url=? AND status='done'",
@@ -548,14 +609,14 @@ def terminate_pid(pid, wait_seconds=5.0):
         pass
 
 @contextlib.contextmanager
-def open_background_chrome(pw, chrome_dir):
+def open_background_chrome(pw, chrome_dir, port=None):
     if chrome_dir.is_symlink():
         raise Blocked("unsafe_profile")
     chrome_dir.mkdir(mode=0o700, exist_ok=True)
     chrome_dir.chmod(0o700)
     if find_chrome_pid(chrome_dir) is not None:
         raise Blocked("profile_busy")
-    port = pick_free_port()
+    port = port if port is not None else pick_free_port()
     subprocess.run(chrome_launch_args(chrome_dir, port), check=True)
     pid = None
     browser = None
@@ -582,7 +643,7 @@ def open_background_chrome(pw, chrome_dir):
         terminate_pid(pid or find_chrome_pid(chrome_dir, port))
 
 @contextlib.contextmanager
-def open_page(pw, root, mode, transport_kind):
+def open_page(pw, root, mode, transport_kind, port=None):
     if transport_kind == "chrome-cdp":
         chrome_dir = root / "chrome"
         if chrome_dir.is_symlink():
@@ -596,7 +657,7 @@ def open_page(pw, root, mode, transport_kind):
             print("Sign in manually in the dedicated Chrome window, quit it (Cmd+Q), then press Enter here.",
                   file=sys.stderr, flush=True)
             input()
-        with open_background_chrome(pw, chrome_dir) as page:
+        with open_background_chrome(pw, chrome_dir, port) as page:
             yield page
         return
     # This profile is never a personal/default browser profile.
@@ -607,7 +668,9 @@ def open_page(pw, root, mode, transport_kind):
     # Headed mode exists ONLY for explicit interactive login.
     ctx = pw.chromium.launch_persistent_context(
         str(browser_dir), channel=channel, headless=mode != "login",
-        accept_downloads=False, viewport={"width": 1440, "height": 1000})
+        accept_downloads=False, viewport={"width": 1440, "height": 1000},
+        args=[] if port is None else [
+            "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={port}"])
     try:
         page = ctx.new_page()
         if mode == "login":
@@ -618,6 +681,140 @@ def open_page(pw, root, mode, transport_kind):
         yield page
     finally:
         ctx.close()
+
+def turn_failure(db, request, kind):
+    row = None if kind == "message_id_collision" else db.execute(
+        "SELECT status,url FROM turns WHERE id=?", (request.get("messageId"),)).fetchone()
+    return {"ok": False, "kind": kind,
+            "uncertain": bool(row and row["status"] == "pending"),
+            "recoverable": bool(row and row["status"] == "pending" and row["url"])}
+
+
+@contextlib.contextmanager
+def ask_page(pw, port, creation_lock, pause):
+    """Connect from this thread; disconnect without terminating the shared browser."""
+    pause.check()
+    browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+    session = None
+    target = None
+    try:
+        ctx = browser.contexts[0]
+        session = browser.new_browser_cdp_session()
+        # expect_page is context-wide, so creation and ID verification must
+        # be serialized even though all subsequent page operations are parallel.
+        with creation_lock:
+            pause.check()
+            with ctx.expect_page(timeout=15000) as created:
+                target = session.send("Target.createTarget", {
+                    "url": "about:blank", "newWindow": False, "background": True})["targetId"]
+            page = created.value
+            page_session = ctx.new_cdp_session(page)
+            try:
+                actual = page_session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+                if actual != target:
+                    raise Blocked("wrong_target")
+            finally:
+                page_session.detach()
+        yield page
+    finally:
+        # Close exactly our target (including failed setup), never a sibling tab.
+        try:
+            if session is not None:
+                try:
+                    if target:
+                        session.send("Target.closeTarget", {"targetId": target})
+                finally:
+                    session.detach()
+        finally:
+            with contextlib.suppress(Exception):
+                browser.close()
+
+
+def service_turn(root, port, creation_lock, pause, request):
+    with contextlib.closing(open_db(root)) as db:
+        try:
+            pause.check()
+            validate_request(request)
+            row = inspect_turn(db, request)
+            if row and row["status"] == "done":
+                return {"ok": True, "reply": row["reply"], "url": row["url"]}
+            from playwright.sync_api import sync_playwright
+            # Playwright's sync API is thread-affine: each ask has its own
+            # connection and SQLite handle, but shares the browser and profile.
+            with sync_playwright() as pw, ask_page(pw, port, creation_lock, pause) as page:
+                return execute_turn(db, HeadlessTransport(page, pause), request)
+        except Exception as exc:
+            kind = getattr(exc, "kind", "worker_error")
+            if kind in AUTH_FAILURES:
+                pause.stop(kind)
+            return turn_failure(db, request, pause.reason or kind)
+
+
+def serve(args):
+    """The parent owns one browser, the provider lease and the profile lock.
+
+    JSON-lines protocol: a readiness result followed by one correlated result
+    per request. stdin EOF drains accepted work and then closes the browser.
+    The bridge owns FIFO admission, with an optional max_parallel limit.
+    """
+    from playwright.sync_api import sync_playwright
+    transport_kind = select_transport()
+    pause = AskPause()
+    creation_lock = threading.Lock()
+    output_lock = threading.Lock()
+    active_lock = threading.Lock()
+    active_threads = set()
+
+    def emit(value):
+        with output_lock:
+            print(json.dumps(value, ensure_ascii=False), flush=True)
+
+    with service_lease(args.profile), locked_profile(args.profile) as root:
+        # Create the WAL and schema before any concurrent connection opens.
+        with contextlib.closing(open_db(root)):
+            pass
+        port = pick_free_port()
+        with sync_playwright() as pw, open_page(pw, root, "doctor", transport_kind, port) as anchor:
+            wait_for_cdp(port)
+            transport = HeadlessTransport(anchor, pause)
+            transport.navigate(TARGET, driver.NEW_CHAT_URL)
+            chat = driver.ChatGPTPage(transport, TARGET)
+            try:
+                chat.wait_ready()
+                chat.ensure_model_and_effort()
+            except Exception:
+                pause.check()
+                raise
+            anchor.goto("about:blank")
+            emit({"ok": True})
+
+            def work(request, conv, mid):
+                try:
+                    result = service_turn(root, port, creation_lock, pause, request)
+                except Exception as exc:
+                    kind = getattr(exc, "kind", "worker_error")
+                    if kind in AUTH_FAILURES:
+                        pause.stop(kind)
+                    result = {"ok": False, "kind": pause.reason or kind, "uncertain": True}
+                with active_lock:
+                    active_threads.remove(conv)
+                    emit({"id": mid, "result": result})
+
+            with ThreadPoolExecutor(max_workers=args.max_parallel if args.max_parallel is not None else sys.maxsize) as pool:
+                for line in sys.stdin:
+                    request = json.loads(line)
+                    conv, mid = request["conversationId"], request["messageId"]
+                    with active_lock:
+                        if pause.reason:
+                            emit({"id": mid, "result": {"ok": False, "kind": pause.reason}})
+                        elif conv in active_threads or (args.max_parallel is not None and len(active_threads) >= args.max_parallel):
+                            # Internal protocol violation, not a retryable browser lock.
+                            emit({"id": mid, "result": {"ok": False, "kind": "admission_violation"}})
+                        else:
+                            active_threads.add(conv)
+                            pool.submit(work, request, conv, mid)
+    return 0
+
 
 def run(args, request=None):
     if args.mode == "bind":
@@ -675,23 +872,23 @@ def run(args, request=None):
                 try:
                     return execute_turn(db, transport, request)
                 except Exception as exc:
-                    row = db.execute("SELECT status,url FROM turns WHERE id=?",
-                                     (request["messageId"],)).fetchone()
-                    kind = getattr(exc, "kind", "worker_error")
-                    return {"ok": False, "kind": kind,
-                            "uncertain": bool(row and row["status"] == "pending"),
-                            "recoverable": bool(row and row["status"] == "pending" and row["url"])}
+                    return turn_failure(db, request, getattr(exc, "kind", "worker_error"))
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["login", "doctor", "turn", "recover", "bind", "abandon", "lease"])
+    parser.add_argument("mode", choices=["login", "doctor", "turn", "recover", "bind", "abandon", "lease", "serve"])
     parser.add_argument("--profile", required=True)
     parser.add_argument("--message-id")
     parser.add_argument("--conversation")
     parser.add_argument("--url")
+    parser.add_argument("--max-parallel", type=int)
     args = parser.parse_args()
+    if args.max_parallel is not None and args.max_parallel < 1:
+        parser.error("--max-parallel must be positive")
     os.umask(0o077)
     try:
+        if args.mode == "serve":
+            return serve(args)
         if args.mode == "lease":
             with service_lease(args.profile):
                 print(json.dumps({"ok": True}), flush=True)
