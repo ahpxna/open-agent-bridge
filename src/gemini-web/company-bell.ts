@@ -49,7 +49,8 @@ export class CompanyBell {
             if (!before || count <= (before[key] ?? 0)) continue;
             const target = companyBoss(roster, project, role);
             if (!target) continue; // Existing unconfigured TASKs retain their legacy wake behavior.
-            if (role === 'gemini' && /^\s*-\s*\[[^\]]+\]\s*Gemini(?:\s*\([^)]*\))?:/i.test(line)) continue;
+            const author = /^\s*-\s*\[[^\]]+\]\s*(Claude|Codex|Gemini)(?:\s*\([^)]*\))?:/i.exec(line)?.[1];
+            if (author?.toLowerCase() === role) continue;
             this.enqueue({event: randomUUID(), role, target, file, task: task.id, line: line.trim(), identity, since: Date.now()});
           }
         }
