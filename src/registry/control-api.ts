@@ -9,6 +9,8 @@ import {GeminiWebStore} from '../gemini-web/store.js';
 import {SessionRouter} from '../gemini-web/session-router.js';
 import {takeOver, giveBack} from '../gemini-web/takeover.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
+import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
+import {askChatGPT} from '../client/chatgpt-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
 import {latestCodexRateReading, codexLiveRateLimits} from '../gemini-web/codex-quota.js';
 import {readAgyUsageCache, fetchAgyUsage, findAgyBinary} from '../gemini-web/antigravity-run.js';
@@ -39,6 +41,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   const files = new ControlFiles(home, runtime, source, join(runtime, 'edit-history'), options.profilePath,
     () => native.userPlans().flatMap(p => p.paths.map(path => resolve(native.planRoot(p), path))));
   const journal = new ControlJournal(join(runtime, 'control-history.jsonl'));
+  const company = new CompanyRouter(runtime);
   const services = new ControlServices(home, runtime, files.ledger, options.exec, options.schedule);
   const registryUrl = options.registryUrl ?? 'http://localhost:4999', registry = new RegistryClient(registryUrl), transport = new ChannelTransport({registryUrl});
   const clients = options.clients ?? (async () => {
@@ -271,6 +274,91 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     }
     throw Error('Thao tác bên ngoài đã gửi không thể thu hồi');
   }
+  get('/company', async () => {
+    const state = company.readState();
+    const allClients = await clients();
+    const onlineProviders = new Set(allClients.filter(c => !('offline' in c && c.offline)).map(c => c.sessionContext?.provider ?? (c.agentId.startsWith('client-chatgpt-') ? 'chatgpt' : '')));
+    return {
+      owner: {name: 'Chủ tịch (User)', title: 'Chủ công ty · Người ra quyết định tối cao'},
+      bosses: BOSS_PROFILES.map(b => ({
+        ...b,
+        online: b.role === 'gemini' ? true : onlineProviders.has(b.role),
+        resting: state.resting.includes(b.role),
+        isDefaultChair: state.defaultChair.role === b.role,
+      })),
+      state,
+      chatgptOnline: onlineProviders.has('chatgpt'),
+      projects: [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])],
+      debug: company.recentDebug(20),
+      guide: AI_BLACKBOX_GUIDE,
+    };
+  });
+  write('/company/chair', req => {
+    const input = z.object({
+      action: z.enum(['set', 'rest', 'unrest']),
+      role: z.enum(['claude', 'codex', 'gemini']),
+      id: z.string().max(128).optional(),
+      project: z.string().max(512).optional(),
+    }).parse(req.body);
+    const role = input.role as BossRole;
+    if (input.action === 'set') return {ok: true, state: company.setChair(role, (input.id ?? '').trim(), input.project)};
+    return {ok: true, state: company.setResting(role, input.action === 'rest')};
+  });
+  write('/company/delegate', async req => {
+    const input = z.object({
+      project: text,
+      task: text,
+      topic: z.string().max(120).optional(),
+      prefer: z.enum(['chatgpt', 'gemini-chat']).optional(),
+      tools: z.array(z.enum(['@github', '@websearch', '@browser'])).optional(),
+      newChat: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
+    }).parse(req.body);
+    const reqObj = {
+      project: input.project,
+      task: input.task,
+      topic: input.topic,
+      prefer: input.prefer as StaffProvider | undefined,
+      tools: input.tools as AutoTool[] | undefined,
+      newChat: input.newChat,
+    };
+    if (input.dryRun) return {ok: true, preview: company.planDelegation(reqObj)};
+    const match = company.commitDelegation(reqObj);
+    const prefix = match.tools.length ? `${match.tools[0]}\n` : '';
+    const prompt = `${prefix}[Project: ${input.project}] ${input.task}\nTrả lời ngắn gọn, đúng trọng tâm.`;
+    let dispatch: unknown = null;
+    let dispatchError: string | null = null;
+    if (match.slot.provider === 'chatgpt') {
+      try {
+        dispatch = await askChatGPT(registryUrl, 'company-gui', prompt, match.slot.thread, match.slot.chatUrl);
+      } catch (e) {
+        dispatchError = e instanceof Error ? e.message : String(e);
+      }
+    }
+    return {ok: !dispatchError, match, dispatch, dispatchError};
+  });
+  write('/company/escalate', async req => {
+    const input = z.object({from: z.enum(['gemini', 'claude', 'codex']), to: z.enum(['codex', 'claude']), project: text, task: text}).parse(req.body);
+    const target = (await clients()).find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.to && a.projectPath === input.project)
+      ?? (await clients()).find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.to);
+    company.logDebug('escalate', `${input.from} → ${input.to}: ${input.task.slice(0, 120)}`, input.project);
+    if (!target) return {ok: false, error: `Không tìm thấy chat ${input.to} đang online để nhận escalate.`};
+    const message: ChannelMessage = {
+      messageId: randomUUID(),
+      conversationId: `escalate-${input.from}-${input.to}`,
+      fromAgentId: `company-${input.from}`,
+      fromAgentName: `Company (${input.from})`,
+      toAgentId: target.agentId,
+      identity: target.identity ?? 'global',
+      kind: 'chat',
+      content: `[ESCALATE ${input.from} → ${input.to}] (${input.project}) ${input.task}`,
+      createdAt: Date.now(),
+      requiresAck: true,
+      expectsResponse: false,
+    };
+    await post(message);
+    return {ok: true, toAgentId: target.agentId, messageId: message.messageId};
+  });
   api.use((error: unknown, _req: Request, res: Response, _next: express.NextFunction) => fail(res, error));
   app.use('/api/control', api);
   return {close() { if (!options.native) native.close(); if (!options.jobs) jobs.close(); if (!options.router) router.close(); }, files, journal};

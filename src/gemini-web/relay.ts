@@ -10,7 +10,7 @@ import {hasActiveMeetingWaiter} from './gemini-file-watch.js';
 import {GeminiWebWake} from './gemini-web-wake.js';
 import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
 import {archiveDone} from './meeting-file.js';
-import {chairTarget, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
+import {chairTarget, discoverMeetingFiles, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
 import {codexLiveRateLimits} from './codex-quota.js';
 import {CodexResumeQueue} from './codex-run.js';
 import {writeWorkerStatus} from './worker-status.js';
@@ -82,6 +82,7 @@ export class GeminiWebRelay {
   private meetingWatch?:MeetingWatch;
   private chairless=new Set<string>();
   private meetingClients?:{at:number;list:LiveClient[]};
+  private discoveredMeetings?:{at:number;list:string[]};
   private meetingArchivedAt?:number;
   private webWake?:GeminiWebWake;
   private webWakeErrored=false;
@@ -168,7 +169,8 @@ export class GeminiWebRelay {
     this.meetingWatch??=new MeetingWatch(statePath+'.meeting-watch.json',Number(process.env.OAB_MEETING_SETTLE_MS)||5_000);
     if(!this.meetingClients||Date.now()-this.meetingClients.at>=15_000)this.meetingClients={at:Date.now(),list:await this.registry.listAgents()};
     const watch=this.meetingWatch;
-    const candidates=MeetingWatch.candidates(liveClients(this.meetingClients.list,o.identity));
+    if(!this.discoveredMeetings||Date.now()-this.discoveredMeetings.at>=60_000)this.discoveredMeetings={at:Date.now(),list:discoverMeetingFiles()};
+    const candidates=[...new Set([...MeetingWatch.candidates(liveClients(this.meetingClients.list,o.identity)),...this.discoveredMeetings.list])];
     watch.scan(candidates);
     const waiting=watch.pending();
     const now=Date.now();

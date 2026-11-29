@@ -1,0 +1,475 @@
+<template>
+  <div class="company-page">
+    <div v-if="error" class="banner banner--error">{{ error }}</div>
+    <div v-if="notice" class="banner banner--ok">{{ notice }}</div>
+
+    <!-- TIER 1: OWNER (CHỦ TỊCH) -->
+    <section class="owner-card">
+      <div class="owner-avatar" aria-label="Ông chủ đang ngồi cười">
+        <svg viewBox="0 0 120 120" width="96" height="96" role="img">
+          <defs>
+            <linearGradient id="chairGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#475569" />
+              <stop offset="100%" stop-color="#1e293b" />
+            </linearGradient>
+            <linearGradient id="suitGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#334155" />
+              <stop offset="100%" stop-color="#0f172a" />
+            </linearGradient>
+          </defs>
+          <!-- Executive chair back -->
+          <rect x="20" y="18" width="80" height="84" rx="18" fill="url(#chairGrad)" stroke="#f59e0b" stroke-width="2.5" />
+          <!-- Chubby torso / suit -->
+          <ellipse cx="60" cy="96" rx="38" ry="26" fill="url(#suitGrad)" />
+          <!-- Shirt V & gold tie -->
+          <polygon points="48,74 72,74 60,96" fill="#f8fafc" />
+          <polygon points="57,76 63,76 65,94 60,101 55,94" fill="#f59e0b" />
+          <!-- Round chubby head -->
+          <circle cx="60" cy="52" r="24" fill="#fed7aa" />
+          <!-- Hair -->
+          <path d="M37,48 C37,30 83,30 83,48 C78,38 42,38 37,48 Z" fill="#1e293b" />
+          <!-- Ears -->
+          <circle cx="36" cy="54" r="4.5" fill="#fdba74" />
+          <circle cx="84" cy="54" r="4.5" fill="#fdba74" />
+          <!-- Happy squinting smiling eyes -->
+          <path d="M47,50 Q51,45 55,50" fill="none" stroke="#1e293b" stroke-width="2.6" stroke-linecap="round" />
+          <path d="M65,50 Q69,45 73,50" fill="none" stroke="#1e293b" stroke-width="2.6" stroke-linecap="round" />
+          <!-- Rosy chubby cheeks -->
+          <ellipse cx="44" cy="57" rx="4.5" ry="2.8" fill="#fb7185" opacity="0.55" />
+          <ellipse cx="76" cy="57" rx="4.5" ry="2.8" fill="#fb7185" opacity="0.55" />
+          <!-- Big happy laugh -->
+          <path d="M49,59 Q60,71 71,59 Z" fill="#991b1b" />
+          <path d="M51,60 Q60,64 69,60" fill="#ffffff" />
+          <!-- Crown pin -->
+          <polygon points="52,25 56,19 60,24 64,19 68,25" fill="#fbbf24" />
+        </svg>
+      </div>
+      <div class="owner-info">
+        <div class="owner-eyebrow">OWNER · CHỦ CÔNG TY</div>
+        <h1>Chủ tịch (User)</h1>
+        <p class="owner-sub">
+          Ra quyết định tối cao · Các Sếp dùng bridge như <strong>hộp đen (black-box)</strong>, tự khớp đúng chat ID nhân viên &amp; tự gắn tool phù hợp.
+        </p>
+        <div class="owner-stats">
+          <span class="pill pill--gold">Chair hiện tại: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
+          <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
+            ChatGPT Peer: <strong>{{ data?.chatgptOnline ? "Online" : "Offline" }}</strong>
+          </span>
+          <span class="pill">Nhân viên có context: <strong>{{ data?.state.staff.length ?? 0 }} / {{ data?.state.poolSize ?? 100 }}</strong></span>
+        </div>
+      </div>
+      <div class="owner-actions">
+        <button class="btn" :disabled="loading" @click="load">{{ loading ? "Đang tải…" : "Tải lại" }}</button>
+      </div>
+    </section>
+
+    <!-- TIER 2: 3 BOSSES (BAN GIÁM ĐỐC) -->
+    <section class="section">
+      <div class="section-head">
+        <h2>Ban Giám Đốc (3 Sếp) — Đổi Chair trong 1 giây</h2>
+        <span class="muted">1 nguồn chân lý duy nhất (<code>runtime/company-state.json</code>) · Không cần sửa tay 10 file</span>
+      </div>
+      <div class="boss-grid">
+        <article
+          v-for="boss in data?.bosses ?? []"
+          :key="boss.role"
+          class="boss-card"
+          :class="{ 'boss-card--chair': boss.isDefaultChair, 'boss-card--resting': boss.resting }"
+        >
+          <div class="boss-top">
+            <div>
+              <span class="boss-name">{{ boss.name }}</span>
+              <span class="boss-title">{{ boss.title }}</span>
+            </div>
+            <div class="boss-badges">
+              <span v-if="boss.isDefaultChair" class="badge badge--chair">CHAIR</span>
+              <span v-if="boss.resting" class="badge badge--rest">ĐANG NGHỈ</span>
+              <span v-else class="badge" :class="boss.online ? 'badge--ok' : 'badge--muted'">
+                {{ boss.online ? "Online" : "Chờ lệnh" }}
+              </span>
+            </div>
+          </div>
+          <p class="boss-duties">{{ boss.duties }}</p>
+          <div class="boss-controls">
+            <button
+              class="btn btn--primary"
+              :disabled="busy || boss.isDefaultChair"
+              @click="setChair(boss.role)"
+            >
+              {{ boss.isDefaultChair ? "Đang làm Chair" : "Đặt làm Chair" }}
+            </button>
+            <button
+              class="btn"
+              :disabled="busy"
+              @click="toggleRest(boss.role, !boss.resting)"
+            >
+              {{ boss.resting ? "Cho làm lại" : "Cho nghỉ" }}
+            </button>
+          </div>
+          <div v-if="boss.role === 'gemini'" class="escalate-row">
+            <input
+              v-model="escalateText"
+              class="input input--sm"
+              placeholder="Việc vướng quyền Mac (vd: launchctl kickstart / git push)…"
+            />
+            <button class="btn btn--warn" :disabled="busy || !escalateText.trim()" @click="escalateToCodex">
+              Escalate → Codex
+            </button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TIER 3: BLACK-BOX DELEGATION BOX -->
+    <section class="section panel">
+      <div class="section-head">
+        <h2>Bàn Giao Việc Black-Box (1 Nút Bấm)</h2>
+        <span class="muted">Backend tự chọn đúng chat ID nhân viên có context sẵn + tự gắn <code>@github</code> / <code>@websearch</code> / <code>@browser</code></span>
+      </div>
+      <div class="delegate-form">
+        <div class="form-row">
+          <label class="field">
+            <span>Dự án</span>
+            <select v-model="form.project" class="input">
+              <option v-for="p in projectOptions" :key="p" :value="p">{{ p }}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Chủ đề / Nhóm việc (tùy chọn)</span>
+            <input v-model="form.topic" class="input" placeholder="vd: relay-wake, chatgpt-bind, ui-dashboard" />
+          </label>
+          <label class="field">
+            <span>Nhân viên ưu tiên</span>
+            <select v-model="form.prefer" class="input">
+              <option value="chatgpt">ChatGPT (mặc định, vô hạn)</option>
+              <option value="gemini-chat">Gemini Chat</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>Yêu cầu giao việc (Sếp chỉ cần nói việc cần làm)</span>
+          <textarea
+            v-model="form.task"
+            class="input textarea"
+            rows="2"
+            placeholder="vd: Review PR #6 và sửa lỗi TypeScript ở src/gemini-web/company-call.ts…"
+          />
+        </label>
+        <div class="delegate-footer">
+          <label class="checkbox">
+            <input v-model="form.newChat" type="checkbox" />
+            <span>Ép mở chat nhân viên mới (mặc định tái dùng đúng nhân viên đã có context)</span>
+          </label>
+          <div class="delegate-btns">
+            <button class="btn" :disabled="busy || !form.task.trim()" @click="previewDelegate">Xem trước định tuyến</button>
+            <button class="btn btn--primary" :disabled="busy || !form.task.trim()" @click="sendDelegate">
+              Giao việc ngay
+            </button>
+          </div>
+        </div>
+        <div v-if="preview" class="preview-box">
+          <strong>Định tuyến tự động:</strong>
+          <span>{{ preview.reused ? "Tái dùng nhân viên cũ" : "Cấp bot mới từ pool 100" }}</span> ·
+          <code>{{ preview.slot.staffId }}</code> ·
+          thread <code>{{ preview.slot.thread }}</code> ·
+          tools: <code>{{ preview.tools.length ? preview.tools.join(", ") : "chỉ văn bản" }}</code>
+        </div>
+      </div>
+    </section>
+
+    <!-- TIER 4: 100-BOT STAFF POOL -->
+    <section class="section panel">
+      <div class="section-head">
+        <h2>Đội Nhân Viên ({{ data?.state.poolSize ?? 100 }} Bot Pool — ChatGPT &amp; Gemini Chat)</h2>
+        <span class="muted">Xanh lá: đang giữ context dự án · Xám: slot dự phòng sẵn sàng cấp mới</span>
+      </div>
+      <div class="bot-grid" aria-label="100 bot staff pool">
+        <div
+          v-for="slotIndex in (data?.state.poolSize ?? 100)"
+          :key="slotIndex"
+          class="bot-cell"
+          :class="botCellClass(slotIndex - 1)"
+          :title="botCellTitle(slotIndex - 1)"
+        >
+          {{ slotIndex }}
+        </div>
+      </div>
+      <div v-if="(data?.state.staff.length ?? 0) > 0" class="staff-table-wrap">
+        <table class="staff-table">
+          <thead>
+            <tr>
+              <th>Bot ID</th>
+              <th>Loại</th>
+              <th>Dự án</th>
+              <th>Thread / Chat ID</th>
+              <th>Context (Topics)</th>
+              <th>Tool gần nhất</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="s in data?.state.staff ?? []" :key="s.staffId">
+              <td><code>{{ s.staffId }}</code></td>
+              <td>{{ s.provider }}</td>
+              <td class="mono-sm">{{ shortPath(s.project) }}</td>
+              <td><code>{{ s.thread }}</code></td>
+              <td>{{ s.topics.slice(0, 5).join(", ") || "—" }}</td>
+              <td><code>{{ s.lastTools.join(", ") || "—" }}</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="muted empty-hint">Chưa có nhân viên nào được cấp context. Bấm "Giao việc ngay" ở trên để backend tự cấp và nhớ chat ID.</p>
+    </section>
+
+    <!-- TIER 5: AI-FRIENDLY CHEAT-SHEET + 1-PLACE DEBUG LOG -->
+    <section class="bottom-grid">
+      <div class="panel">
+        <div class="section-head">
+          <h2>AI Quick-Card (&lt;60 token)</h2>
+          <button class="btn btn--sm" @click="copyGuide">Chép</button>
+        </div>
+        <pre class="guide-box">{{ data?.guide }}</pre>
+      </div>
+      <div class="panel">
+        <div class="section-head">
+          <h2>Debug Tập Trung (1 chỗ duy nhất)</h2>
+          <span class="muted"><code>runtime/logs/company-router.jsonl</code></span>
+        </div>
+        <div v-if="(data?.debug.length ?? 0) === 0" class="muted">Chưa có sự kiện nào.</div>
+        <ul v-else class="debug-list">
+          <li v-for="(d, idx) in data?.debug ?? []" :key="idx">
+            <span class="debug-ts">{{ d.ts.slice(11, 19) }}</span>
+            <span class="debug-act">{{ d.action }}</span>
+            <span class="debug-detail">{{ d.detail }}</span>
+          </li>
+        </ul>
+      </div>
+    </section>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from "vue";
+import { useControlStore } from "@/stores/control";
+
+const control = useControlStore();
+const loading = ref(false);
+const busy = ref(false);
+const error = ref("");
+const notice = ref("");
+const data = ref<any>(null);
+const preview = ref<any>(null);
+const escalateText = ref("");
+
+const form = reactive({
+  project: "/Users/phanan/AgentBridge",
+  topic: "",
+  prefer: "chatgpt",
+  task: "",
+  newChat: false,
+});
+
+const projectOptions = computed(() => {
+  const list = data.value?.projects ?? [];
+  return list.length ? list : ["/Users/phanan/AgentBridge", "/Users/phanan/job-apply-os", "/Users/phanan/HackPrinceton"];
+});
+
+function shortPath(p: string) {
+  return p.replace(/^\/Users\/[^/]+\//, "~/");
+}
+
+function botCellClass(idx: number) {
+  const s = data.value?.state?.staff?.[idx];
+  if (!s) return "bot-cell--empty";
+  return s.status === "busy" ? "bot-cell--busy" : "bot-cell--active";
+}
+
+function botCellTitle(idx: number) {
+  const s = data.value?.state?.staff?.[idx];
+  if (!s) return `Bot #${idx + 1}: sẵn sàng`;
+  return `${s.staffId} (${s.provider}) · ${shortPath(s.project)} · thread=${s.thread} · topics: ${s.topics.join(", ")}`;
+}
+
+async function load() {
+  loading.value = true;
+  error.value = "";
+  try {
+    data.value = await control.request("/company");
+    if (data.value?.projects?.length && !data.value.projects.includes(form.project)) {
+      form.project = data.value.projects[0];
+    }
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function setChair(role: string) {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    await control.request("/company/chair", { action: "set", role, project: "all" });
+    notice.value = `Đã đổi Chair sang ${role.toUpperCase()} cho toàn công ty.`;
+    await load();
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function toggleRest(role: string, rest: boolean) {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    await control.request("/company/chair", { action: rest ? "rest" : "unrest", role });
+    notice.value = rest ? `Đã cho ${role.toUpperCase()} nghỉ (tự bỏ qua khi wake).` : `Đã bật lại ${role.toUpperCase()}.`;
+    await load();
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function previewDelegate() {
+  busy.value = true;
+  error.value = "";
+  try {
+    const res = await control.request("/company/delegate", { ...form, dryRun: true });
+    preview.value = res.preview;
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function sendDelegate() {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    const res = await control.request("/company/delegate", { ...form, dryRun: false });
+    preview.value = res.match;
+    notice.value = res.ok
+      ? `Đã giao việc cho ${res.match.slot.staffId} (thread: ${res.match.slot.thread}, tools: ${res.match.tools.join(", ") || "none"}).`
+      : `Đã ghi nhận định tuyến ${res.match.slot.staffId}, nhưng peer báo: ${res.dispatchError}`;
+    form.task = "";
+    await load();
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function escalateToCodex() {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    const res = await control.request("/company/escalate", {
+      from: "gemini",
+      to: "codex",
+      project: form.project,
+      task: escalateText.value.trim(),
+    });
+    if (res.ok) {
+      notice.value = `Đã escalate sang Codex (${res.toAgentId}).`;
+      escalateText.value = "";
+    } else {
+      error.value = res.error ?? "Escalate thất bại";
+    }
+    await load();
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function copyGuide() {
+  if (!data.value?.guide) return;
+  try {
+    await navigator.clipboard.writeText(data.value.guide);
+    notice.value = "Đã chép AI Quick-Card (<60 token).";
+  } catch {}
+}
+
+onMounted(() => { void load(); });
+</script>
+
+<style scoped>
+.company-page { max-width: 1220px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 18px; }
+.banner { padding: 10px 14px; border-radius: 8px; font-size: 0.9rem; font-weight: 600; }
+.banner--error { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; }
+.banner--ok { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.4); color: #6ee7b7; }
+.owner-card { display: flex; align-items: center; gap: 18px; padding: 18px 22px; border-radius: 14px; background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(30, 41, 59, 0.7)); border: 1px solid rgba(245, 158, 11, 0.4); }
+.owner-avatar { flex-shrink: 0; border-radius: 14px; overflow: hidden; background: rgba(15, 23, 42, 0.6); padding: 4px; }
+.owner-info { flex: 1; }
+.owner-eyebrow { font-size: 0.72rem; letter-spacing: 0.08em; color: #fbbf24; font-weight: 700; }
+.owner-info h1 { margin: 2px 0 4px; font-size: 1.45rem; }
+.owner-sub { margin: 0 0 10px; font-size: 0.9rem; opacity: 0.88; }
+.owner-stats { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill { padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; background: rgba(148, 163, 184, 0.15); border: 1px solid rgba(148, 163, 184, 0.28); }
+.pill--gold { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
+.pill--ok { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.4); color: #6ee7b7; }
+.pill--warn { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+.section { display: flex; flex-direction: column; gap: 10px; }
+.section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.section-head h2 { margin: 0; font-size: 1.05rem; }
+.muted { font-size: 0.8rem; opacity: 0.72; }
+.panel { padding: 16px; border-radius: 12px; background: rgba(30, 41, 59, 0.45); border: 1px solid rgba(148, 163, 184, 0.22); }
+.boss-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.boss-card { padding: 16px; border-radius: 12px; background: rgba(30, 41, 59, 0.55); border: 1px solid rgba(148, 163, 184, 0.25); display: flex; flex-direction: column; gap: 10px; }
+.boss-card--chair { border-color: rgba(245, 158, 11, 0.7); box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25); }
+.boss-card--resting { opacity: 0.68; }
+.boss-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.boss-name { display: block; font-size: 1.1rem; font-weight: 700; }
+.boss-title { display: block; font-size: 0.82rem; color: #93c5fd; }
+.boss-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+.badge { padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
+.badge--chair { background: #f59e0b; color: #111827; }
+.badge--rest { background: #64748b; color: #fff; }
+.badge--ok { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; }
+.badge--muted { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
+.boss-duties { margin: 0; font-size: 0.85rem; line-height: 1.45; opacity: 0.88; flex: 1; }
+.boss-controls { display: flex; gap: 8px; }
+.escalate-row { display: flex; gap: 6px; margin-top: 4px; }
+.delegate-form { display: flex; flex-direction: column; gap: 10px; }
+.form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; }
+.input { padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.3); background: rgba(15, 23, 42, 0.75); color: inherit; font-size: 0.86rem; }
+.input--sm { padding: 6px 8px; font-size: 0.8rem; flex: 1; }
+.textarea { resize: vertical; font-family: inherit; }
+.delegate-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.checkbox { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; }
+.delegate-btns { display: flex; gap: 8px; }
+.preview-box { padding: 8px 12px; border-radius: 8px; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); font-size: 0.84rem; }
+.btn { padding: 7px 12px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.35); background: rgba(51, 65, 85, 0.6); color: inherit; cursor: pointer; font-size: 0.82rem; font-weight: 600; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn--primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+.btn--warn { background: #d97706; border-color: #f59e0b; color: #fff; }
+.btn--sm { padding: 4px 9px; font-size: 0.75rem; }
+.bot-grid { display: grid; grid-template-columns: repeat(20, minmax(0, 1fr)); gap: 4px; }
+.bot-cell { height: 24px; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-size: 0.64rem; font-family: var(--font-mono); }
+.bot-cell--empty { background: rgba(148, 163, 184, 0.1); color: rgba(148, 163, 184, 0.55); }
+.bot-cell--active { background: rgba(16, 185, 129, 0.28); border: 1px solid rgba(16, 185, 129, 0.6); color: #a7f3d0; font-weight: 700; }
+.bot-cell--busy { background: rgba(245, 158, 11, 0.3); border: 1px solid rgba(245, 158, 11, 0.7); color: #fde68a; font-weight: 700; }
+.staff-table-wrap { overflow-x: auto; margin-top: 8px; }
+.staff-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+.staff-table th, .staff-table td { text-align: left; padding: 7px 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }
+.mono-sm { font-family: var(--font-mono); font-size: 0.76rem; }
+.empty-hint { margin: 6px 0 0; }
+.bottom-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+.guide-box { margin: 0; white-space: pre-wrap; font-family: var(--font-mono); font-size: 0.78rem; padding: 10px; border-radius: 8px; background: rgba(15, 23, 42, 0.7); line-height: 1.5; }
+.debug-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; font-size: 0.78rem; }
+.debug-list li { display: flex; gap: 8px; align-items: baseline; }
+.debug-ts { font-family: var(--font-mono); opacity: 0.6; }
+.debug-act { font-family: var(--font-mono); font-weight: 700; color: #93c5fd; }
+.debug-detail { opacity: 0.9; }
+</style>

@@ -3,12 +3,13 @@ import { ChatGPTBridgeService, normalizeChatGPTOptions, runChatGPTWorker } from 
 
 export function registerChatGPTCommand(program: Command): void {
   const chat = program.command("chatgpt").description("ChatGPT provider using a dedicated background browser");
-  for (const mode of ["login", "doctor", "start", "recover", "bind"] as const) {
+  for (const mode of ["login", "doctor", "start", "recover", "bind", "abandon"] as const) {
     chat.command(mode)
       .description(mode === "login" ? "Explicitly open a dedicated browser for manual login" :
         mode === "doctor" ? "Check signed-in headless browser without sending a prompt" :
         mode === "recover" ? "Verify a pending turn against a saved chat URL" :
         mode === "bind" ? "Bind a bridge conversation ID to an existing ChatGPT chat URL or ID" :
+        mode === "abandon" ? "Clear stuck pending turn(s) in SQLite so subsequent turns are not blocked by prior_turn_unresolved" :
         "Register ChatGPT as a background peer; never opens a visible browser")
       .option("--project <path>", "Project path", process.cwd())
       .option("--registry-url <url>", "Trusted local registry", "http://localhost:4999")
@@ -16,8 +17,8 @@ export function registerChatGPTCommand(program: Command): void {
       .option("--python <path>", "Python with Playwright installed")
       .option("--model <name>", "Required ChatGPT model", "gpt-6.2")
       .option("--effort <level>", "Required reasoning effort", "high")
-      .option("--message-id <id>", "Pending message ID (recover only)")
-      .option("--conversation <id>", "Bridge conversation ID (bind only)")
+      .option("--message-id <id>", "Pending message ID (recover/abandon)")
+      .option("--conversation <id>", "Bridge conversation ID (bind/abandon)")
       .option("--url <url>", "Saved ChatGPT URL or chat ID (recover/bind)")
       .action(async (options) => {
         try {
@@ -26,8 +27,10 @@ export function registerChatGPTCommand(program: Command): void {
           if (mode !== "start") {
             if (mode === "recover" && (!options.messageId || !options.url)) throw new Error("recover needs --message-id and --url");
             if (mode === "bind" && (!options.conversation || !options.url)) throw new Error("bind needs --conversation and --url");
+            if (mode === "abandon" && !options.messageId && !options.conversation) throw new Error("abandon needs --message-id or --conversation");
             const payload = mode === "recover" ? {messageId: options.messageId, url: options.url}
-              : mode === "bind" ? {conversation: options.conversation, url: options.url} : undefined;
+              : mode === "bind" ? {conversation: options.conversation, url: options.url}
+              : mode === "abandon" ? {messageId: options.messageId, conversation: options.conversation} : undefined;
             const result = await runChatGPTWorker(o, mode, payload);
             console.log(result.ok ? "ChatGPT " + mode + " OK" : "ChatGPT " + mode + " failed: " + result.kind);
             if (!result.ok) process.exitCode = 1;

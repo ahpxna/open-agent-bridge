@@ -1,5 +1,5 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeFileSync} from 'node:fs';
+import {closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname, join, sep} from 'node:path';
 import type {AgentRegistration} from '../types/messages.js';
@@ -78,6 +78,22 @@ export function meetingRoom(projectPath:string,home=canonicalize(homedir())):str
     if(parent===dir||!parent.startsWith(home+sep))return undefined;
     dir=parent;
   }
+}
+
+const SKIP_DISCOVER_DIRS=new Set(['Library','Applications','Movies','Music','Pictures','Public','Desktop','Downloads','node_modules','.git']);
+/** Finds ~/gemini.md and ~/<project>/gemini.md across top-level folders in home so the background
+ * relay watches every project's gemini.md even when no Claude/Codex chat is currently open. */
+export function discoverMeetingFiles(home=canonicalize(homedir())):string[]{
+  const found:string[]=[];
+  const check=(dir:string)=>{const f=join(dir,'gemini.md');try{if(lstatSync(f).isFile())found.push(f);}catch{/* absent */}};
+  check(home);
+  let entries;
+  try{entries=readdirSync(home,{withFileTypes:true});}catch{return found;}
+  for(const e of entries){
+    if(!e.isDirectory()||e.name.startsWith('.')||SKIP_DISCOVER_DIRS.has(e.name))continue;
+    check(join(home,e.name));
+  }
+  return found;
 }
 
 type Client=AgentRegistration&{healthy?:boolean};

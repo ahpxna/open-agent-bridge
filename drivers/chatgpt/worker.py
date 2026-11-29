@@ -22,6 +22,25 @@ import page_driver as driver
 ROOT = Path.home() / ".open-agent-bridge" / "chatgpt"
 TARGET = "bridge-owned-page"
 MAX_THREAD_TURNS = 40
+BIND_URL_WAIT_SECONDS = 600
+SIDEBAR_SCAN_LIMIT = 5
+
+SIDEBAR_LINKS_FN = r"""() => {
+  const seen = new Set();
+  const urls = [];
+  for (const a of document.querySelectorAll('a[href*="/c/"]')) {
+    const href = a.href || a.getAttribute('href') || '';
+    if (!href) continue;
+    try {
+      const full = new URL(href, location.origin).href;
+      if (seen.has(full)) continue;
+      seen.add(full);
+      urls.push(full);
+      if (urls.length >= %d) break;
+    } catch {}
+  }
+  return urls;
+}"""
 
 class Blocked(RuntimeError):
     def __init__(self, kind):
@@ -257,6 +276,51 @@ def activate_tool(page, tool_name, timeout=3.0):
         time.sleep(0.2)
     raise Blocked("required_tool_not_verified")
 
+def settle_from_db(db, request):
+    """Settle any turn whose outcome SQLite already decides, without launching Chrome."""
+    validate_request(request)
+    mid, conv = request["messageId"], request["conversationId"]
+    fingerprint = digest(request)
+    row = db.execute("SELECT * FROM turns WHERE id=?", (mid,)).fetchone()
+    if row:
+        if row["fingerprint"] != fingerprint:
+            return {"ok": False, "kind": "message_id_collision", "uncertain": False, "recoverable": False}
+        if row["status"] == "done":
+            return {"ok": True, "reply": row["reply"], "url": row["url"]}
+        if row["status"] == "failed":
+            return {"ok": False, "kind": "conversation_full", "uncertain": False, "recoverable": False}
+        if row["status"] == "abandoned":
+            return {"ok": False, "kind": "turn_abandoned", "uncertain": False, "recoverable": False}
+        if row["status"] == "pending" and not row["url"]:
+            return {"ok": False, "kind": "manual_reconciliation_required", "uncertain": True, "recoverable": False}
+        return None
+    if db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
+        return {"ok": False, "kind": "prior_turn_unresolved", "uncertain": False, "recoverable": False}
+    return None
+
+def find_chat_url_by_marker(transport, page, marker, limit=SIDEBAR_SCAN_LIMIT):
+    """Scan up to `limit` newest sidebar chats, opening each at most once, to bind a turn by marker."""
+    raw_links = page._eval(SIDEBAR_LINKS_FN % int(limit))
+    if not isinstance(raw_links, list):
+        return None, None
+    visited = set()
+    for raw in raw_links:
+        if len(visited) >= limit:
+            break
+        try:
+            cand_url = safe_chat_url(str(raw))
+        except Blocked:
+            continue
+        if not cand_url or cand_url in visited:
+            continue
+        visited.add(cand_url)
+        transport.navigate(TARGET, cand_url)
+        cand_page = driver.ChatGPTPage(transport, TARGET)
+        cand_state = cand_page.wait_loaded()
+        if marker_matches(cand_state, marker):
+            return cand_url, cand_page
+    return None, None
+
 def finish(db, message_id, reply, url):
     with db:
         db.execute("UPDATE turns SET status='done', reply=?, url=? WHERE id=?",
@@ -299,6 +363,8 @@ def _execute_turn(db, transport, request):
             return {"ok": True, "reply": row["reply"], "url": row["url"]}
         if row["status"] == "failed":
             raise Blocked("conversation_full")
+        if row["status"] == "abandoned":
+            raise Blocked("turn_abandoned")
         if not row["url"]:
             raise Blocked("manual_reconciliation_required")
         transport.navigate(TARGET, row["url"])
@@ -376,7 +442,7 @@ def _execute_turn(db, transport, request):
     clicked = page._eval(driver.CLICK_FN % json.dumps("send"))
     if not clicked.get("ok"):
         raise Blocked("send_uncertain")
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + BIND_URL_WAIT_SECONDS
     while time.monotonic() < deadline:
         state = page.state()
         page.check_blockers(state)
@@ -390,6 +456,14 @@ def _execute_turn(db, transport, request):
                 raise Blocked("conversation_mismatch")
             return finish(db, mid, reply, url)
         time.sleep(driver.POLL_SECONDS)
+    found_url, found_page = find_chat_url_by_marker(transport, page, marker)
+    if found_url and found_page:
+        bind_url(db, conv, mid, found_url)
+        transport.expected = found_url
+        reply, end_url = wait_for_answer(found_page, marker, before.get("assistantCount", 0))
+        if end_url != found_url:
+            raise Blocked("conversation_mismatch")
+        return finish(db, mid, reply, found_url)
     raise Blocked("send_uncertain")
 
 def select_transport(platform=None, env=None):
@@ -550,17 +624,24 @@ def run(args, request=None):
         with locked_profile(args.profile) as root, contextlib.closing(open_db(root)) as db:
             url = bind_conversation(db, args.conversation, args.url)
             return {"ok": True, "conversation": args.conversation, "url": url}
+    if args.mode == "abandon":
+        with locked_profile(args.profile) as root, contextlib.closing(open_db(root)) as db:
+            with db:
+                if args.message_id:
+                    cur = db.execute("UPDATE turns SET status='abandoned' WHERE id=? AND status='pending'", (args.message_id,))
+                elif args.conversation:
+                    cur = db.execute("UPDATE turns SET status='abandoned' WHERE conversation=? AND status='pending'", (args.conversation,))
+                else:
+                    raise Blocked("invalid_request")
+            return {"ok": True, "abandoned": cur.rowcount}
     from playwright.sync_api import sync_playwright
     transport_kind = select_transport()
     with (service_lease(args.profile) if args.mode in ("login", "recover") else contextlib.nullcontext()), locked_profile(args.profile) as root:
         with contextlib.closing(open_db(root)) as db:
             if request:
-                validate_request(request)
-                row = db.execute("SELECT * FROM turns WHERE id=?", (request["messageId"],)).fetchone()
-                if row and row["fingerprint"] != digest(request):
-                    raise Blocked("message_id_collision")
-                if row and row["status"] == "done":
-                    return {"ok": True, "reply": row["reply"], "url": row["url"]}
+                settled = settle_from_db(db, request)
+                if settled is not None:
+                    return settled
             with sync_playwright() as pw, open_page(pw, root, args.mode, transport_kind) as page:
                 transport = HeadlessTransport(page)
                 if args.mode == "login":
@@ -603,7 +684,7 @@ def run(args, request=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["login", "doctor", "turn", "recover", "bind", "lease"])
+    parser.add_argument("mode", choices=["login", "doctor", "turn", "recover", "bind", "abandon", "lease"])
     parser.add_argument("--profile", required=True)
     parser.add_argument("--message-id")
     parser.add_argument("--conversation")

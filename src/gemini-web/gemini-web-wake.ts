@@ -12,20 +12,26 @@ import {parseMeetingFile} from './meeting-watch.js';
 const CHAT_ID_RE = /c_([0-9a-f]{16})/;
 const OPEN_STATUS_RE = /^(open|doing)\b/i;
 const COOLDOWN_MS = 60_000;
+const QUOTA_COOLDOWN_MS = 15 * 60_000;
+const ERROR_COOLDOWN_MS = 5 * 60_000;
 const NAV_TIMEOUT_MS = 30_000;
 const READY_TIMEOUT_MS = 20_000;
 const TOTAL_TIMEOUT_MS = 60_000;
 const POST_SEND_WAIT_MS = 10_000;
 const HISTORY_TIMEOUT_MS = 12_000;
+const QUOTA_RE = /(?:usage|rate)\s+limit|limit\s+reached|reached\s+your\s+limit|available\s+again|try\s+again\s+(?:later|at|in)|hết\s+lượt/i;
 
 export type WakeSendResult =
   | 'sent'
   | 'busy'
+  | 'quota'
   | 'logged_out'
   | 'captcha'
   | 'chat_not_found'
   | 'no_send_box'
   | 'error';
+
+const PAUSE_REASONS = new Set<WakeSendResult>(['logged_out', 'captcha', 'chat_not_found']);
 
 export interface ChatToWake {
   chat: string;
@@ -173,6 +179,15 @@ async function isCaptcha(page: Page): Promise<boolean> {
   }
 }
 
+async function isQuotaLimited(page: Page): Promise<boolean> {
+  try {
+    const text = await page.evaluate(() => (document.body?.innerText || '').slice(-3000));
+    return QUOTA_RE.test(text);
+  } catch {
+    return false;
+  }
+}
+
 async function lastBubbleHasWakeUp(page: Page): Promise<boolean> {
   const selectors = [
     'user-query',
@@ -262,8 +277,9 @@ async function sendOnce(chat: string, profileDir: string): Promise<WakeSendResul
     // An id that is not a real web chat opens an empty new chat: typing there would start a new conversation.
     if ((await queries.count()) === 0 || new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
     if (await isVisible(page.locator('button[aria-label*="Stop"]'))) return 'busy';
+    if (await isQuotaLimited(page)) return 'quota';
     if (!box) box = await findSendBox(page);
-    if (!box) return 'no_send_box';
+    if (!box) return (await isQuotaLimited(page)) ? 'quota' : 'no_send_box';
 
     const before = await queries.count();
     await box.click();
@@ -274,7 +290,7 @@ async function sendOnce(chat: string, profileDir: string): Promise<WakeSendResul
         return new URL(page.url()).pathname === expectedPath ? 'sent' : 'chat_not_found';
       await page.waitForTimeout(400);
     }
-    return 'no_send_box';
+    return (await isQuotaLimited(page)) ? 'quota' : 'no_send_box';
   } catch {
     return 'error';
   } finally {
@@ -351,8 +367,14 @@ export class GeminiWebWake {
       if (result === 'busy' && !entry.retried && !next.due[chat]) {
         next.due[chat] = {at: now + COOLDOWN_MS, task: entry.task, file: entry.file, retried: true};
       }
-      const failed = result !== 'sent' && result !== 'busy';
-      if (failed) next.paused = {reason: result, chat, entry, at: now};
+      // Transient quota / disabled composer / error: back off and auto-retry instead of pausing forever.
+      const transient = result === 'quota' || result === 'no_send_box' || result === 'error';
+      if (transient) {
+        const backoff = result === 'error' ? ERROR_COOLDOWN_MS : QUOTA_COOLDOWN_MS;
+        next.sentAt[chat] = now;
+        next.due[chat] = {at: now + backoff, task: entry.task, file: entry.file};
+      }
+      if (PAUSE_REASONS.has(result)) next.paused = {reason: result, chat, entry, at: now};
       this.commit(next);
 
       if (result === 'sent') {
@@ -373,6 +395,16 @@ export class GeminiWebWake {
           error_code: null,
           message: `${entry.task} (${entry.file}) → ${chat}${entry.retried ? ' (already retried)' : ' (re-queued 60s)'}`,
         });
+      } else if (transient) {
+        const mins = Math.round((result === 'error' ? ERROR_COOLDOWN_MS : QUOTA_COOLDOWN_MS) / 60_000);
+        writeEvent({
+          component: 'gemini_web_wake',
+          step: 'send',
+          event: result,
+          outcome: 'wait',
+          error_code: result,
+          message: `${entry.task} (${entry.file}) → ${chat}: ${result}; auto-retry in ${mins}m`,
+        });
       } else {
         writeEvent({
           component: 'gemini_web_wake',
@@ -389,11 +421,22 @@ export class GeminiWebWake {
     }
   }
 
-  /** While paused nothing is sent. A login Chrome on the profile (opened from the popup or by
-   * `oab gemini-web login`) that is then quit ends the pause, and the failed wake goes out once more. */
+  /** While paused nothing is sent. Clearing `paused` on disk, or opening and quitting a login Chrome
+   * on the profile, ends the pause and sends the pending wake once more. */
   private resume(): boolean {
     const p = this.state.paused;
     if (!p) return true;
+    try {
+      const disk = JSON.parse(readFileSync(this.statePath, 'utf8')) as Partial<WakeState>;
+      if (!disk.paused) {
+        const next: WakeState = structuredClone(this.state);
+        delete next.paused;
+        next.due[p.chat] ??= {...p.entry, at: this.now()};
+        this.commit(next);
+        writeEvent({component: 'gemini_web_wake', step: 'resume', event: 'resumed', outcome: 'ok', error_code: null, message: `cleared on disk after ${p.reason}; resending to ${p.chat}`});
+        return true;
+      }
+    } catch { /* ignore unreadable disk state */ }
     const inUse = profileInUse(this.profileDir);
     if (inUse || !p.loginSeen) {
       if (inUse && !p.loginSeen) this.commit({...structuredClone(this.state), paused: {...p, loginSeen: true}});

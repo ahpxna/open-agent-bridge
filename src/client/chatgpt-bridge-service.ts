@@ -26,6 +26,33 @@ export interface WorkerResult {
   recoverable?: boolean;
 }
 const FULL_SCAN_MS = 5 * 60_000;
+export const BACKOFF_SCHEDULE_MS = [60_000, 120_000, 240_000, 480_000, 900_000] as const;
+export const GIVE_UP_MS = 45 * 60_000;
+
+export interface RetryState {
+  firstAt: number;
+  attempts: number;
+  nextAt: number;
+}
+
+export function nextBackoffMs(attempt: number): number {
+  const idx = Math.max(0, Math.min(attempt, BACKOFF_SCHEDULE_MS.length - 1));
+  return BACKOFF_SCHEDULE_MS[idx];
+}
+
+export function recordPendingRetry(
+  prev: RetryState | undefined,
+  now = Date.now(),
+): { giveUp: boolean; state: RetryState } {
+  const firstAt = prev?.firstAt ?? now;
+  const attempts = (prev?.attempts ?? 0) + 1;
+  if (now - firstAt >= GIVE_UP_MS) {
+    return { giveUp: true, state: { firstAt, attempts, nextAt: Infinity } };
+  }
+  const delay = nextBackoffMs(attempts - 1);
+  return { giveUp: false, state: { firstAt, attempts, nextAt: now + delay } };
+}
+
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const workerPath = fileURLToPath(new URL("../../drivers/chatgpt/worker.py", import.meta.url));
 
@@ -55,7 +82,7 @@ function pythonPath(o: ChatGPTOptions): string {
   return o.python ?? resolve(homedir(), ".open-agent-bridge", "chatgpt-venv", "bin", "python");
 }
 
-export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "turn" | "recover" | "bind",
+export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "turn" | "recover" | "bind" | "abandon",
                                  request?: object): Promise<WorkerResult> {
   return new Promise((resolveResult, reject) => {
     const args = [workerPath, mode, "--profile", profileKey(o)];
@@ -65,6 +92,10 @@ export function runChatGPTWorker(o: ChatGPTOptions, mode: "login" | "doctor" | "
     } else if (mode === "bind") {
       const r = request as { conversation: string; url: string };
       args.push("--conversation", r.conversation, "--url", r.url);
+    } else if (mode === "abandon") {
+      const r = request as { messageId?: string; conversation?: string };
+      if (r.messageId) args.push("--message-id", r.messageId);
+      if (r.conversation) args.push("--conversation", r.conversation);
     }
     const child = spawn(pythonPath(o), args, {
       shell: false,
@@ -109,7 +140,7 @@ export class ChatGPTBridgeService {
   private stopped = false;
   private lease?: ChildProcess;
   private readonly active = new Map<string, ChannelMessage>();
-  private readonly blockedUntil = new Map<string, number>();
+  private readonly retries = new Map<string, RetryState>();
   // Conversations with an unfinished ChatGPT request; a full registry sweep runs only at start,
   // on reconnect and every FULL_SCAN_MS, so idle polling does not read every conversation.
   private readonly watched = new Set<string>();
@@ -208,10 +239,11 @@ export class ChatGPTBridgeService {
         if (this.stopped) return;
         if (!acceptsChatGPT(message, this.agentId, this.o.identity) || terminal.has(message.messageId) ||
             this.active.has(message.messageId)) continue;
-        if ((this.blockedUntil.get(message.messageId) ?? 0) > Date.now()) break;
+        const retry = this.retries.get(message.messageId);
+        if (retry && retry.nextAt > Date.now()) break;
         const existingReply = snap.messages.find(m => m.messageId === replyId(this.agentId, message) &&
           m.fromAgentId === this.agentId && m.toAgentId === message.fromAgentId && m.replyTo === message.messageId);
-        if (existingReply) { await this.ack(message, "answered", "Recovered persisted reply"); continue; }
+        if (existingReply) { await this.ack(message, "answered", "Recovered persisted reply"); this.retries.delete(message.messageId); continue; }
         this.active.set(message.messageId, message);
         try { if (!(await this.handle(message))) break; }
         finally { this.active.delete(message.messageId); }
@@ -221,6 +253,20 @@ export class ChatGPTBridgeService {
   private async ack(m: ChannelMessage, state: "delivered_to_bridge" | "answered" | "failed", detail: string): Promise<void> {
     await this.transport.postChannelAck({ conversationId: m.conversationId, messageId: m.messageId,
       actorId: this.agentId, actorType: "bridge", state, detail });
+  }
+  private async deferOrGiveUp(m: ChannelMessage, reason: string): Promise<boolean> {
+    const { giveUp, state } = recordPendingRetry(this.retries.get(m.messageId));
+    if (giveUp) {
+      this.retries.delete(m.messageId);
+      await runChatGPTWorker(this.o, "abandon", { messageId: m.messageId }).catch(() => {});
+      console.error("[chatgpt] giving up " + m.messageId + " after 45m (abandoned in DB): " + reason);
+      await this.ack(m, "failed", "ChatGPT: gave up after 45m (" + reason + "); not resent");
+      return true;
+    }
+    this.retries.set(m.messageId, state);
+    const waitMin = Math.max(1, Math.round((state.nextAt - Date.now()) / 60_000));
+    console.error("[chatgpt] pending " + m.messageId + ": " + reason + "; retry #" + state.attempts + " in " + waitMin + "m (no resend)");
+    return false;
   }
   private async handle(m: ChannelMessage): Promise<boolean> {
     await this.ack(m, "delivered_to_bridge", "Queued for dedicated ChatGPT Web session");
@@ -233,22 +279,20 @@ export class ChatGPTBridgeService {
       });
     } catch {
       // A crash can occur after dispatch. Worker journal decides recovery next scan.
-      this.blockedUntil.set(m.messageId, Date.now() + 60_000);
-      return false;
+      return this.deferOrGiveUp(m, "worker_error");
     }
     if (!result.ok) {
       if (result.uncertain || result.recoverable || result.kind === "profile_busy") {
-        console.error("[chatgpt] pending " + m.messageId + ": " + result.kind + "; no resend");
-        this.blockedUntil.set(m.messageId, Date.now() + 60_000);
-        return false;
+        return this.deferOrGiveUp(m, result.kind ?? "pending");
       }
       await this.ack(m, "failed", "ChatGPT: " + (result.kind ?? "unknown_error") +
         (result.uncertain ? "; manual reconciliation required; not resent" : ""));
-      this.blockedUntil.delete(m.messageId);
+      this.retries.delete(m.messageId);
       return true;
     }
     if (typeof result.reply !== "string" || !result.reply.trim()) {
       await this.ack(m, "failed", "ChatGPT returned no verified response");
+      this.retries.delete(m.messageId);
       return true;
     }
     // Stable message ID uses registry's existing idempotent create contract.
@@ -259,7 +303,7 @@ export class ChatGPTBridgeService {
       identity: this.o.identity,
     });
     await this.ack(m, "answered", "Verified ChatGPT response");
-    this.blockedUntil.delete(m.messageId);
+    this.retries.delete(m.messageId);
     return true;
   }
   async stop(): Promise<void> {

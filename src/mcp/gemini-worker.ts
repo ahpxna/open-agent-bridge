@@ -48,10 +48,10 @@ export function createGeminiWorkerServer(statePath:string,opts:{registryUrl?:str
     async({file,id,text,status,chat,wake})=>meetingRun('append_log',()=>{const f=meetingFile(file),who=chat&&/^c_[0-9a-f]{16}$/.test(chat)?`Gemini (${chat})`:'Gemini';const shouldWake=wake===true||(status!==undefined&&/^(done|blocked)\b/i.test(status.trim()));const body=shouldWake&&!/@chair\b/i.test(text)?`${text.trimEnd()} @chair`:text;return {file:f,id,sha256:appendLog(f,id,who,body,status,{now:opts.now})};}));
   const gptUrl=()=>localRegistry(opts.registryUrl??'http://localhost:4999');
   const gptOut=(r:ChatGPTPoll,ids:{conversationId:string;messageId:string})=>({content:[{type:'text' as const,text:r.state==='answered'?r.reply:r.state==='failed'?`ChatGPT failed: ${r.error}`:`pending; call bridge_wait with conversationId=${ids.conversationId} messageId=${ids.messageId}`}]});
-  server.registerTool('bridge_call',{description:'Ask GPT on a stable project thread.',inputSchema:{to:z.literal('gpt'),prompt:z.string().min(1).max(CHATGPT_MAX_PROMPT),thread:z.string().min(1).max(80),chatUrl:z.string().max(256).optional()},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:true}},
-    async({prompt,thread,chatUrl})=>{const ids=await askChatGPT(gptUrl(),'gemini',prompt,thread,chatUrl);return gptOut(await waitChatGPT(gptUrl(),ids,20_000),ids);});
-  server.registerTool('bridge_wait',{description:'Wait up to 20s for GPT.',inputSchema:{conversationId:z.string().min(1).max(200),messageId:z.string().min(1).max(100)},annotations:{readOnlyHint:true,openWorldHint:false}},
-    async ids=>gptOut(await waitChatGPT(gptUrl(),ids,20_000),ids));
+  server.registerTool('bridge_call',{description:'Ask GPT on a stable project thread; returns quickly with conversationId & messageId.',inputSchema:{to:z.literal('gpt'),prompt:z.string().min(1).max(CHATGPT_MAX_PROMPT),thread:z.string().min(1).max(80),chatUrl:z.string().max(256).optional(),waitSec:z.number().min(0).max(15).optional()},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:true}},
+    async({prompt,thread,chatUrl,waitSec})=>{const ids=await askChatGPT(gptUrl(),'gemini',prompt,thread,chatUrl);const ms=Math.round((waitSec??2)*1000);return gptOut(ms>0?await waitChatGPT(gptUrl(),ids,ms):{state:'pending'},ids);});
+  server.registerTool('bridge_wait',{description:'Wait up to timeoutSec (default 15, max 20) for GPT.',inputSchema:{conversationId:z.string().min(1).max(200),messageId:z.string().min(1).max(100),timeoutSec:z.number().min(1).max(20).optional()},annotations:{readOnlyHint:true,openWorldHint:false}},
+    async({conversationId,messageId,timeoutSec})=>{const ids={conversationId,messageId};return gptOut(await waitChatGPT(gptUrl(),ids,Math.round((timeoutSec??15)*1000)),ids);});
   return server;
 }
 export async function startGeminiWorker(statePath:string){

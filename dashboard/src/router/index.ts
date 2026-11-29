@@ -3,6 +3,11 @@ import type { RouteRecordRaw } from "vue-router";
 
 const routes: RouteRecordRaw[] = [
   {
+    path: "/company",
+    name: "company",
+    component: () => import("@/views/CompanyView.vue"),
+  },
+  {
     path: "/control/:section(workers|jobs|changes|chats|policies|services)",
     name: "control",
     component: () => import("@/views/ControlView.vue"),
