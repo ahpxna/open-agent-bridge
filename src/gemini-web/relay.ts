@@ -182,6 +182,11 @@ export class GeminiWebRelay {
       const offline = events.some(e => e.role === 'claude' || e.role === 'codex') ? await this.registry.listOfflineClients(o.identity) : [];
       for (const event of events) {
         try {
+          if (Date.now() - event.since >= 24 * 3_600_000) {
+            bell.done(event);
+            console.error(`[company bell] expired undelivered event ${event.event} (${event.role}: ${event.target ?? 'unregistered'})`);
+            continue;
+          }
           if (event.role === 'gemini' && event.target && event.file && event.task) {
             this.webWake ??= new GeminiWebWake(runtime);
             this.webWake.enqueueCompanyWake(event.target.replace(/^c_/, ''), event.task, event.file);
@@ -192,7 +197,11 @@ export class GeminiWebRelay {
             const sleeping = !live ? offline.find(a => (a.identity ?? 'global') === o.identity &&
               a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target) : undefined;
             const target = event.role === 'tracker' ? 'codex-progress-tracker' : (live ?? sleeping)?.agentId;
-            if (!target) continue;
+            if (!target) {
+              bell.done(event);
+              console.error(`[company bell] dropped event ${event.event}: no registered ${event.role} target ${event.target ?? ''}`);
+              continue;
+            }
             await this.deliver({messageId: 'company-' + event.event, conversationId: 'company-' + event.event,
               fromAgentId: o.agentId, fromAgentName: 'Agent Bridge (company)', toAgentId: target, identity: o.identity,
               kind: 'chat', createdAt: event.since, requiresAck: false, expectsResponse: false,
