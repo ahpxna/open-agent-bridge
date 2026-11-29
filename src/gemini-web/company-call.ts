@@ -105,3 +105,46 @@ export async function dispatchCall(to: string, input: CallInput, context: CallCo
   if (!input.prompt.trim()) throw Error('empty prompt');
   return CALL_TARGETS[name as CallTarget](input, context);
 }
+
+export interface BatchCallItem {
+  to?: string;
+  thread: string;
+  prompt: string;
+  chatUrl?: string;
+}
+export interface BatchCallResult {
+  dispatched: Array<{thread: string; conversationId?: string; messageId?: string; text: string; isError?: boolean}>;
+}
+/** Black-box parallel fan-out API for agents: queues every item into its own ChatGPT/staff thread
+ * immediately (worker paces sends 1-by-1 internally while waiting for all replies in parallel). */
+export async function dispatchBatchCall(
+  items: BatchCallItem[],
+  opts: {task?: string; file?: string},
+  context: CallContext,
+): Promise<BatchCallResult> {
+  if (!Array.isArray(items) || items.length === 0) throw Error('items must be a non-empty array');
+  const dispatched: BatchCallResult['dispatched'] = [];
+  for (const item of items) {
+    const target = (item.to ?? 'chatgpt').trim() || 'chatgpt';
+    try {
+      if (target === 'chatgpt' || target === 'gpt' || target === 'staff') {
+        const file = opts.task ? callMeeting({prompt: item.prompt, task: opts.task, file: opts.file}, context) : undefined;
+        const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(item.prompt), item.thread, item.chatUrl);
+        if (file) {
+          const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
+          const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
+            '--task', opts.task!, '--meeting', file, '--registry-url', context.registryUrl], {detached: true, stdio: 'ignore'});
+          child.unref();
+        }
+        dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
+          text: file ? `queued -> ${ids.conversationId} (logs to TASK ${opts.task})` : `queued -> ${ids.conversationId}:${ids.messageId}`});
+      } else {
+        const res = await dispatchCall(target, {prompt: item.prompt, task: opts.task, thread: item.thread, chatUrl: item.chatUrl, file: opts.file, waitSec: 0}, context);
+        dispatched.push({thread: item.thread, text: res.text, isError: res.isError});
+      }
+    } catch (error) {
+      dispatched.push({thread: item.thread, text: error instanceof Error ? error.message : String(error), isError: true});
+    }
+  }
+  return {dispatched};
+}

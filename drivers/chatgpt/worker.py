@@ -26,6 +26,7 @@ TARGET = "bridge-owned-page"
 MAX_THREAD_TURNS = 40
 BIND_URL_WAIT_SECONDS = 600
 SIDEBAR_SCAN_LIMIT = 5
+SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "3.0")))
 AUTH_FAILURES = frozenset({"login_required", "challenge"})
 
 SIDEBAR_LINKS_FN = r"""() => {
@@ -156,20 +157,22 @@ def locked_profile(profile_key):
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
-def open_db(root):
-    db = sqlite3.connect(root / "turns.sqlite", timeout=5)
+def open_db(root, init_schema=True):
+    db = sqlite3.connect(root / "turns.sqlite", timeout=30)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=FULL")
-    db.executescript("""
-      CREATE TABLE IF NOT EXISTS conversations (
-        id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE);
-      CREATE TABLE IF NOT EXISTS retired_chats (
-        url TEXT PRIMARY KEY, conversation TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS turns (
-        id TEXT PRIMARY KEY, conversation TEXT NOT NULL, fingerprint TEXT NOT NULL,
-        marker TEXT NOT NULL, status TEXT NOT NULL, url TEXT, reply TEXT);
-    """)
+    db.execute("PRAGMA busy_timeout=30000")
+    if init_schema:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        db.executescript("""
+          CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE);
+          CREATE TABLE IF NOT EXISTS retired_chats (
+            url TEXT PRIMARY KEY, conversation TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS turns (
+            id TEXT PRIMARY KEY, conversation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            marker TEXT NOT NULL, status TEXT NOT NULL, url TEXT, reply TEXT);
+        """)
     return db
 
 class AskPause:
@@ -387,9 +390,9 @@ def retire_chat(db, conv):
         db.execute("INSERT INTO retired_chats SELECT url,id FROM conversations WHERE id=?", (conv,))
         db.execute("DELETE FROM conversations WHERE id=?", (conv,))
 
-def execute_turn(db, transport, request):
+def execute_turn(db, transport, request, dispatch_lock=None):
     try:
-        return _execute_turn(db, transport, request)
+        return _execute_turn(db, transport, request, dispatch_lock=dispatch_lock)
     except Exception as exc:
         conv, mid = request.get("conversationId"), request.get("messageId")
         if getattr(exc, "kind", None) == "conversation_full" and isinstance(conv, str) and conv.startswith("gpt-"):
@@ -418,7 +421,7 @@ def inspect_turn(db, request):
         raise Blocked("prior_turn_unresolved")
     return row
 
-def _execute_turn(db, transport, request):
+def _execute_turn(db, transport, request, dispatch_lock=None):
     validate_request(request)
     tool_name, prompt_body = parse_tool_request(request)
     mid, conv = request["messageId"], request["conversationId"]
@@ -452,57 +455,62 @@ def _execute_turn(db, transport, request):
         if not retired or retired["conversation"] != conv:
             bind_conversation(db, conv, requested_url)
             saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
-    transport.navigate(TARGET, saved["url"] if saved else driver.NEW_CHAT_URL)
-    page = driver.ChatGPTPage(transport, TARGET)
-    state = page.wait_loaded() if saved else page.wait_ready()
-    if state.get("streaming"):
-        raise Blocked("chat_not_idle")
-    if state.get("composerText") or state.get("attachments"):
-        # A restored draft or file left by an unsent turn; nothing was sent, so clear it.
-        page._eval(driver.CLEAR_COMPOSER_FN)
-        state = page.state()
-        if state.get("composerText") or state.get("attachments"):
+    # Serialize the UI compose-and-send phase (one calm send at a time with gentle pacing)
+    # so ChatGPT never sees a robotic burst, then release immediately so all tabs stream in parallel.
+    with (dispatch_lock if dispatch_lock is not None else contextlib.nullcontext()):
+        transport.navigate(TARGET, saved["url"] if saved else driver.NEW_CHAT_URL)
+        page = driver.ChatGPTPage(transport, TARGET)
+        state = page.wait_loaded() if saved else page.wait_ready()
+        if state.get("streaming"):
             raise Blocked("chat_not_idle")
-    if not saved and (safe_chat_url(state["url"]) or state.get("userCount")):
-        raise Blocked("new_chat_not_empty")
-    page.ensure_model_and_effort()
-    activate_tool(page, tool_name)
-    # Marker is first line; tool selection is verified via UI before inserting body text.
-    text = marker + "\n" + prompt_body
-    typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
-    # The exact composer check below verifies content; innerText lengths differ for ProseMirror paragraphs.
-    if not typed.get("ok"):
-        raise Blocked("composer_write_unverified")
-    deadline = time.monotonic() + driver.UPLOAD_SECONDS
-    while True:
-        before = page.state()
-        page.check_blockers(before)
-        if before.get("sendEnabled") and not before.get("uploading"):
-            break
-        if time.monotonic() >= deadline:
-            raise Blocked("send_not_ready")
-        time.sleep(driver.POLL_SECONDS)
-    # Check the prepared DOM text immediately before creating a durable fence.
-    # Normalize only browser line endings; no fuzzy matching.
-    exact = transport.page.evaluate(r"""() => {
-      const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
-      const e = all.find(x => x.getClientRects().length);
-      if (!e) return null;
-      if (e.tagName === "TEXTAREA") return e.value;
-      // ProseMirror keeps one <p> per line (an empty line is an empty <p>); anything else fails closed.
-      const lines = [...e.children];
-      if (lines.length && lines.every(p => p.tagName === "P")) return lines.map(p => p.textContent).join("\n");
-      return e.innerText ?? e.textContent ?? '';
-    }""")
-    if not isinstance(exact, str) or exact.replace("\r\n", "\n").strip() != text.strip():
-        raise Blocked("composer_content_mismatch")
-    with db:
-        db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,NULL)",
-                   (mid, conv, fingerprint, marker, "pending", saved["url"] if saved else None))
-    # Exactly one dispatch. Any exception after the fence leaves the turn pending.
-    clicked = page._eval(driver.CLICK_FN % json.dumps("send"))
-    if not clicked.get("ok"):
-        raise Blocked("send_uncertain")
+        if state.get("composerText") or state.get("attachments"):
+            # A restored draft or file left by an unsent turn; nothing was sent, so clear it.
+            page._eval(driver.CLEAR_COMPOSER_FN)
+            state = page.state()
+            if state.get("composerText") or state.get("attachments"):
+                raise Blocked("chat_not_idle")
+        if not saved and (safe_chat_url(state["url"]) or state.get("userCount")):
+            raise Blocked("new_chat_not_empty")
+        page.ensure_model_and_effort()
+        activate_tool(page, tool_name)
+        # Marker is first line; tool selection is verified via UI before inserting body text.
+        text = marker + "\n" + prompt_body
+        typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
+        # The exact composer check below verifies content; innerText lengths differ for ProseMirror paragraphs.
+        if not typed.get("ok"):
+            raise Blocked("composer_write_unverified")
+        deadline = time.monotonic() + driver.UPLOAD_SECONDS
+        while True:
+            before = page.state()
+            page.check_blockers(before)
+            if before.get("sendEnabled") and not before.get("uploading"):
+                break
+            if time.monotonic() >= deadline:
+                raise Blocked("send_not_ready")
+            time.sleep(driver.POLL_SECONDS)
+        # Check the prepared DOM text immediately before creating a durable fence.
+        # Normalize only browser line endings; no fuzzy matching.
+        exact = transport.page.evaluate(r"""() => {
+          const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
+          const e = all.find(x => x.getClientRects().length);
+          if (!e) return null;
+          if (e.tagName === "TEXTAREA") return e.value;
+          // ProseMirror keeps one <p> per line (an empty line is an empty <p>); anything else fails closed.
+          const lines = [...e.children];
+          if (lines.length && lines.every(p => p.tagName === "P")) return lines.map(p => p.textContent).join("\n");
+          return e.innerText ?? e.textContent ?? '';
+        }""")
+        if not isinstance(exact, str) or exact.replace("\r\n", "\n").strip() != text.strip():
+            raise Blocked("composer_content_mismatch")
+        with db:
+            db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,NULL)",
+                       (mid, conv, fingerprint, marker, "pending", saved["url"] if saved else None))
+        # Exactly one dispatch. Any exception after the fence leaves the turn pending.
+        clicked = page._eval(driver.CLICK_FN % json.dumps("send"))
+        if not clicked.get("ok"):
+            raise Blocked("send_uncertain")
+        if dispatch_lock is not None and SEND_PACE_SECONDS > 0:
+            time.sleep(SEND_PACE_SECONDS)
     deadline = time.monotonic() + BIND_URL_WAIT_SECONDS
     while time.monotonic() < deadline:
         state = page.state()
@@ -692,7 +700,7 @@ def turn_failure(db, request, kind):
 
 @contextlib.contextmanager
 def ask_page(pw, port, creation_lock, pause):
-    """Connect from this thread; disconnect without terminating the shared browser."""
+    """Connect from this thread; match the exact created CDP targetId without expect_page races."""
     pause.check()
     browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
     session = None
@@ -700,8 +708,6 @@ def ask_page(pw, port, creation_lock, pause):
     try:
         ctx = browser.contexts[0]
         session = browser.new_browser_cdp_session()
-        # expect_page is context-wide, so creation and ID verification must
-        # be serialized even though all subsequent page operations are parallel.
         with creation_lock:
             pause.check()
             with ctx.expect_page(timeout=15000) as created:
@@ -711,10 +717,34 @@ def ask_page(pw, port, creation_lock, pause):
             page_session = ctx.new_cdp_session(page)
             try:
                 actual = page_session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
-                if actual != target:
-                    raise Blocked("wrong_target")
             finally:
                 page_session.detach()
+            if actual != target:
+                # Another parallel tab event won expect_page; scan ctx.pages for our exact targetId.
+                matched = None
+                pages = getattr(ctx, "pages", None)
+                if isinstance(pages, (list, tuple)):
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and matched is None:
+                        for cand in list(ctx.pages):
+                            if cand.is_closed():
+                                continue
+                            try:
+                                ps = ctx.new_cdp_session(cand)
+                                try:
+                                    tid = ps.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+                                finally:
+                                    ps.detach()
+                                if tid == target:
+                                    matched = cand
+                                    break
+                            except Exception:
+                                continue
+                        if matched is None:
+                            time.sleep(0.1)
+                if matched is None:
+                    raise Blocked("wrong_target")
+                page = matched
         yield page
     finally:
         # Close exactly our target (including failed setup), never a sibling tab.
@@ -730,8 +760,8 @@ def ask_page(pw, port, creation_lock, pause):
                 browser.close()
 
 
-def service_turn(root, port, creation_lock, pause, request):
-    with contextlib.closing(open_db(root)) as db:
+def service_turn(root, port, creation_lock, pause, request, dispatch_lock=None):
+    with contextlib.closing(open_db(root, init_schema=False)) as db:
         try:
             pause.check()
             validate_request(request)
@@ -742,7 +772,7 @@ def service_turn(root, port, creation_lock, pause, request):
             # Playwright's sync API is thread-affine: each ask has its own
             # connection and SQLite handle, but shares the browser and profile.
             with sync_playwright() as pw, ask_page(pw, port, creation_lock, pause) as page:
-                return execute_turn(db, HeadlessTransport(page, pause), request)
+                return execute_turn(db, HeadlessTransport(page, pause), request, dispatch_lock=dispatch_lock)
         except Exception as exc:
             kind = getattr(exc, "kind", "worker_error")
             if kind in AUTH_FAILURES:
@@ -761,6 +791,7 @@ def serve(args):
     transport_kind = select_transport()
     pause = AskPause()
     creation_lock = threading.Lock()
+    dispatch_lock = threading.Lock()
     output_lock = threading.Lock()
     active_lock = threading.Lock()
     active_threads = set()
@@ -790,7 +821,7 @@ def serve(args):
 
             def work(request, conv, mid):
                 try:
-                    result = service_turn(root, port, creation_lock, pause, request)
+                    result = service_turn(root, port, creation_lock, pause, request, dispatch_lock=dispatch_lock)
                 except Exception as exc:
                     kind = getattr(exc, "kind", "worker_error")
                     if kind in AUTH_FAILURES:
