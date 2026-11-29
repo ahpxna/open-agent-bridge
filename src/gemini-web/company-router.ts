@@ -1,5 +1,6 @@
 import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
+import {CompanyInstincts, type InstinctHint} from './company-instincts.js';
 
 export type BossRole = 'claude' | 'codex' | 'gemini';
 export type StaffProvider = 'chatgpt' | 'gemini-chat';
@@ -117,6 +118,7 @@ export interface StaffMatchResult {
   reused: boolean;
   score: number;
   tools: AutoTool[];
+  hints?: InstinctHint[];
 }
 
 /**
@@ -303,6 +305,19 @@ export class CompanyRouter {
   }
 
   /** Preview or commit a black-box delegation decision (auto chat-ID match + auto tools). */
+  private lookupHints(project: string, task: string): InstinctHint[] {
+    try {
+      const store = new CompanyInstincts(this.runtimeDir, this.now);
+      try {
+        return store.selectHints(project, task, 2);
+      } finally {
+        store.close();
+      }
+    } catch {
+      return [];
+    }
+  }
+
   planDelegation(req: {
     project: string;
     task: string;
@@ -312,7 +327,9 @@ export class CompanyRouter {
     newChat?: boolean;
   }): StaffMatchResult {
     const state = this.readState();
-    return matchStaffSlot(state.staff, {...req, now: this.now()});
+    const match = matchStaffSlot(state.staff, {...req, now: this.now()});
+    const hints = this.lookupHints(req.project, req.task);
+    return hints.length ? {...match, hints} : match;
   }
 
   commitDelegation(req: {
@@ -325,15 +342,16 @@ export class CompanyRouter {
   }): StaffMatchResult {
     const state = this.readState();
     const match = matchStaffSlot(state.staff, {...req, now: this.now()});
+    const hints = this.lookupHints(req.project, req.task);
     const idx = state.staff.findIndex(s => s.staffId === match.slot.staffId);
     if (idx >= 0) state.staff[idx] = match.slot;
     else state.staff.push(match.slot);
     this.writeState(state);
     this.logDebug(
       'delegate',
-      `${match.reused ? 'reused' : 'new'} ${match.slot.staffId} (${match.slot.provider}, thread=${match.slot.thread}, tools=${match.tools.join(',') || 'none'})`,
+      `${match.reused ? 'reused' : 'new'} ${match.slot.staffId} (${match.slot.provider}, thread=${match.slot.thread}, tools=${match.tools.join(',') || 'none'}, hints=${hints.length})`,
       req.project,
     );
-    return match;
+    return hints.length ? {...match, hints} : match;
   }
 }

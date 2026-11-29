@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import type {Locator, Page} from 'playwright-core';
 import {GeminiChatThreads, chatUrl, NEW_CHAT} from './gemini-chat-threads.js';
 import {chooseModel, labels} from './gemini-chat-labels.js';
+import {buildSanitizedCodeCopy, isGithubRepoUrl} from './gemini-chat-code.js';
 import type {GeminiWebWake} from './gemini-web-wake.js';
 import type {GeminiChatAsk, GeminiChatInput, GeminiChatPoll} from '../client/gemini-chat-ask.js';
 
@@ -118,6 +119,41 @@ async function selectModel(page: Page): Promise<string> {
   return chosen.label;
 }
 
+/** P2: Attach a GitHub repo URL or sanitized git-tracked folder copy via + → More uploads → Import code. */
+async function attachCode(page: Page, code: string): Promise<void> {
+  const target = code.trim();
+  if (!target) return;
+  const isGh = isGithubRepoUrl(target);
+  const copy = isGh ? undefined : buildSanitizedCodeCopy(target);
+  try {
+    await (await one(page.getByRole('button', {name: labels.add}), 'add menu')).click();
+    const more = page.getByRole('menuitem', {name: labels.moreUploads}).or(page.getByRole('button', {name: labels.moreUploads}));
+    await (await one(more, 'more uploads')).click();
+    const imp = page.getByRole('menuitem', {name: labels.importCode}).or(page.getByRole('button', {name: labels.importCode}));
+    await (await one(imp, 'import code')).click();
+    const dialog = page.getByRole('dialog', {name: labels.importCode});
+    await one(dialog, 'import code dialog');
+    if (isGh) {
+      const ghBtn = dialog.getByRole('button', {name: labels.githubOption}).or(dialog.getByRole('tab', {name: labels.githubOption}));
+      if ((await visible(ghBtn)).length === 1) await ghBtn.first().click();
+      const urlBox = await one(dialog.getByRole('textbox', {name: labels.githubUrlInput}).or(dialog.locator('input[type="url"], input[type="text"]')), 'GitHub URL input');
+      await urlBox.fill(target);
+      await (await one(dialog.getByRole('button', {name: labels.importConfirm}), 'import confirm')).click();
+    } else if (copy) {
+      const folderBtn = dialog.getByRole('button', {name: labels.folderOption}).or(dialog.getByRole('tab', {name: labels.folderOption}));
+      if ((await visible(folderBtn)).length === 1) await folderBtn.first().click();
+      const dirInput = dialog.locator('input[type="file"][webkitdirectory], input[type="file"]').first();
+      await dirInput.setInputFiles(copy.dir);
+    }
+    await dialog.waitFor({state: 'hidden', timeout: READY_TIMEOUT}).catch(() => undefined);
+    const chip = page.getByRole('button', {name: labels.attachmentChip}).or(page.locator('[data-test-id*="attachment"], .file-preview, .attachment-chip'));
+    await chip.filter({visible: true}).first().waitFor({state: 'visible', timeout: READY_TIMEOUT})
+      .catch(() => { throw new ChatPageError('Attached code chip did not appear before send', undefined, 'code-attach'); });
+  } finally {
+    copy?.cleanup();
+  }
+}
+
 /** A new response must exist, remain unchanged and have no visible Stop control.
  * The old response is never accepted as the answer to a new prompt. */
 async function waitAnswer(page: Page, before: number): Promise<string> {
@@ -200,6 +236,7 @@ export class GeminiChat {
             // onPage captures the ARIA tree before releasing this page.
             throw new ChatPageError('Gemini model picker: ' + errorText(e), undefined, 'model-picker');
           });
+          if (input.code?.trim()) await attachCode(page, input.code);
           const box = await ready(page);
           if (await taskActive(page)) throw new ChatPageError('Refusing to send inside Gemini Task');
           const before = (await visible(responses(page))).length;

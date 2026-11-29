@@ -3,7 +3,7 @@ import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import type {ChatGPTPoll} from './chatgpt-ask.js';
 
-export interface GeminiChatInput { prompt: string; thread: string; chatUrl?: string }
+export interface GeminiChatInput { prompt: string; thread: string; chatUrl?: string; code?: string }
 export interface GeminiChatAsk { conversationId: string; messageId: string; model: string }
 export type GeminiChatPoll = Exclude<ChatGPTPoll, {state: 'answered'}> |
   {state: 'answered'; reply: string; model: string};
@@ -39,6 +39,19 @@ export function askGeminiChat(input: GeminiChatInput, stateDir?: string): Promis
 }
 export function pollGeminiChat(ask: Pick<GeminiChatAsk, 'conversationId' | 'messageId'>, stateDir?: string): Promise<GeminiChatPoll> {
   return rpc('/poll', ask, stateDir);
+}
+export async function waitGeminiChat(
+  ask: Pick<GeminiChatAsk, 'conversationId' | 'messageId'>,
+  timeoutMs = 10 * 60_000,
+  stateDir?: string,
+): Promise<GeminiChatPoll> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await pollGeminiChat(ask, stateDir);
+    if (res.state !== 'pending') return res;
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  return {state: 'pending'};
 }
 export function probeGeminiChat(stateDir?: string): Promise<string[]> {
   return rpc('/probe', {}, stateDir);

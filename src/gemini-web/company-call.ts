@@ -1,15 +1,16 @@
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {askChatGPT, buildPrompt, waitChatGPT, type ChatGPTPoll, type ChatGPTAsk} from '../client/chatgpt-ask.js';
+import {askGeminiChat, waitGeminiChat} from '../client/gemini-chat-ask.js';
 import {appendLog} from './meeting-file.js';
 import {meetingRoom, projectRoot} from './meeting-watch.js';
 import {CompanyBell} from './company-bell.js';
 import {companyBoss, companyRuntime, COMPANY_DESK, readCompany, type BossRole} from './company-roster.js';
 
-export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; file?: string; waitSec?: number}
+export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number}
 export interface CallContext {
   author: string; caller: string; project: string; identity: string; registryUrl: string; runtime?: string;
   /** MCP worker validates its selected meeting before any filesystem write. */
@@ -76,13 +77,50 @@ function trackerCall(input: CallInput, context: CallContext): CallResult {
   } finally {bell.close();}
   return {text: 'queued for tracker'};
 }
-/** P3 supplies the Gemini-chat transport; this branch must fail explicitly until it lands. */
-function geminiChatCall(_input: CallInput, _context: CallContext): CallResult {
-  throw Error('Gemini chat is offline: its service is not integrated on this branch');
+/** P3: Relay-owned Gemini plain-chat employee (Neon/Auto + optional --code). */
+async function geminiChatCall(input: CallInput, context: CallContext): Promise<CallResult> {
+  const file = input.task ? callMeeting(input, context) : undefined;
+  const ids = await askGeminiChat({
+    prompt: buildPrompt(input.prompt),
+    thread: input.thread ?? (basename(context.project) || 'default'),
+    chatUrl: input.chatUrl,
+    code: input.code,
+  }, context.runtime);
+  if (file) {
+    const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
+    const child = spawn(process.execPath, [cli, 'gem', '--wait-id', ids.conversationId + ':' + ids.messageId,
+      '--task', input.task!, '--meeting', file], {detached: true, stdio: 'ignore'});
+    child.unref();
+    return {text: `sent (${ids.model}); answer will be logged to TASK ${input.task} and wake its chair`};
+  }
+  const ms = Math.round((input.waitSec ?? 2) * 1000);
+  const r = ms > 0 ? await waitGeminiChat(ids, ms, context.runtime) : {state: 'pending' as const};
+  return r.state === 'answered' ? {text: r.reply}
+    : r.state === 'failed' ? {text: 'Gemini chat failed: ' + r.error, isError: true}
+    : {text: `pending (${ids.model}); call oab gem --wait-id ${ids.conversationId}:${ids.messageId}`};
+}
+function geminiQuotaOut(runtime?: string): boolean {
+  try {
+    const statusPath = join(runtime ?? companyRuntime(), 'worker-status.json');
+    if (!existsSync(statusPath)) return false;
+    const data = JSON.parse(readFileSync(statusPath, 'utf8')) as {providers?: {gemini?: {state?: string}}};
+    const st = data.providers?.gemini?.state;
+    return st === 'quota' || st === 'out' || st === 'exhausted';
+  } catch {
+    return false;
+  }
 }
 async function staffCall(input: CallInput, context: CallContext): Promise<CallResult> {
-  // Gemini chat is unavailable until P3 lands, leaving ChatGPT as the only eligible employee.
-  return chatgptCall(input, context);
+  // P3 staff priority: Gemini quota ok → ChatGPT then Gemini chat; Gemini quota out → Gemini chat (Auto) then ChatGPT.
+  const order: Array<() => Promise<CallResult>> = geminiQuotaOut(context.runtime)
+    ? [() => geminiChatCall(input, context), () => chatgptCall(input, context)]
+    : [() => chatgptCall(input, context), () => geminiChatCall(input, context)];
+  let lastErr: unknown;
+  for (const run of order) {
+    try { return await run(); }
+    catch (err) { lastErr = err; }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 type Handler = (input: CallInput, context: CallContext) => CallResult | Promise<CallResult>;
 const boss = (role: BossRole): Handler => (input, context) => bossCall(role, input, context);

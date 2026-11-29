@@ -16,6 +16,11 @@ export const labels = {
   add: /^(?:Add(?: files| attachments)?|Upload(?: files)?|Thêm(?: tệp| tệp đính kèm)?|Tải tệp lên|\+)$/i,
   moreUploads: /^(?:More uploads|Tải lên khác)$/i,
   importCode: /^(?:Import code|Nhập mã)$/i,
+  githubOption: /^(?:GitHub|Import from GitHub|Nhập từ GitHub|Kho lưu trữ GitHub)$/i,
+  folderOption: /^(?:Folder|Upload folder|Tải thư mục lên|Thư mục)$/i,
+  githubUrlInput: /(?:GitHub|repository|URL|liên kết|kho lưu trữ)/i,
+  importConfirm: /^(?:Import|Add|Continue|Nhập|Thêm|Tiếp tục)$/i,
+  attachmentChip: /(?:Remove|Xoá|Xóa|code|repository|thư mục|folder|github)/i,
   close: /^(?:Close|Cancel|Đóng|Hủy|Huỷ)$/i,
 } as const;
 

@@ -59,8 +59,19 @@
         </div>
       </div>
       <div class="owner-actions">
+        <button class="btn" @click="showOffice2D = !showOffice2D">{{ showOffice2D ? "Ẩn Office 2D" : "Hiện Office 2D" }}</button>
         <button class="btn" :disabled="loading" @click="load">{{ loading ? "Đang tải…" : "Tải lại" }}</button>
       </div>
+    </section>
+
+    <!-- LIVE 2D PIXEL OFFICE (WAVE 4) -->
+    <section v-if="showOffice2D" class="section panel">
+      <CompanyOffice2D
+        :bosses="data?.bosses ?? []"
+        :staff="data?.state.staff ?? []"
+        :pool-size="data?.state.poolSize ?? 100"
+        :chatgpt-online="Boolean(data?.chatgptOnline)"
+      />
     </section>
 
     <!-- TIER 2: 3 BOSSES (BAN GIÁM ĐỐC) -->
@@ -251,8 +262,10 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { useControlStore } from "@/stores/control";
+import CompanyOffice2D from "@/components/company/CompanyOffice2D.vue";
 
 const control = useControlStore();
+const showOffice2D = ref(true);
 const loading = ref(false);
 const busy = ref(false);
 const error = ref("");

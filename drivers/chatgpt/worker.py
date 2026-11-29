@@ -472,22 +472,25 @@ def _execute_turn(db, transport, request, dispatch_lock=None):
                 raise Blocked("chat_not_idle")
         if not saved and (safe_chat_url(state["url"]) or state.get("userCount")):
             raise Blocked("new_chat_not_empty")
-        page.ensure_model_and_effort()
         text = marker + "\n" + prompt_body
         kb = getattr(getattr(transport, "page", None), "keyboard", None)
         if tool_name and kb is not None:
-            # Activate @github / @websearch / @browser as a live blue pill chip in ChatGPT UI:
-            # type @<tool>, pick mention or press Space so the blue chip appears, then Shift+Enter + append body.
+            # Step 1: Type @<tool> and press Shift+Enter so ChatGPT turns it into a live blue pill chip.
             page._eval(driver.FOCUS_COMPOSER_FN)
             kb.type("@" + tool_name, delay=30)
             time.sleep(0.45)
             picked = page._eval(driver.PICK_MENTION_FN % json.dumps(tool_name))
             if not picked.get("picked"):
-                kb.press("Space")
+                kb.press("Shift+Enter")
+            else:
+                time.sleep(0.2)
+                kb.press("Shift+Enter")
             time.sleep(0.25)
-            kb.press("Shift+Enter")
+            # Step 2: Paste/append prompt body, then verify model & effort right before sending.
             typed = page._eval(driver.APPEND_TEXT_FN % json.dumps(text))
+            page.ensure_model_and_effort()
         else:
+            page.ensure_model_and_effort()
             activate_tool(page, tool_name)
             typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
         # The exact composer check below verifies content; innerText lengths differ for ProseMirror paragraphs.
