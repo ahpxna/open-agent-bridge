@@ -1,8 +1,9 @@
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
-import {chromium, type BrowserContext, type Locator, type Page} from 'playwright-core';
+import {type Locator, type Page} from 'playwright-core';
+import {GeminiBrowser, profileInUse} from './gemini-browser.js';
 import {writeEvent} from '../shared/events.js';
 import {macDialog} from './codex-accounts.js';
 import {nonGeminiContent} from './gemini-file-watch.js';
@@ -31,7 +32,11 @@ export type WakeSendResult =
   | 'no_send_box'
   | 'error';
 
-const PAUSE_REASONS = new Set<WakeSendResult>(['logged_out', 'captcha', 'chat_not_found']);
+type PauseReason = Extract<WakeSendResult, 'logged_out' | 'captcha'>;
+
+function isPauseReason(reason: WakeSendResult | undefined): reason is PauseReason {
+  return reason === 'logged_out' || reason === 'captcha';
+}
 
 export interface ChatToWake {
   chat: string;
@@ -99,9 +104,9 @@ interface DueEntry {
 
 /** Set by a failed send: nothing is sent until the user logs in again (login Chrome opened, then quit). */
 interface Paused {
-  reason: WakeSendResult;
+  reason: PauseReason;
   chat: string;
-  entry: DueEntry;
+  entry?: DueEntry;
   at: number;
   loginSeen?: true;
 }
@@ -112,16 +117,6 @@ interface WakeState {
   sentAt: Record<string, number>;
   paused?: Paused;
 }
-
-/** Chrome's SingletonLock links to `<host>-<pid>`; it outlives a killed Chrome, so only a live pid counts. */
-function profileInUse(profileDir: string): boolean {
-  let target: string;
-  try { target = readlinkSync(join(profileDir, 'SingletonLock')); } catch { return false; }
-  const pid = Number(/-(\d+)$/.exec(target)?.[1]);
-  if (!pid) return true;
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
-}
-
 
 const FAILURE_TEXT: Partial<Record<WakeSendResult, string>> = {
   logged_out: 'phiên đăng nhập Gemini của bridge đã hết hạn',
@@ -136,11 +131,11 @@ const LATER = 'Để sau', RELOGIN = 'Đăng nhập lại';
 async function askUser(profileDir: string, chat: string, task: string, result: WakeSendResult): Promise<string | null> {
   const why = FAILURE_TEXT[result] ?? result;
   const pick = await macDialog(
-    `Gemini web: ${why} (chat ${chat}, TASK ${task}).\n\nBridge đã dừng gửi "wake up" và sẽ không tự thử lại. Đăng nhập lại rồi thoát hẳn Chrome đó (Cmd+Q) thì bridge chạy tiếp.`,
+    `Gemini web: ${why} (${chat ? `chat ${chat}, TASK ${task}` : task}).\n\nBridge đã dừng gửi tin Gemini web và sẽ không tự thử lại. Đăng nhập lại rồi thoát hẳn Chrome đó (Cmd+Q) thì bridge chạy tiếp.`,
     [LATER, RELOGIN],
   );
   if (pick === RELOGIN)
-    await new Promise<void>(res => execFile('open', ['-na', 'Google Chrome', '--args', `--user-data-dir=${profileDir}`, `https://gemini.google.com/app/${chat}`], () => res()));
+    await new Promise<void>(res => execFile('open', ['-na', 'Google Chrome', '--args', `--user-data-dir=${profileDir}`, chat ? `https://gemini.google.com/app/${chat}` : 'https://gemini.google.com/app'], () => res()));
   return pick;
 }
 
@@ -211,98 +206,80 @@ async function lastBubbleHasWakeUp(page: Page): Promise<boolean> {
   return false;
 }
 
-async function sendOnce(chat: string, profileDir: string): Promise<WakeSendResult> {
-  let context: BrowserContext | undefined;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void context?.close().catch(() => undefined);
-  }, TOTAL_TIMEOUT_MS);
-
+async function sendOnce(chat: string, browser: GeminiBrowser): Promise<WakeSendResult> {
   try {
-    context = await chromium.launchPersistentContext(profileDir, {
-      channel: 'chrome',
-      headless: true,
-      viewport: {width: 1280, height: 900},
-      // The login was saved by plain Chrome, which encrypts cookies with the real macOS keychain.
-      ignoreDefaultArgs: ['--use-mock-keychain', '--password-store=basic'],
-    });
-    const page = context.pages()[0] ?? (await context.newPage());
-    const expectedPath = `/app/${chat}`;
-    await page.goto(`https://gemini.google.com${expectedPath}`, {
-      waitUntil: 'domcontentloaded',
-      timeout: NAV_TIMEOUT_MS,
-    });
+    return await browser.withPage(TOTAL_TIMEOUT_MS, async (page): Promise<WakeSendResult> => {
+      const expectedPath = `/app/${chat}`;
+      await page.goto(`https://gemini.google.com${expectedPath}`, {
+        waitUntil: 'domcontentloaded',
+        timeout: NAV_TIMEOUT_MS,
+      });
 
-    const deadline = Date.now() + READY_TIMEOUT_MS;
-    let box: Locator | undefined;
-    let redirectedAway = false;
+      const deadline = Date.now() + READY_TIMEOUT_MS;
+      let box: Locator | undefined;
+      let redirectedAway = false;
 
-    while (Date.now() < deadline) {
-      if (timedOut) return 'error';
+      while (Date.now() < deadline) {
+        if (await isLoggedOut(page)) return 'logged_out';
+        if (await isCaptcha(page)) return 'captcha';
+
+        let pathname = '';
+        try {
+          pathname = new URL(page.url()).pathname;
+        } catch {
+          pathname = '';
+        }
+
+        if (pathname === expectedPath) {
+          if (await isVisible(page.locator('button[aria-label*="Stop"]'))) return 'busy';
+          box = await findSendBox(page);
+          if (box) break;
+        } else if (await findSendBox(page)) {
+          redirectedAway = true;
+          break;
+        }
+        await page.waitForTimeout(400);
+      }
+
       if (await isLoggedOut(page)) return 'logged_out';
       if (await isCaptcha(page)) return 'captcha';
 
-      let pathname = '';
+      let finalPath = '';
       try {
-        pathname = new URL(page.url()).pathname;
+        finalPath = new URL(page.url()).pathname;
       } catch {
-        pathname = '';
+        finalPath = '';
       }
+      if (redirectedAway || finalPath !== expectedPath) return 'chat_not_found';
+      // The send box shows before the history: wait for it, so the busy check and the count are real.
+      const queries = page.locator('user-query');
+      for (const end = Date.now() + HISTORY_TIMEOUT_MS; Date.now() < end && (await queries.count()) === 0;) await page.waitForTimeout(400);
+      // An id that is not a real web chat opens an empty new chat: typing there would start a new conversation.
+      if ((await queries.count()) === 0 || new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
+      if (await isVisible(page.locator('button[aria-label*="Stop"]'))) return 'busy';
+      if (!box) box = await findSendBox(page);
+      if (!box) return 'no_send_box';
 
-      if (pathname === expectedPath) {
-        if (await isVisible(page.locator('button[aria-label*="Stop"]'))) return 'busy';
-        box = await findSendBox(page);
-        if (box) break;
-      } else if (await findSendBox(page)) {
-        redirectedAway = true;
-        break;
+      const before = await queries.count();
+      await box.click();
+      await page.keyboard.type('wake up');
+      await page.keyboard.press('Enter');
+      for (const end = Date.now() + POST_SEND_WAIT_MS; Date.now() < end;) {
+        if ((await queries.count()) > before && (await lastBubbleHasWakeUp(page)))
+          return new URL(page.url()).pathname === expectedPath ? 'sent' : 'chat_not_found';
+        await page.waitForTimeout(400);
       }
-      await page.waitForTimeout(400);
-    }
-
-    if (timedOut) return 'error';
-    if (await isLoggedOut(page)) return 'logged_out';
-    if (await isCaptcha(page)) return 'captcha';
-
-    let finalPath = '';
-    try {
-      finalPath = new URL(page.url()).pathname;
-    } catch {
-      finalPath = '';
-    }
-    if (redirectedAway || finalPath !== expectedPath) return 'chat_not_found';
-    // The send box shows before the history: wait for it, so the busy check and the count are real.
-    const queries = page.locator('user-query');
-    for (const end = Date.now() + HISTORY_TIMEOUT_MS; Date.now() < end && !timedOut && (await queries.count()) === 0;) await page.waitForTimeout(400);
-    // An id that is not a real web chat opens an empty new chat: typing there would start a new conversation.
-    if ((await queries.count()) === 0 || new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
-    if (await isVisible(page.locator('button[aria-label*="Stop"]'))) return 'busy';
-    if (await isQuotaLimited(page)) return 'quota';
-    if (!box) box = await findSendBox(page);
-    if (!box) return (await isQuotaLimited(page)) ? 'quota' : 'no_send_box';
-
-    const before = await queries.count();
-    await box.click();
-    await page.keyboard.type('wake up');
-    await page.keyboard.press('Enter');
-    for (const end = Date.now() + POST_SEND_WAIT_MS; Date.now() < end && !timedOut;) {
-      if ((await queries.count()) > before && (await lastBubbleHasWakeUp(page)))
-        return new URL(page.url()).pathname === expectedPath ? 'sent' : 'chat_not_found';
-      await page.waitForTimeout(400);
-    }
-    return (await isQuotaLimited(page)) ? 'quota' : 'no_send_box';
+      return (await isQuotaLimited(page)) ? 'quota' : 'no_send_box';
+    });
   } catch {
     return 'error';
-  } finally {
-    clearTimeout(timer);
-    if (context) await context.close().catch(() => undefined);
   }
 }
 
 export class GeminiWebWake {
   private statePath: string;
   private profileDir: string;
+  readonly browser: GeminiBrowser;
   private state: WakeState = {files: {}, due: {}, sentAt: {}};
 
   constructor(
@@ -311,13 +288,14 @@ export class GeminiWebWake {
   ) {
     this.statePath = join(stateDir, 'gemini-web-wake.json');
     this.profileDir = join(stateDir, 'gemini-web-profile');
+    this.browser = new GeminiBrowser(this.profileDir);
     try {
       const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as Partial<WakeState>;
       this.state = {
         files: parsed.files ?? {},
         due: parsed.due ?? {},
         sentAt: parsed.sentAt ?? {},
-        ...(parsed.paused ? {paused: parsed.paused} : {}),
+        ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused} : {}),
       };
     } catch {
       // Fresh state: first scan establishes baseline without waking.
@@ -355,15 +333,29 @@ export class GeminiWebWake {
     this.commit(next);
   }
 
+  get paused(): boolean { return !!this.state.paused; }
+
+  /** Employee failures share the same persisted pause, but must never enqueue a wake. */
+  async pauseChat(reason: PauseReason): Promise<void> {
+    if (this.state.paused) return;
+    this.commit({...structuredClone(this.state), paused: {reason, chat: '', at: this.now()}});
+    const pick = await askUser(this.profileDir, '', 'Gemini chat', reason);
+    writeEvent({component: 'gemini_web_wake', step: 'popup', event: pick === RELOGIN ? 'relogin' : 'later', outcome: 'skip', error_code: null, message: `Gemini chat: ${pick ?? 'no answer'}`});
+  }
+
   async flush(): Promise<void> {
     if (!existsSync(this.profileDir)) return;
+    await this.browser.exclusive(() => this.flushLocked());
+  }
+
+  private async flushLocked(): Promise<void> {
     if (!this.resume()) return;
     const entries = Object.entries(this.state.due);
     for (const [chat, entry] of entries) {
       if (entry.at > this.now()) continue;
       if (profileInUse(this.profileDir)) continue;
 
-      const result = await sendOnce(chat, this.profileDir);
+      const result = await sendOnce(chat, this.browser);
       const now = this.now();
       const next: WakeState = structuredClone(this.state);
       // A newer wake queued by scan() while this one was sending stays due.
@@ -382,7 +374,8 @@ export class GeminiWebWake {
         next.sentAt[chat] = now;
         next.due[chat] = {at: now + backoff, task: entry.task, file: entry.file};
       }
-      if (PAUSE_REASONS.has(result)) next.paused = {reason: result, chat, entry, at: now};
+      const shouldPause = isPauseReason(result);
+      if (shouldPause) next.paused = {reason: result, chat, entry, at: now};
       this.commit(next);
 
       if (result === 'sent') {
@@ -420,8 +413,9 @@ export class GeminiWebWake {
           event: result,
           outcome: 'error',
           error_code: result,
-          message: `${entry.task} (${entry.file}) → ${chat}: ${result}; paused until the user logs in again`,
+          message: `${entry.task} (${entry.file}) → ${chat}: ${result}${shouldPause ? '; paused until the user logs in again' : '; not paused'}`,
         });
+        if (!shouldPause) continue;
         const pick = await askUser(this.profileDir, chat, entry.task, result);
         writeEvent({component: 'gemini_web_wake', step: 'popup', event: pick === RELOGIN ? 'relogin' : 'later', outcome: 'skip', error_code: null, message: `${chat}: ${pick ?? 'no answer'}`});
         return;
@@ -439,7 +433,7 @@ export class GeminiWebWake {
       if (!disk.paused) {
         const next: WakeState = structuredClone(this.state);
         delete next.paused;
-        next.due[p.chat] ??= {...p.entry, at: this.now()};
+        if (p.entry) next.due[p.chat] ??= {...p.entry, at: this.now()};
         this.commit(next);
         writeEvent({component: 'gemini_web_wake', step: 'resume', event: 'resumed', outcome: 'ok', error_code: null, message: `cleared on disk after ${p.reason}; resending to ${p.chat}`});
         return true;
@@ -452,9 +446,9 @@ export class GeminiWebWake {
     }
     const next: WakeState = structuredClone(this.state);
     delete next.paused;
-    next.due[p.chat] ??= {...p.entry, at: this.now()};
+    if (p.entry) next.due[p.chat] ??= {...p.entry, at: this.now()};
     this.commit(next);
-    writeEvent({component: 'gemini_web_wake', step: 'resume', event: 'resumed', outcome: 'ok', error_code: null, message: `after ${p.reason}; resending to ${p.chat}`});
+    writeEvent({component: 'gemini_web_wake', step: 'resume', event: 'resumed', outcome: 'ok', error_code: null, message: `after ${p.reason}${p.entry ? `; resending to ${p.chat}` : ''}`});
     return true;
   }
 

@@ -36,6 +36,7 @@ const MODULES: Array<[string[], Loader]> = [
   [["health"], async () => (await import("./commands/health.js")).registerHealthCommand],
   [["ask"], async () => (await import("./commands/ask.js")).registerAskCommand],
   [["gpt"], async () => (await import("./commands/gpt.js")).registerGptCommand],
+  [["gem"], async () => (await import("./commands/gem.js")).registerGemCommand],
   [["call"], async () => (await import("./commands/call.js")).registerCallCommand],
   [["company"], async () => (await import("./commands/company.js")).registerCompanyCommand],
   [["find"], async () => (await import("./commands/find.js")).registerFindCommand],

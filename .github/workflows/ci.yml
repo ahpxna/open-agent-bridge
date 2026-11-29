@@ -4,7 +4,7 @@ on:
   push:
     branches: [production, main]
   pull_request:
-    branches: [production, main]
+    branches: [production, main, feat/gemini-web]
 
 jobs:
   build-and-test:

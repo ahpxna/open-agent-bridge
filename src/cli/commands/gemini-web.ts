@@ -13,6 +13,9 @@ import { DeliveryJournal, AstraDispatcher } from '../../gemini-web/dispatcher.js
 import { ChannelTransport } from '../../client/channel-transport.js';
 import { localRegistry } from '../../gemini-web/relay.js';
 import { GeminiWebRelay } from '../../gemini-web/relay.js';
+import { GeminiChat } from '../../gemini-web/gemini-chat.js';
+import { serveGeminiChat } from '../../gemini-web/gemini-chat-service.js';
+import { profileInUse } from '../../gemini-web/gemini-browser.js';
 import { launchCodexSwitchPrompt } from '../../gemini-web/codex-accounts.js';
 import { appDriver, IdleGate, NativeAppCoordinator, screenLocked, userAway, type GeminiDriver } from '../../gemini-web/native-app.js';
 import { takeOver, giveBack, listHolds } from '../../gemini-web/takeover.js';
@@ -32,6 +35,7 @@ export function registerGeminiWebCommand(program: Command): void {
         : (process.env.OAB_GEMINI_STATE ?? resolve(homedir(), 'AgentBridge/runtime/gemini-web.sqlite'));
       const profile = join(dirname(resolve(statePath)), 'gemini-web-profile');
       mkdirSync(profile, {recursive: true, mode: 0o700});
+      if (profileInUse(profile)) throw new Error('Gemini Chrome profile is already in use; close it or let the relay finish before login');
       await promisify(execFile)('open', ['-na', 'Google Chrome', '--args', `--user-data-dir=${profile}`, 'https://gemini.google.com/app']);
       console.log('Đăng nhập Gemini trong cửa sổ Chrome vừa mở, rồi đóng hẳn cửa sổ đó (Cmd+Q).');
     });
@@ -129,7 +133,9 @@ export function registerGeminiWebCommand(program: Command): void {
       let stop = false;
       const halt = () => {stop=true;};
       process.on('SIGINT', halt); process.on('SIGTERM',halt);
+      let closeGeminiChat: (() => Promise<void>) | undefined;
       try {
+        if (!o.once) closeGeminiChat = await serveGeminiChat(dirname(resolve(statePath)), new GeminiChat(relay.geminiWebWake(), dirname(resolve(statePath))));
         do {
           try {
             await relay.tick();
@@ -143,6 +149,10 @@ export function registerGeminiWebCommand(program: Command): void {
           catch (err) { if (o.once) throw err; console.error(`[Gemini web] (${process.cwd()} / ${o.agentId}) Retry in 5s: ${String(err)}`); }
           if (!o.once && !stop) await new Promise(r=>setTimeout(r,5000));
         } while (!o.once && !stop);
-      } finally { process.off('SIGINT',halt); process.off('SIGTERM',halt); if(driver)s.markNativeDriver(null); journal?.close(); router?.close(); }
+      } finally {
+        process.off('SIGINT',halt); process.off('SIGTERM',halt);
+        try { await closeGeminiChat?.(); }
+        finally { if(driver)s.markNativeDriver(null); journal?.close(); router?.close(); }
+      }
     }));
 }
