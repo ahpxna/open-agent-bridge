@@ -27,7 +27,12 @@ export interface WorkerResult {
   recoverable?: boolean;
 }
 const FULL_SCAN_MS = 5 * 60_000;
-export const DEFAULT_CHATGPT_PARALLEL = 3;
+export const DEFAULT_CHATGPT_PARALLEL = Infinity;
+const RETRY_DELAYS_MS = [1, 2, 4, 8, 15].map(minutes => minutes * 60_000);
+const RETRY_LIMIT_MS = 45 * 60_000;
+export function chatGPTRetryAt(started: number, attempts: number, now: number): number {
+  return Math.min(started + RETRY_LIMIT_MS, now + RETRY_DELAYS_MS[Math.min(attempts, RETRY_DELAYS_MS.length - 1)]!);
+}
 export const isChatGPTAuthFailure = (kind?: string): boolean => kind === "login_required" || kind === "challenge";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const workerPath = fileURLToPath(new URL("../../drivers/chatgpt/worker.py", import.meta.url));
@@ -39,8 +44,8 @@ export function normalizeChatGPTOptions(o: ChatGPTOptions): ChatGPTOptions {
     throw new Error("ChatGPT provider requires a trusted loopback HTTP registry (use an SSH tunnel for remote access)");
   }
   if (!o.identity.trim() || !(o.model ?? "gpt-6.2").trim() || !(o.effort ?? "high").trim()) throw new Error("identity, model and effort cannot be empty");
-  const maxParallel = o.maxParallel ?? DEFAULT_CHATGPT_PARALLEL;
-  if (!Number.isSafeInteger(maxParallel) || maxParallel < 1) throw new Error("ChatGPT maxParallel must be a positive integer");
+  const maxParallel = o.maxParallel;
+  if (maxParallel !== undefined && (!Number.isSafeInteger(maxParallel) || maxParallel < 1)) throw new Error("ChatGPT maxParallel must be a positive integer");
   return { ...o, maxParallel, projectPath: realpathSync(resolve(o.projectPath)), registryUrl: url.origin };
 }
 export function profileKey(o: ChatGPTOptions): string {
@@ -138,6 +143,7 @@ export class ChatGPTBridgeService {
   private readonly pending = new Map<string, { resolve: (result: WorkerResult) => void; reject: (error: Error) => void }>();
   private readonly active = new Map<string, Promise<void>>();
   private readonly blockedUntil = new Map<string, number>();
+  private readonly retryState = new Map<string, { started: number; attempts: number }>();
   // Conversations with an unfinished ChatGPT request; a full registry sweep runs only at start,
   // on reconnect and every FULL_SCAN_MS, so idle polling does not read every conversation.
   private readonly watched = new Set<string>();
@@ -152,7 +158,7 @@ export class ChatGPTBridgeService {
   }
   private async startWorker(): Promise<void> {
     const child = spawn(pythonPath(this.o), [workerPath, "serve", "--profile", profileKey(this.o),
-      "--max-parallel", String(this.o.maxParallel)], {
+      ...(this.o.maxParallel === undefined ? [] : ["--max-parallel", String(this.o.maxParallel)])], {
       shell: false, stdio: ["pipe", "pipe", "inherit"], env: workerEnv(this.o),
     });
     this.worker = child;
@@ -277,6 +283,7 @@ export class ChatGPTBridgeService {
       if (!snap) { this.watched.delete(conversationId); continue; }
       const terminal = new Set(snap.acknowledgements.filter(a => a.actorId === this.agentId &&
         (a.state === "answered" || a.state === "failed")).map(a => a.messageId));
+      for (const messageId of terminal) this.clearRetry(messageId);
       const open = snap.messages.some(m => acceptsChatGPT(m, this.agentId, this.o.identity) && !terminal.has(m.messageId));
       if (!open) { this.watched.delete(conversationId); continue; }
       this.watched.add(conversationId);
@@ -288,11 +295,17 @@ export class ChatGPTBridgeService {
           m.fromAgentId === this.agentId && m.toAgentId === message.fromAgentId && m.replyTo === message.messageId);
         if (existingReply) {
           await this.ack(message, "answered", "Recovered persisted reply");
-          this.blockedUntil.delete(message.messageId);
+          this.clearRetry(message.messageId);
           continue;
         }
         if (this.pauseKind) {
           await this.failPaused(message, this.pauseKind);
+          continue;
+        }
+        const retry = this.retryState.get(message.messageId);
+        if (retry && Date.now() - retry.started >= RETRY_LIMIT_MS) {
+          await this.ack(message, "failed", "ChatGPT: reconciliation timed out after 45m; not resent");
+          this.clearRetry(message.messageId);
           continue;
         }
         // The earliest unanswered turn owns this thread's next slot, even
@@ -315,7 +328,7 @@ export class ChatGPTBridgeService {
       if (this.stopped) return;
       const task = this.handle(m).catch((err: unknown) => {
         console.error("[chatgpt] turn failed:", err instanceof Error ? err.name : "error");
-        this.blockedUntil.set(m.messageId, Date.now() + 60_000);
+        this.deferRetry(m.messageId);
       }).finally(() => {
         this.active.delete(m.conversationId);
         this.kick();
@@ -323,10 +336,21 @@ export class ChatGPTBridgeService {
       this.active.set(m.conversationId, task);
     }
   }
+  private clearRetry(messageId: string): void {
+    this.blockedUntil.delete(messageId);
+    this.retryState.delete(messageId);
+  }
+  private deferRetry(messageId: string): void {
+    const now = Date.now();
+    const retry = this.retryState.get(messageId) ?? { started: now, attempts: 0 };
+    this.blockedUntil.set(messageId, chatGPTRetryAt(retry.started, retry.attempts, now));
+    retry.attempts++;
+    this.retryState.set(messageId, retry);
+  }
   private async failPaused(m: ChannelMessage, kind: string, uncertain = false): Promise<void> {
     await this.ack(m, "failed", "ChatGPT: " + kind + "; provider paused; run chatgpt login explicitly" +
       (uncertain ? "; manual reconciliation required; not resent" : ""));
-    this.blockedUntil.delete(m.messageId);
+    this.clearRetry(m.messageId);
   }
   private async ack(m: ChannelMessage, state: "delivered_to_bridge" | "answered" | "failed", detail: string): Promise<void> {
     await this.transport.postChannelAck({ conversationId: m.conversationId, messageId: m.messageId,
@@ -343,7 +367,7 @@ export class ChatGPTBridgeService {
       });
     } catch {
       // A crash can occur after dispatch. Worker journal decides recovery next scan.
-      this.blockedUntil.set(m.messageId, Date.now() + 60_000);
+      this.deferRetry(m.messageId);
       return;
     }
     if (!result.ok) {
@@ -362,16 +386,17 @@ export class ChatGPTBridgeService {
       }
       if (result.uncertain || result.recoverable) {
         console.error("[chatgpt] pending " + m.messageId + ": " + result.kind + "; no resend");
-        this.blockedUntil.set(m.messageId, Date.now() + 60_000);
+        this.deferRetry(m.messageId);
         return;
       }
       await this.ack(m, "failed", "ChatGPT: " + (result.kind ?? "unknown_error") +
         (result.uncertain ? "; manual reconciliation required; not resent" : ""));
-      this.blockedUntil.delete(m.messageId);
+      this.clearRetry(m.messageId);
       return;
     }
     if (typeof result.reply !== "string" || !result.reply.trim()) {
       await this.ack(m, "failed", "ChatGPT returned no verified response");
+      this.clearRetry(m.messageId);
       return;
     }
     // Stable message ID uses registry's existing idempotent create contract.
@@ -382,7 +407,7 @@ export class ChatGPTBridgeService {
       identity: this.o.identity,
     });
     await this.ack(m, "answered", "Verified ChatGPT response");
-    this.blockedUntil.delete(m.messageId);
+    this.clearRetry(m.messageId);
     return;
   }
   stop(): Promise<void> {

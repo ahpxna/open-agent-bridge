@@ -158,7 +158,7 @@ class Contracts(unittest.TestCase):
                 self.assertIs(actual, page)
                 raise RuntimeError("turn failed")
         session.send.assert_any_call("Target.closeTarget", {"targetId": "own"})
-        browser.close.assert_not_called()
+        browser.close.assert_called_once_with()
         page.close.assert_not_called()
 
     def test_target_mismatch_never_yields_or_closes_sibling(self):
@@ -174,7 +174,41 @@ class Contracts(unittest.TestCase):
             with worker.ask_page(pw, 12345, threading.Lock(), worker.AskPause()):
                 self.fail("wrong tab yielded")
         session.send.assert_any_call("Target.closeTarget", {"targetId": "own"})
+        browser.close.assert_called_once_with()
         page.close.assert_not_called()
+
+    def test_cdp_connection_closes_even_if_session_creation_fails(self):
+        pw, browser = Mock(), Mock()
+        pw.chromium.connect_over_cdp.return_value = browser
+        browser.contexts = [Mock()]
+        browser.new_browser_cdp_session.side_effect = RuntimeError("session failed")
+        with self.assertRaisesRegex(RuntimeError, "session failed"):
+            with worker.ask_page(pw, 12345, threading.Lock(), worker.AskPause()):
+                self.fail("page yielded")
+        browser.close.assert_called_once_with()
+
+    def test_service_settles_journal_without_cdp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with contextlib.closing(worker.open_db(root)) as db, patch.object(worker, "ask_page") as page:
+                def run(req):
+                    return worker.service_turn(root, 12345, threading.Lock(), worker.AskPause(), req)
+                with db:
+                    db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,?)",
+                               ("m", "c", worker.digest(self.req), worker.marker_for(self.req),
+                                "pending", None, None))
+                self.assertEqual(run(self.req)["kind"], "manual_reconciliation_required")
+                self.assertEqual(run({**self.req, "messageId": "m2"})["kind"], "prior_turn_unresolved")
+                collision = run({**self.req, "prompt": "different"})
+                self.assertEqual(collision["kind"], "message_id_collision")
+                self.assertFalse(collision["uncertain"])
+                with db:
+                    db.execute("UPDATE turns SET status='failed' WHERE id='m'")
+                self.assertEqual(run(self.req)["kind"], "conversation_full")
+                with db:
+                    db.execute("UPDATE turns SET status='done', reply='answer' WHERE id='m'")
+                self.assertEqual(run(self.req)["reply"], "answer")
+                page.assert_not_called()
 
     def test_conversation_cannot_bind_to_two_threads(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -340,22 +340,30 @@ def execute_turn(db, transport, request):
                 retire_chat(db, conv)
         raise
 
+def inspect_turn(db, request):
+    mid, conv = request["messageId"], request["conversationId"]
+    row = db.execute("SELECT * FROM turns WHERE id=?", (mid,)).fetchone()
+    if row:
+        if row["fingerprint"] != digest(request):
+            raise Blocked("message_id_collision")
+        if row["status"] == "failed":
+            raise Blocked("conversation_full")
+        if row["status"] == "pending" and not row["url"]:
+            raise Blocked("manual_reconciliation_required")
+    elif db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
+        raise Blocked("prior_turn_unresolved")
+    return row
+
 def _execute_turn(db, transport, request):
     validate_request(request)
     tool_name, prompt_body = parse_tool_request(request)
     mid, conv = request["messageId"], request["conversationId"]
     fingerprint = digest(request)
     marker = marker_for(request)
-    row = db.execute("SELECT * FROM turns WHERE id=?", (mid,)).fetchone()
+    row = inspect_turn(db, request)
     if row:
-        if row["fingerprint"] != fingerprint:
-            raise Blocked("message_id_collision")
         if row["status"] == "done":
             return {"ok": True, "reply": row["reply"], "url": row["url"]}
-        if row["status"] == "failed":
-            raise Blocked("conversation_full")
-        if not row["url"]:
-            raise Blocked("manual_reconciliation_required")
         transport.navigate(TARGET, row["url"])
         page = driver.ChatGPTPage(transport, TARGET)
         state = page.wait_loaded()
@@ -365,8 +373,6 @@ def _execute_turn(db, transport, request):
         if url != row["url"]:
             raise Blocked("conversation_mismatch")
         return finish(db, mid, reply, url)
-    if db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
-        raise Blocked("prior_turn_unresolved")
     saved = db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone()
     if conv.startswith("gpt-") and saved:
         turns = db.execute("SELECT COUNT(*) FROM turns WHERE conversation=? AND url=? AND status='done'",
@@ -603,8 +609,8 @@ def open_page(pw, root, mode, transport_kind, port=None):
         ctx.close()
 
 def turn_failure(db, request, kind):
-    row = db.execute("SELECT status,url FROM turns WHERE id=?",
-                     (request.get("messageId"),)).fetchone()
+    row = None if kind == "message_id_collision" else db.execute(
+        "SELECT status,url FROM turns WHERE id=?", (request.get("messageId"),)).fetchone()
     return {"ok": False, "kind": kind,
             "uncertain": bool(row and row["status"] == "pending"),
             "recoverable": bool(row and row["status"] == "pending" and row["url"])}
@@ -612,13 +618,14 @@ def turn_failure(db, request, kind):
 
 @contextlib.contextmanager
 def ask_page(pw, port, creation_lock, pause):
-    """Connect from this thread; never launch or close the shared browser."""
+    """Connect from this thread; disconnect without terminating the shared browser."""
     pause.check()
     browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
-    ctx = browser.contexts[0]
-    session = browser.new_browser_cdp_session()
+    session = None
     target = None
     try:
+        ctx = browser.contexts[0]
+        session = browser.new_browser_cdp_session()
         # expect_page is context-wide, so creation and ID verification must
         # be serialized even though all subsequent page operations are parallel.
         with creation_lock:
@@ -638,24 +645,26 @@ def ask_page(pw, port, creation_lock, pause):
     finally:
         # Close exactly our target (including failed setup), never a sibling tab.
         try:
-            if target:
-                session.send("Target.closeTarget", {"targetId": target})
+            if session is not None:
+                try:
+                    if target:
+                        session.send("Target.closeTarget", {"targetId": target})
+                finally:
+                    session.detach()
         finally:
-            session.detach()
+            with contextlib.suppress(Exception):
+                browser.close()
 
 
 def service_turn(root, port, creation_lock, pause, request):
-    from playwright.sync_api import sync_playwright
     with contextlib.closing(open_db(root)) as db:
         try:
             pause.check()
             validate_request(request)
-            row = db.execute("SELECT * FROM turns WHERE id=?",
-                             (request["messageId"],)).fetchone()
-            if row and row["fingerprint"] != digest(request):
-                raise Blocked("message_id_collision")
+            row = inspect_turn(db, request)
             if row and row["status"] == "done":
                 return {"ok": True, "reply": row["reply"], "url": row["url"]}
+            from playwright.sync_api import sync_playwright
             # Playwright's sync API is thread-affine: each ask has its own
             # connection and SQLite handle, but shares the browser and profile.
             with sync_playwright() as pw, ask_page(pw, port, creation_lock, pause) as page:
@@ -672,7 +681,7 @@ def serve(args):
 
     JSON-lines protocol: a readiness result followed by one correlated result
     per request. stdin EOF drains accepted work and then closes the browser.
-    The bridge owns FIFO admission and sends at most max_parallel requests.
+    The bridge owns FIFO admission, with an optional max_parallel limit.
     """
     from playwright.sync_api import sync_playwright
     transport_kind = select_transport()
@@ -717,14 +726,14 @@ def serve(args):
                     active_threads.remove(conv)
                     emit({"id": mid, "result": result})
 
-            with ThreadPoolExecutor(max_workers=args.max_parallel) as pool:
+            with ThreadPoolExecutor(max_workers=args.max_parallel if args.max_parallel is not None else sys.maxsize) as pool:
                 for line in sys.stdin:
                     request = json.loads(line)
                     conv, mid = request["conversationId"], request["messageId"]
                     with active_lock:
                         if pause.reason:
                             emit({"id": mid, "result": {"ok": False, "kind": pause.reason}})
-                        elif conv in active_threads or len(active_threads) >= args.max_parallel:
+                        elif conv in active_threads or (args.max_parallel is not None and len(active_threads) >= args.max_parallel):
                             # Internal protocol violation, not a retryable browser lock.
                             emit({"id": mid, "result": {"ok": False, "kind": "admission_violation"}})
                         else:
@@ -791,9 +800,9 @@ def main():
     parser.add_argument("--message-id")
     parser.add_argument("--conversation")
     parser.add_argument("--url")
-    parser.add_argument("--max-parallel", type=int, default=3)
+    parser.add_argument("--max-parallel", type=int)
     args = parser.parse_args()
-    if args.max_parallel < 1:
+    if args.max_parallel is not None and args.max_parallel < 1:
         parser.error("--max-parallel must be positive")
     os.umask(0o077)
     try:

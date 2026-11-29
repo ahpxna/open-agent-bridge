@@ -16,7 +16,7 @@ export function registerChatGPTCommand(program: Command): void {
       .option("--python <path>", "Python with Playwright installed")
       .option("--model <name>", "Required ChatGPT model", "gpt-6.2")
       .option("--effort <level>", "Required reasoning effort", "high")
-      .option("--max-parallel <count>", "Maximum simultaneous asks (start only)", process.env.OAB_CHATGPT_MAX_PARALLEL ?? "3")
+      .option("--max-parallel <count>", "Maximum simultaneous asks (start only)", process.env.OAB_CHATGPT_MAX_PARALLEL)
       .option("--message-id <id>", "Pending message ID (recover only)")
       .option("--conversation <id>", "Bridge conversation ID (bind only)")
       .option("--url <url>", "Saved ChatGPT URL or chat ID (recover/bind)")
@@ -24,7 +24,7 @@ export function registerChatGPTCommand(program: Command): void {
         try {
           const o = normalizeChatGPTOptions({ projectPath: options.project, registryUrl: options.registryUrl,
             identity: options.identity, python: options.python, model: options.model, effort: options.effort,
-            maxParallel: Number(options.maxParallel) });
+            maxParallel: options.maxParallel === undefined ? undefined : Number(options.maxParallel) });
           if (mode !== "start") {
             if (mode === "recover" && (!options.messageId || !options.url)) throw new Error("recover needs --message-id and --url");
             if (mode === "bind" && (!options.conversation || !options.url)) throw new Error("bind needs --conversation and --url");

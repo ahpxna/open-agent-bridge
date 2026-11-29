@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { acceptsChatGPT, normalizeChatGPTOptions, profileKey, replyId, readyChatGPTMessages, isChatGPTAuthFailure } from "../client/chatgpt-bridge-service.js";
+import { acceptsChatGPT, normalizeChatGPTOptions, profileKey, replyId, readyChatGPTMessages, isChatGPTAuthFailure, chatGPTRetryAt } from "../client/chatgpt-bridge-service.js";
 import type { ChannelMessage } from "../types/messages.js";
 const m: ChannelMessage = { conversationId: "c", messageId: "m", fromAgentId: "codex",
   toAgentId: "chatgpt", identity: "private", kind: "chat", content: "review",
@@ -20,7 +20,7 @@ describe("ChatGPT background provider", () => {
   it("rejects remote or credentialed registry endpoints", () => {
     const o = {projectPath:process.cwd(), identity:"private", registryUrl:"http://localhost:4999"};
     expect(normalizeChatGPTOptions(o).registryUrl).toBe("http://localhost:4999");
-    expect(normalizeChatGPTOptions(o).maxParallel).toBe(3);
+    expect(normalizeChatGPTOptions(o).maxParallel).toBeUndefined();
     expect(normalizeChatGPTOptions({...o, maxParallel: 2}).maxParallel).toBe(2);
     expect(profileKey(o)).toBe(profileKey({...o, maxParallel: 2}));
     for (const maxParallel of [0, -1, 1.5, NaN, Infinity]) {
@@ -40,11 +40,22 @@ describe("parallel ask admission", () => {
   const queue = [d, a2, c, b, a];
 
   it("admits three independent threads in FIFO order regardless of registry order", () => {
+    expect(readyChatGPTMessages(queue, new Set(), Infinity, new Map())).toEqual([a, b, c, d]);
     expect(readyChatGPTMessages(queue, new Set(), 3, new Map())).toEqual([a, b, c]);
     expect(readyChatGPTMessages(queue, new Set(["a", "b", "c"]), 0, new Map())).toEqual([]);
     expect(readyChatGPTMessages(queue, new Set(["a", "c"]), 1, new Map())).toEqual([b]);
     expect(readyChatGPTMessages([d, a2], new Set(["a"]), 1, new Map())).toEqual([d]);
     expect(readyChatGPTMessages([d, a2], new Set(), 1, new Map())).toEqual([a2]);
+  });
+  it("backs off 1/2/4/8/15 minutes and clamps retries to 45 minutes", () => {
+    const start = 1000;
+    let now = start;
+    for (const [attempt, minutes] of [1, 2, 4, 8, 15, 15].entries()) {
+      const next = chatGPTRetryAt(start, attempt, now);
+      expect(next).toBe(Math.min(start + 45 * 60_000, now + minutes * 60_000));
+      now = next;
+    }
+    expect(now).toBe(start + 45 * 60_000);
   });
   it("never skips an unresolved head of a thread to send a later turn", () => {
     expect(readyChatGPTMessages(queue, new Set(), 3, new Map([["a1", 100]]), 50)).toEqual([b, c, d]);
