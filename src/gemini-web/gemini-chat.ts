@@ -13,9 +13,9 @@ const READY_TIMEOUT = 20_000;
 const RETAIN_MS = 60 * 60_000;
 const MAX_PENDING = 32;
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
-type PauseReason = 'logged_out' | 'captcha' | 'no_send_box';
+type PauseReason = 'logged_out' | 'captcha';
 class ChatPageError extends Error {
-  constructor(message: string, readonly pause?: PauseReason) { super(message); }
+  constructor(message: string, readonly pause?: PauseReason, readonly debugLabel = 'failure') { super(message); }
 }
 
 async function visible(locator: Locator): Promise<Locator[]> {
@@ -44,7 +44,6 @@ const stop = (page: Page) => page.getByRole('button', {name: labels.stop});
 const responses = (page: Page) => page.getByRole('article', {name: labels.response})
   .or(page.getByRole('region', {name: labels.response}))
   .or(page.getByRole('group', {name: labels.response}));
-const copy = (page: Page) => page.getByRole('button', {name: labels.copy});
 
 async function checkAccess(page: Page): Promise<void> {
   if (page.url().includes('/sorry/') ||
@@ -64,7 +63,7 @@ async function ready(page: Page): Promise<Locator> {
     if (boxes.length > 1) throw new ChatPageError('Ambiguous Gemini composer');
     await page.waitForTimeout(250);
   } while (Date.now() < until);
-  throw new ChatPageError('Missing Gemini composer', 'no_send_box');
+  throw new ChatPageError('Missing Gemini composer (no_send_box)');
 }
 
 async function taskActive(page: Page): Promise<boolean> {
@@ -128,29 +127,16 @@ async function waitAnswer(page: Page, before: number): Promise<string> {
     await checkAccess(page);
     const items = await visible(responses(page));
     const last = items.length > before ? items[items.length - 1] : undefined;
-    const text = last ? (await last.innerText({timeout: 5000})).trim() : '';
+    // Prefer the rendered answer body, not its surrounding action controls.
+    const bodies = last ? await visible(last.locator('.markdown')) : [];
+    const body = bodies.length === 1 ? bodies[0] : last;
+    const text = body ? (await body.innerText({timeout: 5000})).trim() : '';
     if (!text || (await visible(stop(page))).length || text !== previous) {
       previous = text;
       stableSince = 0;
     } else {
       stableSince ||= Date.now();
-      if (Date.now() - stableSince >= 2000 && last) {
-        const buttons = await visible(last.getByRole('button', {name: labels.copy}));
-        const allCopies = await visible(copy(page));
-        const button = buttons.length === 1 ? buttons[0] :
-          allCopies.length >= items.length ? allCopies[allCopies.length - 1] : undefined;
-        if (button) {
-          try {
-            await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin: 'https://gemini.google.com'});
-            // Clear first; a stale clipboard must never be returned as the reply.
-            await page.evaluate(() => navigator.clipboard.writeText(''));
-            await button.click({timeout: 5000});
-            const markdown = await page.evaluate(() => navigator.clipboard.readText());
-            if (markdown.trim()) return markdown;
-          } catch { /* clipboard support is optional; use the observed reply */ }
-        }
-        return text;
-      }
+      if (Date.now() - stableSince >= 2000 && last) return text;
     }
     await page.waitForTimeout(400);
   }
@@ -210,7 +196,10 @@ export class GeminiChat {
           const continuing = await openChat(page, url);
           if (continuing) await responses(page).filter({visible: true}).first().waitFor({state: 'visible', timeout: READY_TIMEOUT});
           if ((await visible(stop(page))).length) throw new ChatPageError('Gemini chat is already generating');
-          const model = await selectModel(page);
+          const model = await selectModel(page).catch(e => {
+            // onPage captures the ARIA tree before releasing this page.
+            throw new ChatPageError('Gemini model picker: ' + errorText(e), undefined, 'model-picker');
+          });
           const box = await ready(page);
           if (await taskActive(page)) throw new ChatPageError('Refusing to send inside Gemini Task');
           const before = (await visible(responses(page))).length;
@@ -274,7 +263,7 @@ export class GeminiChat {
         try { return await run(page); }
         catch (e) {
           if (e instanceof ChatPageError) pause = e.pause;
-          const path = await snapshot(page, this.debugDir, 'failure');
+          const path = await snapshot(page, this.debugDir, e instanceof ChatPageError ? e.debugLabel : 'failure');
           throw new Error(errorText(e) + '; ARIA snapshot: ' + path);
         }
       });
