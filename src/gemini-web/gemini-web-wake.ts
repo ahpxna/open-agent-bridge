@@ -28,6 +28,12 @@ export type WakeSendResult =
   | 'no_send_box'
   | 'error';
 
+type PauseReason = Extract<WakeSendResult, 'logged_out' | 'captcha'>;
+
+function isPauseReason(reason: WakeSendResult | undefined): reason is PauseReason {
+  return reason === 'logged_out' || reason === 'captcha';
+}
+
 export interface ChatToWake {
   chat: string;
   task: string;
@@ -93,7 +99,7 @@ interface DueEntry {
 
 /** Set by a failed send: nothing is sent until the user logs in again (login Chrome opened, then quit). */
 interface Paused {
-  reason: WakeSendResult;
+  reason: PauseReason;
   chat: string;
   entry?: DueEntry;
   at: number;
@@ -275,7 +281,7 @@ export class GeminiWebWake {
         files: parsed.files ?? {},
         due: parsed.due ?? {},
         sentAt: parsed.sentAt ?? {},
-        ...(parsed.paused ? {paused: parsed.paused} : {}),
+        ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused} : {}),
       };
     } catch {
       // Fresh state: first scan establishes baseline without waking.
@@ -309,7 +315,7 @@ export class GeminiWebWake {
   get paused(): boolean { return !!this.state.paused; }
 
   /** Employee failures share the same persisted pause, but must never enqueue a wake. */
-  async pauseChat(reason: 'logged_out' | 'captcha' | 'no_send_box'): Promise<void> {
+  async pauseChat(reason: PauseReason): Promise<void> {
     if (this.state.paused) return;
     this.commit({...structuredClone(this.state), paused: {reason, chat: '', at: this.now()}});
     const pick = await askUser(this.profileDir, '', 'Gemini chat', reason);
@@ -340,8 +346,8 @@ export class GeminiWebWake {
       if (result === 'busy' && !entry.retried && !next.due[chat]) {
         next.due[chat] = {at: now + COOLDOWN_MS, task: entry.task, file: entry.file, retried: true};
       }
-      const failed = result !== 'sent' && result !== 'busy';
-      if (failed) next.paused = {reason: result, chat, entry, at: now};
+      const shouldPause = isPauseReason(result);
+      if (shouldPause) next.paused = {reason: result, chat, entry, at: now};
       this.commit(next);
 
       if (result === 'sent') {
@@ -369,8 +375,9 @@ export class GeminiWebWake {
           event: result,
           outcome: 'error',
           error_code: result,
-          message: `${entry.task} (${entry.file}) → ${chat}: ${result}; paused until the user logs in again`,
+          message: `${entry.task} (${entry.file}) → ${chat}: ${result}${shouldPause ? '; paused until the user logs in again' : '; not paused'}`,
         });
+        if (!shouldPause) continue;
         const pick = await askUser(this.profileDir, chat, entry.task, result);
         writeEvent({component: 'gemini_web_wake', step: 'popup', event: pick === RELOGIN ? 'relogin' : 'later', outcome: 'skip', error_code: null, message: `${chat}: ${pick ?? 'no answer'}`});
         return;
