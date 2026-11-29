@@ -9,8 +9,8 @@ import {appendLog, archiveDone} from '../gemini-web/meeting-file.js';
 
 const claude = '11111111-1111-4111-8111-111111111111';
 const codex = '22222222-2222-4222-8222-222222222222';
-it('both MCP surfaces share the five targets and the GPT alias', () => {
-  expect(callTargetNames).toEqual(['claude', 'codex', 'gemini', 'chatgpt', 'tracker', 'gpt']);
+it('both MCP surfaces share the seven targets and the GPT alias', () => {
+  expect(callTargetNames).toEqual(['claude', 'codex', 'gemini', 'chatgpt', 'gemini-chat', 'staff', 'tracker', 'gpt']);
 });
 it('creates one standing desk, queues exact roster targets and never archives the desk', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'company-bell-')), runtime = join(dir, 'runtime'), file = join(dir, 'gemini.md');
@@ -29,6 +29,9 @@ it('creates one standing desk, queues exact roster targets and never archives th
       bell.scan(file, 'global');
       expect(bell.pending('global').map(e => [e.role, e.target])).toEqual([['codex', codex], ['gemini', 'c_0123456789abcdef']]);
       for (const event of bell.pending('global')) bell.done(event);
+      appendLog(file, 'company-desk', 'Claude (' + claude + ')', 'self @Claude');
+      appendLog(file, 'company-desk', 'Codex (' + codex + ')', 'self @Codex');
+      appendLog(file, 'company-desk', 'Gemini', 'self @Gemini');
       appendLog(file, 'company-desk', 'Gemini', 'please review @Claude');
       bell.scan(file, 'global');
       expect(bell.pending('global').map(e => e.target)).toEqual([claude]);
