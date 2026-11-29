@@ -8,9 +8,10 @@ import { resolveMeetingFile } from "./meeting.js";
 
 /** `oab gpt "<prompt>" [-f file]...`: ask the ChatGPT peer and print only its answer (token-lean for agents).
  * With `--task <id>` it returns at once; the answer is logged to that TASK in gemini.md and wakes its chair. */
-export function registerGptCommand(program: Command): void {
-  program
-    .command("gpt [prompt...]")
+export function registerGptCommand(program: Command, companyAlias = false): void {
+  const command = program.command("gpt [prompt...]");
+  if (companyAlias) command.alias("chatgpt");
+  command
     .description("Ask the ChatGPT peer; prints only its answer. Prompt '-' reads stdin")
     .option("-f, --file <path>", "append a file's text (repeatable; the agent need not read it)", (v: string, a: string[]) => [...a, v], [])
     .option("-t, --thread <name>", "shared thread/task-group name (default: current folder name so related tasks reuse one chat)")

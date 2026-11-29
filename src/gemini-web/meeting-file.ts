@@ -3,6 +3,8 @@ import {closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSyn
 import {basename, dirname, join} from 'node:path';
 import {parseMeetingFile} from './meeting-watch.js';
 
+const COMPANY_DESK = 'company-desk';
+
 const MAX_BYTES = 2_000_000;
 const STATUS_RE = /^(open|doing|done|blocked(?::\s*\S.*)?)$/i;
 const LOG_STAMP_RE = /^\s*-\s*\[(\d{2})-(\d{2})\s+(\d{2}):(\d{2})\]/;
@@ -78,7 +80,7 @@ export function appendLog(
   who: string,
   text: string,
   status?: string,
-  opts: {now?: () => number; onBeforeRename?: () => void} = {},
+  opts: {now?: () => number; onBeforeRename?: () => void; createStanding?: boolean} = {},
 ): string {
   const cleanText = text.replace(/\s+/g, ' ').trim().slice(0, 600);
   if (!cleanText) throw new Error('Log text must not be empty');
@@ -93,9 +95,11 @@ export function appendLog(
   for (let attempt = 0; attempt < 2; attempt++) {
     const read = readRegularMeetingFile(file);
     if (!read) throw new Error(`Meeting file unreadable: ${file}`);
-    const task = parseMeetingFile(read.text).find(t => t.id === id);
+    const source = opts.createStanding && id === COMPANY_DESK && !parseMeetingFile(read.text).some(t => t.id === id)
+      ? read.text.trimEnd() + '\n\n## TASK company-desk · status: open\n### Log\n' : read.text;
+    const task = parseMeetingFile(source).find(t => t.id === id);
     if (!task) throw new Error(`No such TASK "${id}" in ${file}`);
-    const lines = read.text.split('\n');
+    const lines = source.split('\n');
     if (cleanStatus !== undefined) {
       lines[task.start] = /status:\s*.*$/i.test(lines[task.start])
         ? lines[task.start].replace(/status:\s*.*$/i, `status: ${cleanStatus}`)
@@ -133,7 +137,7 @@ export function archiveDone(file: string, now = Date.now(), minAgeMs = 2 * 3_600
   const tasks = parseMeetingFile(read.text);
   const toArchive: Array<{id: string; start: number; end: number; ym: string}> = [];
   for (const t of tasks) {
-    if (!/^done\b/i.test(t.status)) continue;
+    if (t.id === COMPANY_DESK || !/^done\b/i.test(t.status)) continue;
     const stamp = lastLogTimestamp(lines, (t.log ?? t.start) + 1, t.end, now);
     if (!stamp || now - stamp.ms < minAgeMs) continue;
     toArchive.push({id: t.id, start: t.start, end: t.end, ym: stamp.ym});

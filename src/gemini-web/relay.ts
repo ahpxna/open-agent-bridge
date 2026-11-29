@@ -10,6 +10,8 @@ import {hasActiveMeetingWaiter} from './gemini-file-watch.js';
 import {GeminiWebWake} from './gemini-web-wake.js';
 import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
 import {archiveDone} from './meeting-file.js';
+import {CompanyBell} from './company-bell.js';
+import {bossTags, companyBoss, readCompany} from './company-roster.js';
 import {chairTarget, discoverMeetingFiles, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
 import {codexLiveRateLimits} from './codex-quota.js';
 import {CodexResumeQueue} from './codex-run.js';
@@ -171,7 +173,49 @@ export class GeminiWebRelay {
     const watch=this.meetingWatch;
     if(!this.discoveredMeetings||Date.now()-this.discoveredMeetings.at>=60_000)this.discoveredMeetings={at:Date.now(),list:discoverMeetingFiles()};
     const candidates=[...new Set([...MeetingWatch.candidates(liveClients(this.meetingClients.list,o.identity)),...this.discoveredMeetings.list])];
-    watch.scan(candidates);
+    const runtime = dirname(statePath), roster = readCompany(runtime);
+    const routed = (file: string, line: string) => bossTags(line).some(role => !!companyBoss(roster, dirname(file), role));
+    const bell = new CompanyBell(runtime);
+    try {
+      for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
+        try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
+      }
+      const events = bell.pending(o.identity);
+      const offline = events.some(e => e.role === 'claude' || e.role === 'codex') ? await this.registry.listOfflineClients(o.identity) : [];
+      for (const event of events) {
+        try {
+          if (Date.now() - event.since >= 24 * 3_600_000) {
+            bell.done(event);
+            console.error(`[company bell] expired undelivered event ${event.event} (${event.role}: ${event.target ?? 'unregistered'})`);
+            continue;
+          }
+          if (event.role === 'gemini' && event.target && event.file && event.task) {
+            this.webWake ??= new GeminiWebWake(runtime);
+            this.webWake.enqueueCompanyWake(event.target.replace(/^c_/, ''), event.task, event.file);
+          } else {
+            const live = this.meetingClients.list.find(a =>
+              a.entryType === 'client' && a.healthy !== false && (a.identity ?? 'global') === o.identity &&
+              a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target);
+            const sleeping = !live ? offline.find(a => (a.identity ?? 'global') === o.identity &&
+              a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target) : undefined;
+            const target = event.role === 'tracker' ? 'codex-progress-tracker' : (live ?? sleeping)?.agentId;
+            if (!target) {
+              bell.done(event);
+              console.error(`[company bell] dropped event ${event.event}: no registered ${event.role} target ${event.target ?? ''}`);
+              continue;
+            }
+            await this.deliver({messageId: 'company-' + event.event, conversationId: 'company-' + event.event,
+              fromAgentId: o.agentId, fromAgentName: 'Agent Bridge (company)', toAgentId: target, identity: o.identity,
+              kind: 'chat', createdAt: event.since, requiresAck: false, expectsResponse: false,
+              content: event.file ? 'gemini.md TASK ' + event.task + ' (' + event.file + '): ' + event.line : event.line,
+              meta: {meetingWatch: true, file: event.file, taskId: event.task,
+                ...(sleeping ? {targetProvider: event.role, targetSessionId: event.target, targetProject: sleeping.projectPath, wakeIfOffline: true} : {})}});
+          }
+          bell.done(event);
+        } catch (error) {console.error('[company bell] ' + String(error));}
+      }
+    } finally {bell.close();}
+    watch.scan(candidates, routed);
     const waiting=watch.pending();
     const now=Date.now();
     if(this.meetingArchivedAt===undefined||now-this.meetingArchivedAt>=600_000){
@@ -214,7 +258,7 @@ export class GeminiWebRelay {
     const webErr=(e:unknown)=>{if(!this.webWakeErrored){this.webWakeErrored=true;console.error(`[gemini-web-wake] ${String(e)}`);}};
     try{
       this.webWake??=new GeminiWebWake(dirname(statePath));
-      this.webWake.scan(candidates);
+      this.webWake.scan(candidates, routed);
       this.webWakeRun??=this.webWake.flush().catch(webErr).finally(()=>{this.webWakeRun=undefined;});
     }catch(e){webErr(e);}
     // A TASK with a `ChatGPT:` line hands its new Log lines to the ChatGPT peer; the answer is logged and wakes the chair.

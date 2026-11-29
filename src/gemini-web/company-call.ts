@@ -1,0 +1,107 @@
+import {spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {existsSync, writeFileSync} from 'node:fs';
+import {basename, dirname, join, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {askChatGPT, buildPrompt, waitChatGPT, type ChatGPTPoll, type ChatGPTAsk} from '../client/chatgpt-ask.js';
+import {appendLog} from './meeting-file.js';
+import {meetingRoom, projectRoot} from './meeting-watch.js';
+import {CompanyBell} from './company-bell.js';
+import {companyBoss, companyRuntime, COMPANY_DESK, readCompany, type BossRole} from './company-roster.js';
+
+export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; file?: string; waitSec?: number}
+export interface CallContext {
+  author: string; caller: string; project: string; identity: string; registryUrl: string; runtime?: string;
+  /** MCP worker validates its selected meeting before any filesystem write. */
+  meeting?: (file?: string) => string;
+}
+export interface CallResult {text: string; isError?: boolean}
+export function cliCaller(env = process.env): {author: string; caller: string} {
+  const claude = env.CLAUDE_CODE_SESSION_ID?.trim(), codex = env.CODEX_THREAD_ID?.trim();
+  if (claude) return {author: 'Claude (' + claude + ')', caller: claude};
+  if (codex) return {author: 'Codex (' + codex + ')', caller: codex};
+  throw Error('Refusing to log without CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID');
+}
+function callMeeting(input: CallInput, context: CallContext, standing = false): string {
+  if (context.meeting) return context.meeting(input.file);
+  const file = input.file ? resolve(input.file) : meetingRoom(context.project) ?? (standing ? join(projectRoot(context.project), 'gemini.md') : undefined);
+  if (!file) throw Error('No gemini.md meeting room found for this directory (pass --file <path>)');
+  return file;
+}
+function bossCall(role: BossRole, input: CallInput, context: CallContext): CallResult {
+  const runtime = context.runtime ?? companyRuntime(), task = input.task ?? COMPANY_DESK;
+  const file = callMeeting(input, context, !input.task);
+  const roster = readCompany(runtime);
+  // Explicit --task is backward compatible with meetings that predate the roster.
+  if (!input.task && !companyBoss(roster, dirname(file), role)) throw Error('No company ' + role + ' configured; use oab company set');
+  if (!input.task && !existsSync(file)) {
+    try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
+    catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
+  }
+  const tag = '@' + role[0].toUpperCase() + role.slice(1);
+  if (input.task && !companyBoss(roster, dirname(file), role)) {
+    appendLog(file, task, context.author, tag + ' ' + input.prompt);
+    return {text: 'logged'};
+  }
+  const bell = new CompanyBell(runtime);
+  try {
+    bell.scan(file, context.identity);
+    appendLog(file, task, context.author, tag + ' ' + input.prompt, undefined, {createStanding: !input.task});
+    bell.scan(file, context.identity);
+  } finally {bell.close();}
+  return {text: 'logged'};
+}
+export function gptResult(r: ChatGPTPoll, ids: Pick<ChatGPTAsk, 'conversationId' | 'messageId'>): CallResult {
+  return {text: r.state === 'answered' ? r.reply : r.state === 'failed' ? 'ChatGPT failed: ' + r.error :
+    'pending; call bridge_wait with conversationId=' + ids.conversationId + ' messageId=' + ids.messageId};
+}
+async function chatgptCall(input: CallInput, context: CallContext): Promise<CallResult> {
+  const file = input.task ? callMeeting(input, context) : undefined;
+  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(input.prompt), input.thread ?? (basename(context.project) || 'default'), input.chatUrl);
+  if (file) {
+    const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
+    const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
+      '--task', input.task!, '--meeting', file, '--registry-url', context.registryUrl], {detached: true, stdio: 'ignore'});
+    child.unref();
+    return {text: 'sent; the answer will be logged to TASK ' + input.task + ' and wake its chair'};
+  }
+  const ms = Math.round((input.waitSec ?? 2) * 1000);
+  return gptResult(ms > 0 ? await waitChatGPT(context.registryUrl, ids, ms) : {state: 'pending'}, ids);
+}
+function trackerCall(input: CallInput, context: CallContext): CallResult {
+  const bell = new CompanyBell(context.runtime ?? companyRuntime());
+  try {
+    bell.enqueue({event: randomUUID(), role: 'tracker', line: context.author + ': ' + input.prompt,
+      task: input.task, identity: context.identity, since: Date.now()});
+  } finally {bell.close();}
+  return {text: 'queued for tracker'};
+}
+/** P3 supplies the Gemini-chat transport; this branch must fail explicitly until it lands. */
+function geminiChatCall(_input: CallInput, _context: CallContext): CallResult {
+  throw Error('Gemini chat is offline: its service is not integrated on this branch');
+}
+async function staffCall(input: CallInput, context: CallContext): Promise<CallResult> {
+  // Gemini chat is unavailable until P3 lands, leaving ChatGPT as the only eligible employee.
+  return chatgptCall(input, context);
+}
+type Handler = (input: CallInput, context: CallContext) => CallResult | Promise<CallResult>;
+const boss = (role: BossRole): Handler => (input, context) => bossCall(role, input, context);
+/** The only target dispatch table. The CLI's existing GPT flags remain implemented by registerGptCommand. */
+export const CALL_TARGETS = {
+  claude: boss('claude'),
+  codex: boss('codex'),
+  gemini: boss('gemini'),
+  chatgpt: chatgptCall,
+  'gemini-chat': geminiChatCall,
+  staff: staffCall,
+  tracker: trackerCall,
+} satisfies Record<string, Handler>;
+export type CallTarget = keyof typeof CALL_TARGETS;
+const targetNames = Object.keys(CALL_TARGETS);
+export const callTargetNames: [string, ...string[]] = [targetNames[0]!, ...targetNames.slice(1), 'gpt'];
+export async function dispatchCall(to: string, input: CallInput, context: CallContext): Promise<CallResult> {
+  const name = to === 'gpt' ? 'chatgpt' : to;
+  if (!Object.hasOwn(CALL_TARGETS, name)) throw Error('Unknown call target: ' + to);
+  if (!input.prompt.trim()) throw Error('empty prompt');
+  return CALL_TARGETS[name as CallTarget](input, context);
+}

@@ -7,6 +7,7 @@ import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
 import {ArgonJobs} from '../gemini-web/jobs.js';
+import {setCompanyBoss} from '../gemini-web/company-roster.js';
 import {createGeminiWorkerServer} from '../mcp/gemini-worker.js';
 import type {AgentRegistration} from '../types/messages.js';
 
@@ -115,6 +116,10 @@ it('MCP exposes only the five bridge and meeting tools',async()=>{
  expect((await client.callTool({name:'bridge_call',arguments:{to:'claude',prompt:'hello',thread:'A'}})).isError).toBe(true);
  const meetingFile=join(a.dir,'gemini.md');
  writeFileSync(meetingFile,'## TASK t1 · status: open\n### Log\n');
+ setCompanyBoss('claude','11111111-1111-4111-8111-111111111111',a.dir,join(path,'..'));
+ const called=await client.callTool({name:'bridge_call',arguments:{to:'claude',prompt:'review',file:meetingFile}});
+ expect(called.isError).not.toBe(true);
+ expect(readFileSync(meetingFile,'utf8')).toContain('@Claude review');
  const snap=body(await client.callTool({name:'meeting_check',arguments:{file:meetingFile}}));
  expect(snap.nonGeminiSha256).toMatch(/^[0-9a-f]{64}$/);
  expect(body(await client.callTool({name:'meeting_check',arguments:{file:meetingFile,afterSha:'0'.repeat(64)}}))).toMatchObject({changed:true});
