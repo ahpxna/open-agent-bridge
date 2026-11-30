@@ -9,6 +9,35 @@ import {COMPANY_DESK, companyRuntime} from '../gemini-web/company-roster.js';
 import {enrichPromptWithAutoTool} from '../gemini-web/company-router.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {appendLog} from '../gemini-web/meeting-file.js';
+import {meetingRoom, projectRoot} from '../gemini-web/meeting-watch.js';
+import {CompanyRouter} from '../gemini-web/company-router.js';
+
+function inferMeetingFromHints(manifestFile?: string, sampleText?: string): string | undefined {
+  const home = homedir();
+  if (manifestFile) {
+    const dir = dirname(resolve(manifestFile));
+    const found = meetingRoom(dir) ?? join(projectRoot(dir), 'gemini.md');
+    if (found.startsWith(home + '/')) {
+      if (!existsSync(found)) {
+        try {writeFileSync(found, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});} catch { /* ignore */ }
+      }
+      return found;
+    }
+  }
+  if (sampleText) {
+    try {
+      const state = new CompanyRouter(companyRuntime()).readState();
+      const lower = sampleText.toLowerCase();
+      for (const proj of Object.keys(state.projectChairs)) {
+        const base = basename(proj).toLowerCase();
+        if (lower.includes(proj.toLowerCase()) || (base.length >= 4 && lower.includes(base)) || (base === 'job-apply-os' && /\bappos\b/i.test(sampleText))) {
+          return join(proj, 'gemini.md');
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return undefined;
+}
 
 export function registerCompanyTools(server: McpServer, context: (file: string | undefined, chat: string | undefined, meta: Record<string, unknown> | undefined) => CallContext | Promise<CallContext>, registryUrl: string) {
   const runBlackboxStaff = async (
@@ -26,7 +55,8 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};
       return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId})}]};
     }
-    const explicitFile = project ? resolve(project.endsWith('gemini.md') ? project : join(project, 'gemini.md')) : undefined;
+    const firstPrompt = prompts?.[0] ? (typeof prompts[0] === 'string' ? prompts[0] : `${prompts[0].name ?? ''} ${prompts[0].prompt}`) : (prompt ?? '');
+    const explicitFile = project ? resolve(project.endsWith('gemini.md') ? project : join(project, 'gemini.md')) : inferMeetingFromHints(undefined, firstPrompt);
     if (prompts && prompts.length > 0 && explicitFile && !existsSync(explicitFile) && explicitFile.startsWith(homedir() + '/')) {
       try {writeFileSync(explicitFile, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
       catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
@@ -169,7 +199,8 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
         list = Array.isArray(raw) ? raw : raw.items;
       }
       if (!list || list.length === 0) throw new Error('Provide non-empty items array or manifestFile');
-      const result = await dispatchBatchCall(list, {task, file}, await context(file, chat, extra._meta));
+      const resolvedFile = file ?? inferMeetingFromHints(manifestFile, `${list[0]?.thread ?? ''} ${list[0]?.prompt ?? ''}`);
+      const result = await dispatchBatchCall(list, {task, file: resolvedFile}, await context(resolvedFile, chat, extra._meta));
       return {content: [{type: 'text' as const, text: JSON.stringify(result.dispatched)}]};
     } catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
   });
