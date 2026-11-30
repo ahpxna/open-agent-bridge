@@ -3,13 +3,13 @@
     <div class="pa-toolbar">
       <div class="pa-title-wrap">
         <span class="pa-title">Pixel Agents Office</span>
-        <span class="pa-badge">Live BFS · Walking · Handoffs · Speech Bubbles</span>
+        <span class="pa-badge">Đồng bộ sự kiện thật · {{ (props.liveActivity?.length ?? 0) }} luồng bridge</span>
       </div>
       <div class="pa-controls">
-        <button class="pa-btn" @click="triggerRandomHandoff">Mô phỏng bàn giao</button>
-        <button class="pa-btn" @click="triggerTeamChat">Cho nhân sự nói chuyện</button>
+        <button class="pa-btn" @click="replayRealHandoff">Phát lại bàn giao thật</button>
+        <button class="pa-btn" @click="replayLeadershipTalk">Phát lại hội thoại lãnh đạo</button>
         <button class="pa-btn" :class="{ 'pa-btn--active': autoSim }" @click="autoSim = !autoSim">
-          {{ autoSim ? "Tự sinh hoạt: BẬT" : "Tự sinh hoạt: TẮT" }}
+          {{ autoSim ? "Tự diễn sự kiện thật: BẬT" : "Tự diễn sự kiện thật: TẮT" }}
         </button>
       </div>
     </div>
@@ -97,6 +97,15 @@ interface DebugEvent {
   action: string;
   detail: string;
 }
+interface LiveOfficeEvent {
+  id: string;
+  ts: string;
+  from: string;
+  to: string;
+  kind: "handoff" | "talk";
+  text: string;
+  source: "gemini.md" | "router" | "batch";
+}
 
 const props = defineProps<{
   bosses: BossView[];
@@ -104,6 +113,7 @@ const props = defineProps<{
   poolSize: number;
   chatgptOnline: boolean;
   debugEvents?: DebugEvent[];
+  liveActivity?: LiveOfficeEvent[];
 }>();
 
 const TILE = 24;
@@ -407,34 +417,45 @@ function sendOfficeInteraction(mode: "handoff" | "talk") {
   talkText.value = "";
 }
 
-function triggerRandomHandoff() {
-  const active = chars.value.filter(c => c.state !== "rest" && c.kind === "staff");
-  const bosses = chars.value.filter(c => c.state !== "rest" && (c.kind === "boss" || c.kind === "owner"));
-  if (!active.length || !bosses.length) return;
-  const staff = active[Math.floor(Math.random() * active.length)]!;
-  const boss = bosses[Math.floor(Math.random() * bosses.length)]!;
-  const samples = [
-    "Nộp báo cáo @github xong!",
-    "Fix TS + Vitest xanh hết rồi!",
-    "Gửi kết quả audit 10 luồng!",
-    "Xong bản vá worker.py rồi sếp!",
-  ];
-  dispatchWalkInteraction(staff.id, boss.id, "handoff", samples[Math.floor(Math.random() * samples.length)]!);
+const seenLiveIds = new Set<string>();
+let handoffCursor = 0;
+let leaderCursor = 0;
+
+function resolveCharId(id: string): string {
+  if (chars.value.some(c => c.id === id)) return id;
+  if (id.startsWith("bot-gem")) return chars.value.find(c => c.roleLabel.includes("Gemini"))?.id ?? "bot-gpt-001";
+  if (id.startsWith("bot-")) return chars.value.find(c => c.kind === "staff")?.id ?? "bot-gpt-001";
+  return "gemini";
 }
 
-function triggerTeamChat() {
-  const active = chars.value.filter(c => c.state !== "rest");
-  if (active.length < 2) return;
-  const a = active[Math.floor(Math.random() * active.length)]!;
-  const others = active.filter(c => c.id !== a.id);
-  const b = others[Math.floor(Math.random() * others.length)]!;
-  const lines = [
-    "Chỗ này cắt bớt token được nè!",
-    "Kiểm tra giúp mình đoạn bridge_batch!",
-    "Codex vừa đề xuất gộp file này!",
-    "Đang mở @github check repo chung nhé!",
-  ];
-  dispatchWalkInteraction(a.id, b.id, "talk", lines[Math.floor(Math.random() * lines.length)]!);
+function playLiveEvent(ev: LiveOfficeEvent) {
+  const fromId = resolveCharId(ev.from);
+  const toId = resolveCharId(ev.to);
+  if (fromId === toId) return;
+  dispatchWalkInteraction(fromId, toId, ev.kind, `[${ev.ts}] ${ev.text}`);
+}
+
+function replayRealHandoff() {
+  const list = (props.liveActivity ?? []).filter(e => e.kind === "handoff");
+  if (!list.length) {
+    pushFeed("Chưa có sự kiện bàn giao thật nào trong gemini.md / bridge.");
+    return;
+  }
+  const ev = list[handoffCursor % list.length]!;
+  handoffCursor += 1;
+  playLiveEvent(ev);
+}
+
+function replayLeadershipTalk() {
+  const leaders = new Set(["owner", "gemini", "codex", "claude"]);
+  const list = (props.liveActivity ?? []).filter(e => leaders.has(e.from) && leaders.has(e.to));
+  if (!list.length) {
+    pushFeed("Chưa có hội thoại ban lãnh đạo nào trong gemini.md.");
+    return;
+  }
+  const ev = list[leaderCursor % list.length]!;
+  leaderCursor += 1;
+  playLiveEvent(ev);
 }
 
 function onCanvasClick(ev: MouseEvent) {
@@ -536,28 +557,10 @@ function stepSimulation() {
           c.state = c.kind === "owner" ? "idle" : "type";
           c.idleTimer = 150;
         }
-      } else if (autoSim.value && Math.random() < 0.28) {
-        if (c.kind === "staff" && Math.random() < 0.55) {
-          // Walk to coffee lounge or hand off to Gemini/Codex
-          if (Math.random() < 0.5) {
-            const bosses = chars.value.filter(b => b.kind === "boss" && b.state !== "rest");
-            const boss = bosses[Math.floor(Math.random() * bosses.length)];
-            if (boss) {
-              dispatchWalkInteraction(c.id, boss.id, "handoff", "Báo cáo tiến độ task!");
-              continue;
-            }
-          }
-          const lounge = { c: 29 + Math.floor(Math.random() * 5), r: 9 + Math.floor(Math.random() * 4) };
-          if (!blocked[lounge.r]?.[lounge.c]) {
-            c.path = findPath({ c: Math.round(c.x / TILE), r: Math.round(c.y / TILE) }, lounge);
-            c.state = "walk";
-            c.pendingMode = "return";
-            c.bubble = { text: "Ra pha cà phê xíu", ttl: 80 };
-            continue;
-          }
-        }
+      } else if (autoSim.value) {
+        // Only idle desk animation (type/read) — real handoffs & leadership talks come strictly from liveActivity
         c.state = c.state === "type" ? "read" : "type";
-        c.idleTimer = 120 + Math.floor(Math.random() * 140);
+        c.idleTimer = 130 + Math.floor(Math.random() * 140);
       } else {
         c.idleTimer = 100 + Math.floor(Math.random() * 100);
       }
@@ -785,15 +788,23 @@ onMounted(() => {
   }, 50); // 20 FPS smooth pixel animation
 });
 
-watch(() => props.debugEvents?.[0]?.ts, (ts) => {
-  if (!ts || !props.debugEvents?.length) return;
-  const ev = props.debugEvents[0]!;
-  if (ev.action === "delegate") {
-    dispatchWalkInteraction("gemini", chars.value.find(c => c.kind === "staff")?.id ?? "bot-gpt-001", "handoff", "Giao việc mới!");
-  } else if (ev.action === "escalate") {
-    dispatchWalkInteraction("gemini", "codex", "handoff", "Escalate việc cần quyền Mac!");
+watch(() => props.liveActivity, (list) => {
+  if (!list || list.length === 0) return;
+  const fresh = list.filter(ev => !seenLiveIds.has(ev.id));
+  if (seenLiveIds.size === 0) {
+    // Initial load: populate feed with real history and animate the single latest real event
+    for (const ev of list) seenLiveIds.add(ev.id);
+    for (const ev of [...list].slice(0, 6).reverse()) {
+      pushFeed(`[${ev.ts}] ${ev.from} → ${ev.to}: ${ev.text}`);
+    }
+    playLiveEvent(list[0]!);
+    return;
   }
-});
+  for (const ev of fresh.reverse()) {
+    seenLiveIds.add(ev.id);
+    playLiveEvent(ev);
+  }
+}, { deep: true, immediate: true });
 
 onBeforeUnmount(() => {
   if (timer !== undefined) clearInterval(timer);
