@@ -4,6 +4,9 @@ import {dirname, join} from 'node:path';
 import {askChatGPT, CHATGPT_MAX_PROMPT, pollChatGPT, type ChatGPTPoll} from '../client/chatgpt-ask.js';
 import {writeEvent} from '../shared/events.js';
 import {macDialog, macNotify} from './codex-accounts.js';
+import {companyRuntime} from './company-roster.js';
+import {CompanyRouter} from './company-router.js';
+import {requestGeminiWake} from './gemini-web-wake.js';
 import {appendLog, readRegularMeetingFile} from './meeting-file.js';
 import {GEMINI_LOG_LINE, parseMeetingFile} from './meeting-watch.js';
 
@@ -33,6 +36,12 @@ export function logChatGPTAnswer(file: string, task: string, peer: string, ids: 
     text = `@chair still running; later: oab gpt --wait-id ${ids.conversationId}:${ids.messageId} --task ${task}`;
   }
   appendLog(file, task, `ChatGPT (${peer})`, text);
+  try {
+    const runtimeDir = companyRuntime();
+    if (new CompanyRouter(runtimeDir).resolveChair(dirname(file)).role === 'gemini') {
+      requestGeminiWake(runtimeDir, dirname(file), task);
+    }
+  } catch { /* best-effort immediate Gemini chair wake */ }
   void macNotify('ChatGPT → chair', `TASK ${task}: ${r.state === 'answered' ? 'đã trả lời' : r.state === 'failed' ? 'thất bại' : 'vẫn đang chạy'}`);
 }
 

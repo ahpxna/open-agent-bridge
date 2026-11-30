@@ -7,6 +7,7 @@ import {GeminiBrowser, profileInUse} from './gemini-browser.js';
 import {writeEvent} from '../shared/events.js';
 import {macDialog} from './codex-accounts.js';
 import {companyBoss, readCompany, setCompanyBoss} from './company-roster.js';
+import {CompanyRouter} from './company-router.js';
 import {nonGeminiContent} from './gemini-file-watch.js';
 import {readRegularMeetingFile} from './meeting-file.js';
 import {parseMeetingFile} from './meeting-watch.js';
@@ -324,6 +325,20 @@ async function discoverChatByProject(projectName: string, browser: GeminiBrowser
 
 /** Black-box wake enqueue API: any MCP tool, HTTP endpoint, boss, or employee can wake a project's Gemini chat
  * without knowing its web chat ID or URL (auto-discovers from projectChats, company.json, or sidebar). */
+function resolveProjectGeminiChat(stateDir: string, projectDir: string, cached?: string): string {
+  try {
+    const chair = new CompanyRouter(stateDir).resolveChair(projectDir);
+    if (chair.role === 'gemini' && chair.id) {
+      const m = CHAT_ID_RE.exec(chair.id);
+      if (m) return m[1]!;
+    }
+  } catch { /* fallback below */ }
+  const roster = readCompany(stateDir);
+  return cached
+    ?? companyBoss(roster, projectDir, 'gemini')?.replace(/^c_/, '')
+    ?? `auto:${projectDir}`;
+}
+
 export function requestGeminiWake(
   stateDir: string,
   projectDir: string,
@@ -335,10 +350,7 @@ export function requestGeminiWake(
     const parsed = JSON.parse(readFileSync(join(stateDir, 'gemini-web-wake.json'), 'utf8')) as Partial<WakeState>;
     cached = parsed.projectChats?.[projectDir];
   } catch { /* ignore */ }
-  const roster = readCompany(stateDir);
-  const chat = cached
-    ?? companyBoss(roster, projectDir, 'gemini')?.replace(/^c_/, '')
-    ?? `auto:${basename(projectDir)}`;
+  const chat = resolveProjectGeminiChat(stateDir, projectDir, cached);
   mkdirSync(stateDir, {recursive: true, mode: 0o700});
   appendFileSync(
     join(stateDir, 'gemini-wake-requests.jsonl'),
@@ -381,15 +393,17 @@ export class GeminiWebWake {
     const now = this.now();
     const roster = readCompany(this.stateDir);
 
+    const router = new CompanyRouter(this.stateDir);
     for (const file of files) {
       const read = readRegularMeetingFile(file);
       if (!read) continue;
       const prev = next.files[file];
       const projectDir = dirname(file);
-      const fallback = next.projectChats?.[projectDir]
-        ?? companyBoss(roster, projectDir, 'gemini')?.replace(/^c_/, '')
-        ?? `auto:${basename(projectDir)}`;
-      const {next: nextHashes, chats} = chatsToWake(prev, read.text, line => routed(file, line), fallback);
+      const fallback = resolveProjectGeminiChat(this.stateDir, projectDir, next.projectChats?.[projectDir]);
+      const geminiIsChair = router.resolveChair(projectDir).role === 'gemini';
+      // When Gemini is the active chair for this project, never let stale/resting Claude routing swallow ChatGPT @chair replies.
+      const isRoutedElsewhere = geminiIsChair ? () => false : (line: string) => routed(file, line);
+      const {next: nextHashes, chats} = chatsToWake(prev, read.text, isRoutedElsewhere, fallback);
       if (JSON.stringify(prev) !== JSON.stringify(nextHashes)) {
         next.files[file] = nextHashes;
         dirty = true;
