@@ -346,6 +346,34 @@ export class GeminiWebWake {
   }
 
   async flush(): Promise<void> {
+    const mode = (process.env.OAB_GEMINI_WAKE_MODE ?? 'notify').trim().toLowerCase();
+    if (mode !== 'web') {
+      // Default 'notify' mode: NEVER type "wake up" into gemini.google.com web browser!
+      // Submitting from web pulls the Gemini Desktop Task chat onto Google's cloud Linux VM
+      // and drops macOS Connected Folders. Fire a passive macOS notification instead.
+      const entries = Object.entries(this.state.due);
+      const now = this.now();
+      let dirty = false;
+      const next: WakeState = structuredClone(this.state);
+      for (const [chat, entry] of entries) {
+        if (entry.at > now) continue;
+        if (JSON.stringify(next.due[chat]) === JSON.stringify(entry)) delete next.due[chat];
+        next.sentAt[chat] = now;
+        dirty = true;
+        const safeTask = entry.task.replace(/["\\]/g, '');
+        execFile('osascript', ['-e', `display notification "TASK ${safeTask} có cập nhật mới — mở Gemini.app để chạy cục bộ (giữ Connected Folders)" with title "Agent Bridge → Gemini"`], () => undefined);
+        writeEvent({
+          component: 'gemini_web_wake',
+          step: 'notify',
+          event: 'notified_desktop',
+          outcome: 'ok',
+          error_code: null,
+          message: `${entry.task} (${entry.file}) → desktop notify (avoid cloud web pull for ${chat})`,
+        });
+      }
+      if (dirty) this.commit(next);
+      return;
+    }
     if (!existsSync(this.profileDir)) return;
     await this.browser.exclusive(() => this.flushLocked());
   }
