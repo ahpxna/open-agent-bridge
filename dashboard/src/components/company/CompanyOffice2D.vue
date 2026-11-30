@@ -153,7 +153,8 @@ const plants: TilePt[] = [
 ];
 
 const BOSS_SLOTS: TilePt[] = [
-  { c: 10, r: 3 }, { c: 16, r: 3 }, { c: 22, r: 3 }, { c: 28, r: 3 }, { c: 33, r: 3 },
+  { c: 10, r: 2 }, { c: 16, r: 2 }, { c: 22, r: 2 }, { c: 28, r: 2 }, { c: 34, r: 2 },
+  { c: 10, r: 5 }, { c: 16, r: 5 }, { c: 22, r: 5 }, { c: 28, r: 5 }, { c: 34, r: 5 },
 ];
 const STAFF_SLOTS: TilePt[] = [
   { c: 3, r: 10 }, { c: 8, r: 10 }, { c: 13, r: 10 }, { c: 18, r: 10 }, { c: 23, r: 10 }, { c: 28, r: 10 }, { c: 33, r: 10 },
@@ -166,17 +167,17 @@ function buildOfficeMap() {
       blocked[r]![c] = r === 0 || r === ROWS - 1 || c === 0 || c === COLS - 1;
     }
   }
-  // Wall between Boss zone (rows 1..5) and Staff zone (rows 7..16) with 3 wide doorways
+  // Wall between Boss zone (rows 1..6) and Staff zone (rows 8..16) with 3 wide doorways
   for (let c = 1; c < COLS - 1; c++) {
     const isDoor = (c >= 4 && c <= 6) || (c >= 17 && c <= 20) || (c >= 30 && c <= 32);
-    if (!isDoor) blocked[6]![c] = true;
+    if (!isDoor) blocked[7]![c] = true;
   }
   desks.length = 0;
   // Owner desk
   desks.push({ c: 3, r: 2, w: 3, label: "OWNER" });
   for (let dx = 0; dx < 3; dx++) blocked[2]![3 + dx] = true;
 
-  // Boss desks
+  // Boss desks (10 distinct non-overlapping seats across 2 rows)
   for (const s of BOSS_SLOTS) {
     desks.push({ c: s.c - 1, r: s.r - 1, w: 3 });
     for (let dx = 0; dx < 3; dx++) blocked[s.r - 1]![s.c - 1 + dx] = true;
@@ -304,7 +305,11 @@ const seenLiveIds = new Set<string>();
 function resolveChar(id: string): OfficeChar | undefined {
   const exact = chars.value.find(c => c.id === id);
   if (exact) return exact;
-  const prefix = id.split(":")[0];
+  const [prefix, proj] = id.split(":");
+  if (proj) {
+    const sameProj = chars.value.find(c => c.provider === prefix && c.projectName === `/${proj}`);
+    if (sameProj) return sameProj;
+  }
   return chars.value.find(c => c.provider === prefix || c.id.startsWith(prefix ?? ""));
 }
 
