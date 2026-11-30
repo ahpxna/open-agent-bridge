@@ -64,13 +64,14 @@
       </div>
     </section>
 
-    <!-- LIVE 2D PIXEL OFFICE (WAVE 4) -->
+    <!-- LIVE 2D PIXEL OFFICE (PIXEL AGENTS ENGINE) -->
     <section v-if="showOffice2D" class="section panel">
       <CompanyOffice2D
         :bosses="data?.bosses ?? []"
         :staff="data?.state.staff ?? []"
         :pool-size="data?.state.poolSize ?? 100"
         :chatgpt-online="Boolean(data?.chatgptOnline)"
+        :debug-events="data?.debug ?? []"
       />
     </section>
 
