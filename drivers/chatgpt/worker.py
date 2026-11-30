@@ -102,9 +102,18 @@ def parse_tool_request(request):
 def marker_for(request):
     return "[OAB turn " + digest([request["conversationId"], request["messageId"]]) + "]"
 
+TOOL_CHIP_PREFIXES = ("github", "@github", "websearch", "@websearch", "web search", "@web search", "browser", "@browser")
+
 def marker_matches(state, marker):
-    lines = [ln.strip() for ln in str(state.get("lastUserHead") or "").splitlines()[:2]]
-    return any(ln == marker for ln in lines)
+    lines = [ln.strip() for ln in str(state.get("lastUserHead") or "").splitlines()[:4]]
+    for ln in lines:
+        if ln == marker:
+            return True
+        if ln.endswith(marker):
+            prefix = ln[:-len(marker)].strip().lower()
+            if prefix in TOOL_CHIP_PREFIXES:
+                return True
+    return False
 
 def validate_request(request):
     for k in ("conversationId", "messageId", "sender", "prompt"):
