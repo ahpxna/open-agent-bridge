@@ -266,8 +266,12 @@ async function sendOnce(chat: string, browser: GeminiBrowser): Promise<WakeSendR
       await page.keyboard.type('wake up');
       await page.keyboard.press('Enter');
       for (const end = Date.now() + POST_SEND_WAIT_MS; Date.now() < end;) {
-        if ((await queries.count()) > before && (await lastBubbleHasWakeUp(page)))
-          return new URL(page.url()).pathname === expectedPath ? 'sent' : 'chat_not_found';
+        if ((await queries.count()) > before && (await lastBubbleHasWakeUp(page))) {
+          if (new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
+          // Give the web turn 3s to commit cleanly before closing headless Chrome.
+          await page.waitForTimeout(3_000);
+          return 'sent';
+        }
         await page.waitForTimeout(400);
       }
       return (await isQuotaLimited(page)) ? 'quota' : 'no_send_box';
@@ -346,8 +350,8 @@ export class GeminiWebWake {
   }
 
   async flush(): Promise<void> {
-    const mode = (process.env.OAB_GEMINI_WAKE_MODE ?? 'notify').trim().toLowerCase();
-    if (mode !== 'web') {
+    const mode = (process.env.OAB_GEMINI_WAKE_MODE ?? 'web').trim().toLowerCase();
+    if (mode === 'notify') {
       // Default 'notify' mode: NEVER type "wake up" into gemini.google.com web browser!
       // Submitting from web pulls the Gemini Desktop Task chat onto Google's cloud Linux VM
       // and drops macOS Connected Folders. Fire a passive macOS notification instead.
