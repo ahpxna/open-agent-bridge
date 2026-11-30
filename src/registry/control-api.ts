@@ -10,7 +10,7 @@ import {SessionRouter} from '../gemini-web/session-router.js';
 import {takeOver, giveBack} from '../gemini-web/takeover.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
 import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
-import {collectCompanyActivity} from '../gemini-web/company-activity.js';
+import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {askChatGPT} from '../client/chatgpt-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
 import {latestCodexRateReading, codexLiveRateLimits} from '../gemini-web/codex-quota.js';
@@ -281,10 +281,11 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const onlineProviders = new Set(allClients.filter(c => !('offline' in c && c.offline)).map(c => c.sessionContext?.provider ?? (c.agentId.startsWith('client-chatgpt-') ? 'chatgpt' : '')));
     const projects = [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])];
     const debug = company.recentDebug(20);
-    const liveActivity = collectCompanyActivity({
+    const {liveAgents, liveActivity, activeProjects} = collectLiveOfficeState({
+      home,
       runtimeDir: runtime,
-      meetingFiles: projects.map(p => join(p, 'gemini.md')),
-      currentChair: state.defaultChair.role,
+      state,
+      clients: allClients,
       debugEvents: debug,
     });
     return {
@@ -298,7 +299,9 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       state,
       chatgptOnline: onlineProviders.has('chatgpt'),
       projects,
+      activeProjects,
       debug,
+      liveAgents,
       liveActivity,
       guide: AI_BLACKBOX_GUIDE,
     };
