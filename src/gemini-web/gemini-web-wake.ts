@@ -1,11 +1,12 @@
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {basename, dirname, join} from 'node:path';
 import {type Locator, type Page} from 'playwright-core';
 import {GeminiBrowser, profileInUse} from './gemini-browser.js';
 import {writeEvent} from '../shared/events.js';
 import {macDialog} from './codex-accounts.js';
+import {companyBoss, readCompany, setCompanyBoss} from './company-roster.js';
 import {nonGeminiContent} from './gemini-file-watch.js';
 import {readRegularMeetingFile} from './meeting-file.js';
 import {parseMeetingFile} from './meeting-watch.js';
@@ -76,6 +77,7 @@ export function chatsToWake(
   prev: Record<string, string> | undefined,
   text: string,
   routed: (line: string) => boolean = () => false,
+  fallbackChat?: string,
 ): {next: Record<string, string>; chats: ChatToWake[]} {
   const lines = text.split('\n');
   const next: Record<string, string> = {};
@@ -90,7 +92,7 @@ export function chatsToWake(
     if (!prev || !OPEN_STATUS_RE.test(task.status)) continue;
     const isNew = !Object.hasOwn(prev, task.id);
     if (isNew ? log.length > 0 && others.length === 0 : prev[task.id] === hash) continue;
-    const chat = extractChatId(lines, task.start, task.end);
+    const chat = extractChatId(lines, task.start, task.end) ?? fallbackChat;
     if (chat) chats.push({chat, task: task.id});
   }
   return {next, chats};
@@ -116,6 +118,7 @@ interface WakeState {
   files: Record<string, Record<string, string>>;
   due: Record<string, DueEntry>;
   sentAt: Record<string, number>;
+  projectChats?: Record<string, string>;
   paused?: Paused;
 }
 
@@ -281,6 +284,37 @@ async function sendOnce(chat: string, browser: GeminiBrowser): Promise<WakeSendR
   }
 }
 
+/** Auto-discovers a project's real Gemini web chat ID from the sidebar by matching project folder name. */
+async function discoverChatByProject(projectName: string, browser: GeminiBrowser): Promise<string | undefined> {
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const want = norm(projectName);
+  if (!want) return undefined;
+  try {
+    return await browser.withPage(TOTAL_TIMEOUT_MS, async (page): Promise<string | undefined> => {
+      await page.goto('https://gemini.google.com/app', {waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS});
+      await page.waitForTimeout(2_000);
+      const links = await page.evaluate(() => {
+        const out: Array<{id: string; title: string}> = [];
+        for (const a of document.querySelectorAll('a[href*="/app/"]')) {
+          const href = a.getAttribute('href') || '';
+          const m = /\/app\/([0-9a-f]{16})\b/i.exec(href);
+          if (!m) continue;
+          const title = (a.textContent || a.getAttribute('aria-label') || '').trim();
+          if (title) out.push({id: m[1]!, title});
+        }
+        return out;
+      });
+      const exact = links.find(l => norm(l.title) === want);
+      if (exact) return exact.id;
+      const prefix = links.find(l => norm(l.title).startsWith(want) || want.startsWith(norm(l.title)));
+      if (prefix) return prefix.id;
+      return links.find(l => norm(l.title).includes(want))?.id;
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 export class GeminiWebWake {
   private statePath: string;
   private profileDir: string;
@@ -300,6 +334,7 @@ export class GeminiWebWake {
         files: parsed.files ?? {},
         due: parsed.due ?? {},
         sentAt: parsed.sentAt ?? {},
+        projectChats: parsed.projectChats ?? {},
         ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused} : {}),
       };
     } catch {
@@ -311,12 +346,17 @@ export class GeminiWebWake {
     const next: WakeState = structuredClone(this.state);
     let dirty = false;
     const now = this.now();
+    const roster = readCompany(this.stateDir);
 
     for (const file of files) {
       const read = readRegularMeetingFile(file);
       if (!read) continue;
       const prev = next.files[file];
-      const {next: nextHashes, chats} = chatsToWake(prev, read.text, line => routed(file, line));
+      const projectDir = dirname(file);
+      const fallback = next.projectChats?.[projectDir]
+        ?? companyBoss(roster, projectDir, 'gemini')?.replace(/^c_/, '')
+        ?? `auto:${basename(projectDir)}`;
+      const {next: nextHashes, chats} = chatsToWake(prev, read.text, line => routed(file, line), fallback);
       if (JSON.stringify(prev) !== JSON.stringify(nextHashes)) {
         next.files[file] = nextHashes;
         dirty = true;
@@ -389,14 +429,40 @@ export class GeminiWebWake {
       if (entry.at > this.now()) continue;
       if (profileInUse(this.profileDir)) continue;
 
-      const result = await sendOnce(chat, this.browser);
+      const projectDir = dirname(entry.file);
+      let targetChat = chat;
+      let result: WakeSendResult;
+      if (targetChat.startsWith('auto:')) {
+        const found = await discoverChatByProject(basename(projectDir), this.browser);
+        if (found) {
+          targetChat = found;
+          result = await sendOnce(targetChat, this.browser);
+        } else {
+          result = 'chat_not_found';
+        }
+      } else {
+        result = await sendOnce(targetChat, this.browser);
+        if (result === 'chat_not_found') {
+          // Auto-heal wrong/folder ID by discovering the real web chat ID from sidebar by project name.
+          const found = await discoverChatByProject(basename(projectDir), this.browser);
+          if (found && found !== targetChat) {
+            targetChat = found;
+            result = await sendOnce(targetChat, this.browser);
+          }
+        }
+      }
       const now = this.now();
       const next: WakeState = structuredClone(this.state);
       // A newer wake queued by scan() while this one was sending stays due.
       if (JSON.stringify(next.due[chat]) === JSON.stringify(entry)) delete next.due[chat];
+      if (result === 'sent' && !targetChat.startsWith('auto:')) {
+        next.projectChats = {...(next.projectChats ?? {}), [projectDir]: targetChat};
+        try { setCompanyBoss('gemini', 'c_' + targetChat, projectDir, this.stateDir); } catch { /* best-effort */ }
+      }
 
       if (result === 'sent' || result === 'busy') {
         next.sentAt[chat] = now;
+        if (targetChat !== chat) next.sentAt[targetChat] = now;
       }
       if (result === 'busy' && !entry.retried && !next.due[chat]) {
         next.due[chat] = {at: now + COOLDOWN_MS, task: entry.task, file: entry.file, retried: true};
@@ -409,9 +475,10 @@ export class GeminiWebWake {
         next.due[chat] = {at: now + backoff, task: entry.task, file: entry.file};
       }
       const shouldPause = isPauseReason(result);
-      if (shouldPause) next.paused = {reason: result, chat, entry, at: now};
+      if (isPauseReason(result)) next.paused = {reason: result, chat: targetChat, entry, at: now};
       this.commit(next);
 
+      const chatLabel = targetChat !== chat ? `${chat}→${targetChat}` : targetChat;
       if (result === 'sent') {
         writeEvent({
           component: 'gemini_web_wake',
@@ -419,7 +486,7 @@ export class GeminiWebWake {
           event: 'sent',
           outcome: 'ok',
           error_code: null,
-          message: `${entry.task} (${entry.file}) → ${chat}`,
+          message: `${entry.task} (${entry.file}) → ${chatLabel}`,
         });
       } else if (result === 'busy') {
         writeEvent({
@@ -428,7 +495,7 @@ export class GeminiWebWake {
           event: 'busy',
           outcome: 'wait',
           error_code: null,
-          message: `${entry.task} (${entry.file}) → ${chat}${entry.retried ? ' (already retried)' : ' (re-queued 60s)'}`,
+          message: `${entry.task} (${entry.file}) → ${chatLabel}${entry.retried ? ' (already retried)' : ' (re-queued 60s)'}`,
         });
       } else if (transient) {
         const mins = Math.round((result === 'error' ? ERROR_COOLDOWN_MS : QUOTA_COOLDOWN_MS) / 60_000);
@@ -438,7 +505,7 @@ export class GeminiWebWake {
           event: result,
           outcome: 'wait',
           error_code: result,
-          message: `${entry.task} (${entry.file}) → ${chat}: ${result}; auto-retry in ${mins}m`,
+          message: `${entry.task} (${entry.file}) → ${chatLabel}: ${result}; auto-retry in ${mins}m`,
         });
       } else {
         writeEvent({
@@ -447,11 +514,11 @@ export class GeminiWebWake {
           event: result,
           outcome: 'error',
           error_code: result,
-          message: `${entry.task} (${entry.file}) → ${chat}: ${result}${shouldPause ? '; paused until the user logs in again' : '; not paused'}`,
+          message: `${entry.task} (${entry.file}) → ${chatLabel}: ${result}${shouldPause ? '; paused until the user logs in again' : '; not paused'}`,
         });
         if (!shouldPause) continue;
-        const pick = await askUser(this.profileDir, chat, entry.task, result);
-        writeEvent({component: 'gemini_web_wake', step: 'popup', event: pick === RELOGIN ? 'relogin' : 'later', outcome: 'skip', error_code: null, message: `${chat}: ${pick ?? 'no answer'}`});
+        const pick = await askUser(this.profileDir, targetChat, entry.task, result);
+        writeEvent({component: 'gemini_web_wake', step: 'popup', event: pick === RELOGIN ? 'relogin' : 'later', outcome: 'skip', error_code: null, message: `${chatLabel}: ${pick ?? 'no answer'}`});
         return;
       }
     }
