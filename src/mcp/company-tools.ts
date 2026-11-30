@@ -5,77 +5,125 @@ import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {z} from 'zod';
 import {askChatGPT, buildPrompt, CHATGPT_MAX_PROMPT, waitChatGPT} from '../client/chatgpt-ask.js';
 import {callTargetNames, dispatchBatchCall, dispatchCall, gptResult, type CallContext} from '../gemini-web/company-call.js';
-import {COMPANY_DESK} from '../gemini-web/company-roster.js';
+import {COMPANY_DESK, companyRuntime} from '../gemini-web/company-roster.js';
+import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {appendLog} from '../gemini-web/meeting-file.js';
 
 export function registerCompanyTools(server: McpServer, context: (file: string | undefined, chat: string | undefined, meta: Record<string, unknown> | undefined) => CallContext | Promise<CallContext>, registryUrl: string) {
-  // Primary black-box API for every agent (Gemini, Claude, Codex): zero flags, IDs, or internal plumbing.
+  const runBlackboxStaff = async (
+    mode: 'chatgpt' | 'staff',
+    args: {prompt?: string; prompts?: Array<string | {name?: string; prompt: string}>; project?: string; jobId?: string},
+    meta: Record<string, unknown> | undefined,
+  ) => {
+    const {prompt, prompts, project, jobId} = args;
+    if (jobId) {
+      const sep = jobId.indexOf('::');
+      if (sep < 1) throw new Error('Invalid jobId');
+      const ids = {conversationId: jobId.slice(0, sep), messageId: jobId.slice(sep + 2)};
+      const r = await waitChatGPT(registryUrl, ids, 15_000);
+      if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
+      if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};
+      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId})}]};
+    }
+    const explicitFile = project ? resolve(project.endsWith('gemini.md') ? project : join(project, 'gemini.md')) : undefined;
+    if (prompts && prompts.length > 0 && explicitFile && !existsSync(explicitFile) && explicitFile.startsWith(homedir() + '/')) {
+      try {writeFileSync(explicitFile, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
+      catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
+    }
+    const ctx = await context(explicitFile, undefined, meta);
+    if (prompts && prompts.length > 0) {
+      const file = explicitFile ?? (ctx.meeting ? ctx.meeting(undefined) : join(ctx.project, 'gemini.md'));
+      if (!existsSync(file)) {
+        try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
+        catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
+      }
+      const task = COMPANY_DESK;
+      appendLog(file, task, ctx.author, `Queued ${prompts.length} ${mode} tasks via black-box API`, undefined, {createStanding: true});
+      const prefix = basename(dirname(file)) || 'task';
+      const items = prompts.map((entry, idx) => typeof entry === 'string'
+        ? {to: mode, thread: `${prefix}-${idx + 1}`, prompt: entry}
+        : {to: mode, thread: entry.name?.trim() || `${prefix}-${idx + 1}`, prompt: entry.prompt});
+      const result = await dispatchBatchCall(items, {task, file}, ctx);
+      const ok = result.dispatched.filter(d => !d.isError).length;
+      const failed = result.dispatched.length - ok;
+      return {
+        ...(ok === 0 ? {isError: true} : {}),
+        content: [{type: 'text' as const, text: JSON.stringify({
+          status: ok > 0 ? 'queued' : 'failed',
+          count: items.length,
+          ok,
+          failed,
+          summaryDir: join(dirname(file), 'runtime', 'chatgpt-answers'),
+        })}],
+      };
+    }
+    if (prompt) {
+      if (mode === 'staff') {
+        const res = await dispatchCall('staff', {prompt, waitSec: 15}, ctx);
+        return {
+          ...(res.isError ? {isError: true} : {}),
+          content: [{type: 'text' as const, text: JSON.stringify({status: res.isError ? 'failed' : 'done', answer: res.text})}],
+        };
+      }
+      const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(prompt), basename(ctx.project) || 'default');
+      const r = await waitChatGPT(registryUrl, ids, 15_000);
+      if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
+      if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};
+      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId: `${ids.conversationId}::${ids.messageId}`})}]};
+    }
+    throw new Error('Provide `prompt` (1 task), `prompts` (array of tasks), or `jobId`');
+  };
+
+  const staffSchema = {
+    prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT).optional(),
+    prompts: z.array(z.union([
+      z.string().min(1).max(CHATGPT_MAX_PROMPT),
+      z.object({name: z.string().min(1).max(80).optional(), prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT)}),
+    ])).min(1).max(50).optional(),
+    project: z.string().min(1).max(1024).optional(),
+    jobId: z.string().min(1).max(320).optional(),
+  };
+
+  // Primary black-box APIs for every agent (Gemini, Claude, Codex): zero flags, IDs, or internal plumbing.
   server.registerTool('chatgpt', {
     description:
       'Black-box ChatGPT API. Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — no flags, URLs, or IDs needed. ' +
       '1 prompt returns {status:"done", answer} (or {status:"running", jobId} — pass jobId back to wait). ' +
       'Multiple prompts run in parallel in the background, save 1 summary file inside the project, and wake you automatically when done.',
+    inputSchema: staffSchema,
+    annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
+  }, async (args, extra) => {
+    try {return await runBlackboxStaff('chatgpt', args, extra._meta);}
+    catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
+  });
+
+  server.registerTool('staff', {
+    description:
+      'Black-box employee API (auto-selects ChatGPT or Gemini chat by quota & availability). ' +
+      'Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — zero flags, URLs, or IDs required.',
+    inputSchema: staffSchema,
+    annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
+  }, async (args, extra) => {
+    try {return await runBlackboxStaff('staff', args, extra._meta);}
+    catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
+  });
+
+  server.registerTool('wake_gemini', {
+    description:
+      'Black-box wake API for Gemini: wakes the project Gemini chat by sending "@AgentBridge " via web bridge. ' +
+      'Zero chat IDs or URLs needed (auto-discovers from project folder). Usable by Claude, Codex, Gemini, and employees.',
     inputSchema: {
-      prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT).optional(),
-      prompts: z.array(z.union([
-        z.string().min(1).max(CHATGPT_MAX_PROMPT),
-        z.object({name: z.string().min(1).max(80).optional(), prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT)}),
-      ])).min(1).max(50).optional(),
       project: z.string().min(1).max(1024).optional(),
-      jobId: z.string().min(1).max(320).optional(),
+      message: z.string().min(1).max(200).optional(),
     },
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
-  }, async ({prompt, prompts, project, jobId}, extra) => {
+  }, async ({project, message}, extra) => {
     try {
-      if (jobId) {
-        const sep = jobId.indexOf('::');
-        if (sep < 1) throw new Error('Invalid jobId');
-        const ids = {conversationId: jobId.slice(0, sep), messageId: jobId.slice(sep + 2)};
-        const r = await waitChatGPT(registryUrl, ids, 15_000);
-        if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
-        if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};
-        return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId})}]};
-      }
       const explicitFile = project ? resolve(project.endsWith('gemini.md') ? project : join(project, 'gemini.md')) : undefined;
-      if (prompts && prompts.length > 0 && explicitFile && !existsSync(explicitFile) && explicitFile.startsWith(homedir() + '/')) {
-        try {writeFileSync(explicitFile, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
-        catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
-      }
-      const ctx = await context(explicitFile, undefined, extra._meta);
-      if (prompts && prompts.length > 0) {
-        const file = explicitFile ?? (ctx.meeting ? ctx.meeting(undefined) : join(ctx.project, 'gemini.md'));
-        if (!existsSync(file)) {
-          try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
-          catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
-        }
-        const task = COMPANY_DESK;
-        appendLog(file, task, ctx.author, `Queued ${prompts.length} ChatGPT tasks via black-box API`, undefined, {createStanding: true});
-        const prefix = basename(dirname(file)) || 'task';
-        const items = prompts.map((entry, idx) => typeof entry === 'string'
-          ? {to: 'chatgpt', thread: `${prefix}-${idx + 1}`, prompt: entry}
-          : {to: 'chatgpt', thread: entry.name?.trim() || `${prefix}-${idx + 1}`, prompt: entry.prompt});
-        const result = await dispatchBatchCall(items, {task, file}, ctx);
-        const ok = result.dispatched.filter(d => !d.isError).length;
-        const failed = result.dispatched.length - ok;
-        return {
-          ...(ok === 0 ? {isError: true} : {}),
-          content: [{type: 'text' as const, text: JSON.stringify({
-            status: ok > 0 ? 'queued' : 'failed',
-            count: items.length,
-            ok,
-            failed,
-            summaryDir: join(dirname(file), 'runtime', 'chatgpt-answers'),
-          })}],
-        };
-      }
-      if (prompt) {
-        const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(prompt), basename(ctx.project) || 'default');
-        const r = await waitChatGPT(registryUrl, ids, 15_000);
-        if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
-        if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};
-        return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId: `${ids.conversationId}::${ids.messageId}`})}]};
-      }
-      throw new Error('Provide `prompt` (1 task), `prompts` (array of tasks), or `jobId`');
+      const ctx = await context(explicitFile && existsSync(explicitFile) ? explicitFile : undefined, undefined, extra._meta);
+      const projectDir = explicitFile ? dirname(explicitFile) : ctx.project;
+      const queued = requestGeminiWake(ctx.runtime ?? companyRuntime(), projectDir, message);
+      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'queued', ...queued, wakeMessage: '@AgentBridge '})}]};
     } catch (error) {
       return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};
     }

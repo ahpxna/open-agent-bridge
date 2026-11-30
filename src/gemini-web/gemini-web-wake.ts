@@ -1,6 +1,6 @@
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
+import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
 import {type Locator, type Page} from 'playwright-core';
 import {GeminiBrowser, profileInUse} from './gemini-browser.js';
@@ -201,7 +201,7 @@ async function lastBubbleHasWakeUp(page: Page): Promise<boolean> {
       const count = await loc.count();
       if (count > 0) {
         const text = (await loc.nth(count - 1).innerText({timeout: 2_000})).trim();
-        if (/wake up/i.test(text)) return true;
+        if (/@AgentBridge|wake up/i.test(text)) return true;
       }
     } catch {
       // try next selector
@@ -266,14 +266,21 @@ async function sendOnce(chat: string, browser: GeminiBrowser): Promise<WakeSendR
 
       const before = await queries.count();
       await box.click();
-      await page.keyboard.type('wake up');
+      await page.keyboard.type('@AgentBridge ');
+      await page.waitForTimeout(300);
       await page.keyboard.press('Enter');
-      for (const end = Date.now() + POST_SEND_WAIT_MS; Date.now() < end;) {
+      const sendStart = Date.now();
+      let retriedEnter = false;
+      for (const end = sendStart + POST_SEND_WAIT_MS; Date.now() < end;) {
         if ((await queries.count()) > before && (await lastBubbleHasWakeUp(page))) {
           if (new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
           // Give the web turn 3s to commit cleanly before closing headless Chrome.
           await page.waitForTimeout(3_000);
           return 'sent';
+        }
+        if (!retriedEnter && (await queries.count()) === before && Date.now() - sendStart >= 1_200) {
+          retriedEnter = true;
+          await page.keyboard.press('Enter').catch(() => undefined);
         }
         await page.waitForTimeout(400);
       }
@@ -313,6 +320,32 @@ async function discoverChatByProject(projectName: string, browser: GeminiBrowser
   } catch {
     return undefined;
   }
+}
+
+/** Black-box wake enqueue API: any MCP tool, HTTP endpoint, boss, or employee can wake a project's Gemini chat
+ * without knowing its web chat ID or URL (auto-discovers from projectChats, company.json, or sidebar). */
+export function requestGeminiWake(
+  stateDir: string,
+  projectDir: string,
+  note?: string,
+): {chat: string; project: string; file: string} {
+  const file = join(projectDir, 'gemini.md');
+  let cached: string | undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(join(stateDir, 'gemini-web-wake.json'), 'utf8')) as Partial<WakeState>;
+    cached = parsed.projectChats?.[projectDir];
+  } catch { /* ignore */ }
+  const roster = readCompany(stateDir);
+  const chat = cached
+    ?? companyBoss(roster, projectDir, 'gemini')?.replace(/^c_/, '')
+    ?? `auto:${basename(projectDir)}`;
+  mkdirSync(stateDir, {recursive: true, mode: 0o700});
+  appendFileSync(
+    join(stateDir, 'gemini-wake-requests.jsonl'),
+    JSON.stringify({chat, project: projectDir, file, task: note?.trim() || 'api-wake', at: Date.now()}) + '\n',
+    {mode: 0o600},
+  );
+  return {chat, project: projectDir, file};
 }
 
 export class GeminiWebWake {
@@ -389,7 +422,32 @@ export class GeminiWebWake {
     writeEvent({component: 'gemini_web_wake', step: 'popup', event: pick === RELOGIN ? 'relogin' : 'later', outcome: 'skip', error_code: null, message: `Gemini chat: ${pick ?? 'no answer'}`});
   }
 
+  private ingestWakeRequests(): void {
+    const reqPath = join(this.stateDir, 'gemini-wake-requests.jsonl');
+    if (!existsSync(reqPath)) return;
+    const tmp = `${reqPath}.${process.pid}.drain`;
+    try { renameSync(reqPath, tmp); } catch { return; }
+    let raw = '';
+    try { raw = readFileSync(tmp, 'utf8'); } catch { return; }
+    finally { try { unlinkSync(tmp); } catch { /* ignore */ } }
+    const next: WakeState = structuredClone(this.state);
+    let dirty = false;
+    const now = this.now();
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const req = JSON.parse(line) as {chat?: string; task?: string; file?: string};
+        if (!req.chat || !req.file) continue;
+        const lastSent = next.sentAt[req.chat] ?? 0;
+        next.due[req.chat] = {at: Math.max(now, lastSent + COOLDOWN_MS), task: req.task || 'api-wake', file: req.file};
+        dirty = true;
+      } catch { /* skip malformed line */ }
+    }
+    if (dirty) this.commit(next);
+  }
+
   async flush(): Promise<void> {
+    this.ingestWakeRequests();
     const mode = (process.env.OAB_GEMINI_WAKE_MODE ?? 'web').trim().toLowerCase();
     if (mode === 'notify') {
       // Default 'notify' mode: NEVER type "wake up" into gemini.google.com web browser!

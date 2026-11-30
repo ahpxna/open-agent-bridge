@@ -11,6 +11,7 @@ import {takeOver, giveBack} from '../gemini-web/takeover.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
 import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
+import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {askChatGPT} from '../client/chatgpt-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
 import {latestCodexRateReading, codexLiveRateLimits} from '../gemini-web/codex-quota.js';
@@ -372,7 +373,22 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     await post(message);
     return {ok: true, toAgentId: target.agentId, messageId: message.messageId};
   });
+  write('/company/wake-gemini', req => {
+    const input = z.object({project: z.string().max(1024).optional(), message: z.string().max(200).optional()}).parse(req.body ?? {});
+    const projectDir = input.project?.trim() ? resolve(input.project.trim()) : join(home, 'AgentBridge');
+    const queued = requestGeminiWake(runtime, projectDir, input.message);
+    return {ok: true, queued, wakeMessage: '@AgentBridge '};
+  });
   api.use((error: unknown, _req: Request, res: Response, _next: express.NextFunction) => fail(res, error));
   app.use('/api/control', api);
+  // Black-box localhost HTTP API for employees/scripts/agents to wake Gemini without CSRF session cookies.
+  app.post('/api/company/wake-gemini', express.json({limit: '64kb'}), (req: Request, res: Response) => {
+    try {
+      const input = z.object({project: z.string().max(1024).optional(), message: z.string().max(200).optional()}).parse(req.body ?? {});
+      const projectDir = input.project?.trim() ? resolve(input.project.trim()) : join(home, 'AgentBridge');
+      const queued = requestGeminiWake(runtime, projectDir, input.message);
+      res.json(publicValue({ok: true, queued, wakeMessage: '@AgentBridge '}));
+    } catch (e) { fail(res, e); }
+  });
   return {close() { if (!options.native) native.close(); if (!options.jobs) jobs.close(); if (!options.router) router.close(); }, files, journal};
 }
