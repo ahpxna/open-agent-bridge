@@ -1,6 +1,5 @@
 import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
-import {homedir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {askChatGPT, CHATGPT_MAX_PROMPT, pollChatGPT, type ChatGPTPoll} from '../client/chatgpt-ask.js';
 import {writeEvent} from '../shared/events.js';
@@ -8,7 +7,6 @@ import {macDialog, macNotify} from './codex-accounts.js';
 import {appendLog, readRegularMeetingFile} from './meeting-file.js';
 import {GEMINI_LOG_LINE, parseMeetingFile} from './meeting-watch.js';
 
-const ANSWERS_DIR = join(homedir(), 'AgentBridge/runtime/chatgpt-answers');
 const CHATGPT_LINE = /^\s*-\s*\[[^\]]*\]\s*ChatGPT(?:\s*\([^)]*\))?:/;
 const LOG_LINE = /^\s*-\s*\[/;
 const CHATGPT_TAG = /@chatgpt\b/i;
@@ -19,12 +17,13 @@ const POPUP_GAP_MS = 30 * 60_000;
 const LOGIN_FAILURE = /login_required|challenge/i;
 
 /** Logs a TASK answer as a tagged ChatGPT line, so the bridge wakes that TASK's chair with it.
- * The full answer goes to a file; the line carries its head and the path. */
+ * The full answer goes to a file inside the meeting file's own project folder; the line carries its head and the path. */
 export function logChatGPTAnswer(file: string, task: string, peer: string, ids: {conversationId: string; messageId: string}, r: ChatGPTPoll): void {
   let text: string;
   if (r.state === 'answered') {
-    mkdirSync(ANSWERS_DIR, {recursive: true, mode: 0o700});
-    const path = join(ANSWERS_DIR, `${task}-${ids.messageId}.md`);
+    const answersDir = join(dirname(file), 'runtime', 'chatgpt-answers');
+    mkdirSync(answersDir, {recursive: true, mode: 0o700});
+    const path = join(answersDir, `${task}-${ids.messageId}.md`);
     writeFileSync(path, r.reply, {mode: 0o600});
     const head = r.reply.replace(/\s+/g, ' ').trim();
     text = `@chair answer (${r.reply.length} chars, full: ${path}): ${head.length > 300 ? `${head.slice(0, 300)}…` : head}`;
