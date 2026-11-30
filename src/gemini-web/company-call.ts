@@ -9,6 +9,7 @@ import {appendLog} from './meeting-file.js';
 import {meetingRoom, projectRoot} from './meeting-watch.js';
 import {CompanyBell} from './company-bell.js';
 import {companyBoss, companyRuntime, COMPANY_DESK, readCompany, type BossRole} from './company-roster.js';
+import {enrichPromptWithAutoTool} from './company-router.js';
 
 export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number}
 export interface CallContext {
@@ -58,7 +59,7 @@ export function gptResult(r: ChatGPTPoll, ids: Pick<ChatGPTAsk, 'conversationId'
 }
 async function chatgptCall(input: CallInput, context: CallContext): Promise<CallResult> {
   const file = input.task ? callMeeting(input, context) : undefined;
-  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(input.prompt), input.thread ?? (basename(context.project) || 'default'), input.chatUrl);
+  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(input.prompt)), input.thread ?? (basename(context.project) || 'default'), input.chatUrl);
   if (file) {
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
     const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
@@ -170,7 +171,7 @@ export async function dispatchBatchCall(
     const target = (item.to ?? 'chatgpt').trim() || 'chatgpt';
     try {
       if (target === 'chatgpt' || target === 'gpt' || target === 'staff') {
-        const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(item.prompt), item.thread, item.chatUrl);
+        const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl);
         tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
           text: meetingFile ? `queued -> ${ids.conversationId} (1 batch-waiter -> TASK ${opts.task})` : `queued -> ${ids.conversationId}:${ids.messageId}`});

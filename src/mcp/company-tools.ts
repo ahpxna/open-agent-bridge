@@ -6,6 +6,7 @@ import {z} from 'zod';
 import {askChatGPT, buildPrompt, CHATGPT_MAX_PROMPT, waitChatGPT} from '../client/chatgpt-ask.js';
 import {callTargetNames, dispatchBatchCall, dispatchCall, gptResult, type CallContext} from '../gemini-web/company-call.js';
 import {COMPANY_DESK, companyRuntime} from '../gemini-web/company-roster.js';
+import {enrichPromptWithAutoTool} from '../gemini-web/company-router.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {appendLog} from '../gemini-web/meeting-file.js';
 
@@ -65,7 +66,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
           content: [{type: 'text' as const, text: JSON.stringify({status: res.isError ? 'failed' : 'done', answer: res.text})}],
         };
       }
-      const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(prompt), basename(ctx.project) || 'default');
+      const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(enrichPromptWithAutoTool(prompt)), basename(ctx.project) || 'default');
       const r = await waitChatGPT(registryUrl, ids, 15_000);
       if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
       if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};

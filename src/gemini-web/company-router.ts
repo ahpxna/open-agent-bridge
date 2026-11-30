@@ -74,9 +74,10 @@ export const BOSS_PROFILES: BossProfile[] = [
 export const AI_BLACKBOX_GUIDE =
   'Company black-box: delegate(project, task) auto-matches the right staff chat ID & @github/@websearch/@browser; escalate(codex, task) runs privileged Mac steps; chair(set/rest) switches chair in 1 call. Bosses decide only; never inspect internal bridge files.';
 
-const GITHUB_RE = /\b(github|repo|pr|pull request|commit|branch|diff|merge|patch|code|refactor|bug|test|typescript|python|vitest|tsc|file|src\/)\b/i;
+const GITHUB_RE = /\b(github|repo|pr|pull request|commit|branch|diff|merge|patch|code|refactor|bug|test|typescript|python|vitest|tsc|file|src\/|audit|review|module|service|pipeline|endpoint|schema|function|class|soát|mã nguồn)\b/i;
 const WEBSEARCH_RE = /\b(search|websearch|tra cứu|tìm kiếm|docs|documentation|latest|mới nhất|so sánh|pricing|news|article|guide|release)\b/i;
 const BROWSER_RE = /https?:\/\/\S+|\b(browser|mở trang|trang web|ui|selector|screenshot|render|login|cloudflare|dom)\b/i;
+const LEADING_TOOL_RE = /^\s*@(github|websearch|browser)\b/i;
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'have', 'will', 'not',
@@ -91,6 +92,14 @@ export function autoSelectTools(task: string, explicit?: AutoTool[]): AutoTool[]
   if (BROWSER_RE.test(task)) picks.push('@browser');
   if (WEBSEARCH_RE.test(task)) picks.push('@websearch');
   return picks;
+}
+
+/** Auto-prepends the best-matching tool (@github / @browser / @websearch) when the caller did not specify one. */
+export function enrichPromptWithAutoTool(prompt: string): string {
+  const trimmed = prompt.trim();
+  if (!trimmed || LEADING_TOOL_RE.test(trimmed)) return trimmed;
+  const tools = autoSelectTools(trimmed);
+  return tools.length > 0 ? `${tools[0]}\n${trimmed}` : trimmed;
 }
 
 /** Extracts normalized topic keywords for context matching across related tasks. */
