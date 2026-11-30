@@ -31,7 +31,7 @@ export function readCompany(runtime = companyRuntime()): CompanyRoster {
   }
 }
 export function companyBoss(roster: CompanyRoster, project: string, role: BossRole): string | undefined {
-  const root = projectRoot(project);
+  const room = meetingRoom(project), root = room ? dirname(room) : projectRoot(project);
   const id = (Object.hasOwn(roster.projects, root) ? roster.projects[root][role] : undefined) ?? roster.default[role];
   return id === undefined ? undefined : normalizeBossId(role, id);
 }

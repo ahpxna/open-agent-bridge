@@ -221,6 +221,7 @@ export class DeliveryJournal {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,state TEXT NOT NULL,detail TEXT,created_at INTEGER NOT NULL);`);
     this.db.exec('CREATE TABLE IF NOT EXISTS tracker_batches(id TEXT PRIMARY KEY,members TEXT NOT NULL);');
+    this.db.exec('CREATE TABLE IF NOT EXISTS hold_windows(id TEXT PRIMARY KEY,at INTEGER NOT NULL);');
     // Older builds held clean "active writer" refusals as uncertain; nothing ran, so release them.
     this.db.prepare("DELETE FROM dispatches WHERE state='uncertain' AND detail LIKE '%already has an active writer%'").run();
   }
@@ -239,6 +240,11 @@ export class DeliveryJournal {
   }
   has(id:string):boolean{return !!this.db.prepare('SELECT 1 FROM dispatches WHERE id=?').get(id);}
   state(id:string):string|undefined{return (this.db.prepare('SELECT state FROM dispatches WHERE id=?').get(id) as {state:string}|undefined)?.state;}
+  holdWindow(id:string,now=Date.now()):number{
+    const row=this.db.prepare('SELECT at FROM hold_windows WHERE id=?').get(id) as {at:number}|undefined;
+    if(row&&now-row.at<HOLD_NOTICE_WINDOW_MS)return row.at;
+    this.db.prepare('INSERT OR REPLACE INTO hold_windows VALUES(?,?)').run(id,now);return now;
+  }
   /** Forget a delivery the user interrupted, so it is sent again after the hold ends. */
   release(id:string):void{this.db.prepare('DELETE FROM dispatches WHERE id=?').run(id);}
   accept(id:string):void{this.db.prepare("UPDATE dispatches SET state='accepted' WHERE id=?").run(id);}
@@ -334,7 +340,8 @@ export class AstraDispatcher {
     // failed run is announced for every message.
     const perMessage=reason==='uncertain delivery'||reason==='run failed'||reason==='codex stopped';
     if(!perMessage&&(this.journal.has('astra-hold-seen:'+key)||this.journal.has('astra-hold:'+key)))return;
-    const noticeKey=perMessage?key:createHash('sha256').update(JSON.stringify([identity,toAgentId,reason,route,Math.floor(Date.now()/HOLD_NOTICE_WINDOW_MS)])).digest('hex').slice(0,32);
+    const routeKey=createHash('sha256').update(JSON.stringify([identity,toAgentId,reason,route])).digest('hex');
+    const noticeKey=perMessage?key:createHash('sha256').update(JSON.stringify([routeKey,this.journal.holdWindow(routeKey)])).digest('hex').slice(0,32);
     // A message the bridge delivers by itself later (busy chat, bridge or user hold, an outage that
     // resumes on its own) asks nothing of the sender: a quiet note on its next prompt, no turn.
     const quiet=['bridge hold','busy','user hold'].includes(reason)||reason==='outage'&&/resumes automatically at/.test(detail);
@@ -475,6 +482,8 @@ export class AstraDispatcher {
           snapshot.messages.some(original => original.messageId === m.replyTo && original.fromAgentId === m.toAgentId && original.toAgentId === 'gemini-web-argon');
         const directTarget=allowed.get(m.toAgentId??'')??(m.toAgentId===TRACKER_AGENT_ID?clients.find(a=>a.sessionContext?.provider==='codex'&&a.sessionContext.sessionId===policy.trackerThread&&(a.identity??'global')===identity):undefined);
         const direct=directTarget?.sessionContext?.provider==='codex';
+        const meetingWake=direct&&m.kind==='chat'&&m.meta?.meetingWatch===true&&m.fromAgentId==='gemini-web-argon'&&
+          clients.some(a=>a.agentId===m.fromAgentId&&a.entryType==='client'&&a.clientInfo?.clientName==='gemini-web'&&(a.identity??'global')===identity);
         if((m.toAgentId!==id&&!direct)||(m.identity??'global')!==identity)continue;
         // The headless Codex run that asked receives this reply inside its own tool call: not a new Codex turn.
         if(direct&&m.replyTo&&snapshot.messages.some(q=>q.messageId===m.replyTo&&q.fromAgentId===m.toAgentId&&q.meta?.inlineReply===true))continue;
@@ -488,9 +497,9 @@ export class AstraDispatcher {
           this.trackerSourcesAt=Date.now();
         }
         const trackerReport=trackerTarget&&this.trackerSources.has(m.fromAgentId);
-        if(!geminiReply && !trackerReport && (!allowed.has(m.fromAgentId)||!['chat','task_request','task_result','error'].includes(m.kind)))continue;
+        if(!geminiReply && !trackerReport && !meetingWake && (!allowed.has(m.fromAgentId)||!['chat','task_request','task_result','error'].includes(m.kind)))continue;
         if(m.expiresAt&&m.expiresAt<=Date.now())continue;
-        const sourceChat=allowed.get(m.fromAgentId)??(geminiReply?allowed.get(m.toAgentId??''):undefined);
+        const sourceChat=allowed.get(m.fromAgentId)??(geminiReply?allowed.get(m.toAgentId??''):meetingWake?directTarget:undefined);
         let state=this.journal.state('astra:'+m.messageId);
         // Ticks run one at a time, so 'sending' here was left by a relay that stopped mid-send.
         if(state==='sending'){

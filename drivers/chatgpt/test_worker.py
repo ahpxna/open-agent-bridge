@@ -124,12 +124,25 @@ class Contracts(unittest.TestCase):
         args = ["evaluate", "--target-id", worker.TARGET, "--fn", worker.driver.PAGE_STATE_FN]
         with self.assertRaisesRegex(worker.Blocked, "challenge"):
             t1._run(args)
+        with self.assertRaisesRegex(worker.Blocked, "challenge"):
+            worker.driver.ChatGPTPage(t1, worker.TARGET).state()
+        self.assertEqual(worker.failure_kind(worker.Blocked("challenge")), "challenge")
+        Error = type("Error", (Exception,), {"__module__": "playwright._impl._errors"})
+        self.assertEqual(worker.failure_kind(Error("Page.goto: net::ERR_CONNECTION_RESET at https://private.invalid/secret")),
+                         "page_goto_err_connection_reset")
         self.assertEqual(pause.stop("login_required"), "challenge")
         with self.assertRaisesRegex(worker.Blocked, "challenge"):
             t2._run(["evaluate", "--target-id", worker.TARGET, "--fn",
                      worker.driver.CLICK_FN % '"send"'])
         page2.evaluate.assert_not_called()
         self.assertEqual(t2.tabs(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker.AskPause(root).stop("challenge")
+            restarted = worker.AskPause(root)
+            self.assertEqual(restarted.reason, "challenge")
+            with self.assertRaisesRegex(worker.Blocked, "challenge"):
+                restarted.check()
 
     def test_login_redirect_latches_before_conversation_mismatch(self):
         pause = worker.AskPause()
@@ -198,7 +211,9 @@ class Contracts(unittest.TestCase):
                                ("m", "c", worker.digest(self.req), worker.marker_for(self.req),
                                 "pending", None, None))
                 self.assertEqual(run(self.req)["kind"], "manual_reconciliation_required")
-                self.assertEqual(run({**self.req, "messageId": "m2"})["kind"], "prior_turn_unresolved")
+                self.assertEqual(run(self.req)["kind"], "turn_abandoned")
+                self.assertEqual(db.execute("SELECT note FROM turn_failures WHERE id='m'").fetchone()[0], "manual_reconciliation_required")
+                self.assertEqual(db.execute("SELECT count(*) FROM turns WHERE status='pending'").fetchone()[0], 0)
                 collision = run({**self.req, "prompt": "different"})
                 self.assertEqual(collision["kind"], "message_id_collision")
                 self.assertFalse(collision["uncertain"])

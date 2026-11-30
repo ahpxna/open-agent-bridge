@@ -229,6 +229,10 @@ export class ChatGPTBridgeService {
             if (!ready) {
               if (value?.ok !== true) throw new Error("ChatGPT not ready: " + (value?.kind ?? "unknown_error") + ". Run chatgpt login explicitly if needed.");
               ready = true;
+              if (isChatGPTAuthFailure(value.paused)) {
+                this.pauseKind = value.paused;
+                console.error("[chatgpt] provider paused: " + this.pauseKind + "; run chatgpt login explicitly");
+              }
               clearTimeout(timer);
               resolveReady();
             } else {
@@ -335,7 +339,7 @@ export class ChatGPTBridgeService {
         }
         const retry = this.retryState.get(message.messageId);
         if (retry && Date.now() - retry.started >= RETRY_LIMIT_MS) {
-          await runChatGPTWorker(this.o, "abandon", { messageId: message.messageId }).catch(() => {});
+          await this.workerTurn({ action: "abandon", messageId: message.messageId, conversationId: message.conversationId });
           await this.ack(message, "failed", "ChatGPT: reconciliation timed out after 45m; not resent");
           this.clearRetry(message.messageId);
           continue;
@@ -416,7 +420,7 @@ export class ChatGPTBridgeService {
         await this.failPaused(m, this.pauseKind, result.uncertain);
         return;
       }
-      if (result.uncertain || result.recoverable) {
+      if (result.recoverable) {
         console.error("[chatgpt] pending " + m.messageId + ": " + result.kind + "; no resend");
         this.deferRetry(m.messageId);
         return;

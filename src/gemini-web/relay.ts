@@ -10,7 +10,8 @@ import {hasActiveMeetingWaiter} from './gemini-file-watch.js';
 import {GeminiWebWake} from './gemini-web-wake.js';
 import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
 import {archiveDone} from './meeting-file.js';
-import {CompanyBell} from './company-bell.js';
+import {bellTarget, CompanyBell} from './company-bell.js';
+import {CompanyRouter} from './company-router.js';
 import {bossTags, companyBoss, readCompany} from './company-roster.js';
 import {chairTarget, discoverMeetingFiles, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
 import {codexLiveRateLimits} from './codex-quota.js';
@@ -179,7 +180,8 @@ export class GeminiWebRelay {
     if(!this.discoveredMeetings||Date.now()-this.discoveredMeetings.at>=60_000)this.discoveredMeetings={at:Date.now(),list:discoverMeetingFiles()};
     const candidates=[...new Set([...MeetingWatch.candidates(liveClients(this.meetingClients.list,o.identity)),...this.discoveredMeetings.list])];
     const runtime = dirname(statePath), roster = readCompany(runtime);
-    const routed = (file: string, line: string) => bossTags(line).some(role => !!companyBoss(roster, dirname(file), role));
+    const routed = (_file: string, line: string) => bossTags(line).some(role => role !== 'gemini' || !!companyBoss(roster, dirname(_file), role));
+    const resting = new Set(new CompanyRouter(runtime).readState().resting);
     const bell = new CompanyBell(runtime);
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
@@ -194,22 +196,17 @@ export class GeminiWebRelay {
             console.error(`[company bell] expired undelivered event ${event.event} (${event.role}: ${event.target ?? 'unregistered'})`);
             continue;
           }
+          if (event.role !== 'tracker' && resting.has(event.role)) continue;
           if (event.role === 'gemini' && event.target && event.file && event.task) {
             this.webWake ??= new GeminiWebWake(runtime);
             this.webWake.enqueueCompanyWake(event.target.replace(/^c_/, ''), event.task, event.file);
           } else {
-            const projDir = event.file ? dirname(event.file) : undefined;
-            const matchClient = (list: LiveClient[]) =>
-              (event.target ? list.find(a =>
-                a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target?.toLowerCase()) : undefined)
-              ?? (projDir ? list.find(a =>
-                a.sessionContext?.provider === event.role && a.agentId !== 'codex-progress-tracker' &&
-                a.projectPath && sameProject(a.projectPath, projDir)) : undefined)
-              ?? list.find(a => a.sessionContext?.provider === event.role && a.agentId !== 'codex-progress-tracker');
             const livePool = this.meetingClients.list.filter(a => a.entryType === 'client' && a.healthy !== false && (a.identity ?? 'global') === o.identity);
             const offPool = offline.filter(a => (a.identity ?? 'global') === o.identity);
-            const live = matchClient(livePool);
-            const sleeping = !live ? matchClient(offPool) : undefined;
+            const currentTarget = event.target ?? (event.file && event.role !== 'tracker' ? companyBoss(roster, dirname(event.file), event.role) : undefined);
+            const resolved = bellTarget({...event, target: currentTarget}, [...livePool, ...offPool]);
+            const live = resolved && livePool.find(a => a.agentId === resolved.agentId);
+            const sleeping = !live ? resolved : undefined;
             const target = event.role === 'tracker' ? 'codex-progress-tracker' : (live ?? sleeping)?.agentId;
             if (!target) {
               // Keep pending (up to 24h TTL above) instead of dropping immediately so Codex/Claude wakes as soon as available.
@@ -245,6 +242,8 @@ export class GeminiWebRelay {
       const clients=await this.registry.listAgents();
       for(const w of waiting){
         if(watch.expired(w)){writeEvent({component:'relay',step:'meeting-watch',event:'wake_expired',outcome:'skip',message:`${w.file} TASK ${w.id}`,duration_ms:0});watch.done(w);continue;}
+        if(!watch.current(w)){watch.done(w);continue;}
+        if(resting.has(w.provider))continue;
         const chair=chairTarget(clients,o.identity,w.file,w);
         if(!chair){
           // Said once per wake: a TASK whose From line lacks `session <chat id>` and whose chat can't be told apart.
@@ -253,7 +252,6 @@ export class GeminiWebRelay {
         }
         // One failed delivery stays queued without holding up the others.
         try{
-          if(w.inferredFrom)writeEvent({component:'relay',step:'meeting-watch',event:'chair_inferred',outcome:'skip',message:`${w.file} TASK ${w.id} names no chair; waking the chair of TASK ${w.inferredFrom}`,duration_ms:0});
           let content=meetingWakeText(w);
           const threshold=Number(process.env.OAB_BRANCH_BYTES)||3_000_000;
           const chatKey=chair.sessionContext?.sessionId??chair.agentId;

@@ -16,8 +16,8 @@ export function createGeminiWorkerServer(statePath:string,opts:{registryUrl?:str
     'Black-box AgentBridge MCP (no ~/AgentBridge folder access needed). ' +
     'Delegate work to employees via `chatgpt` or `staff` (`prompt` for 1 task, `prompts` for 1..50 parallel tasks). ' +
     'The bridge auto-attaches @github/@browser/@websearch from task intent (or prefix `@github\\n` explicitly). ' +
-    'Every batch runs in background, saves 1 consolidated summary in `<project>/runtime/chatgpt-answers/`, and auto-wakes this chat with "@AgentBridge " when done — never ask the user to manually poll or collect results. ' +
-    'Use `wake_gemini` to wake any project Gemini chat without IDs. Never send secrets.'});
+    'Every batch runs in background, saves 1 consolidated summary in `<project>/runtime/chatgpt-answers/`, and wakes the TASK chair when done — never ask the user to manually poll or collect results. ' +
+    'Use `wake_gemini` for an explicitly registered project Gemini chat. Never send secrets.'});
   // Allow any gemini.md inside the user's home directory (or any active bound route)
   // so ANY Gemini chat on ANY project folder can use meeting_* and bridge_batch via MCP
   // without needing /Users/phanan/AgentBridge in its Connected Folders.

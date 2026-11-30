@@ -5,8 +5,7 @@ import {askChatGPT, CHATGPT_MAX_PROMPT, pollChatGPT, type ChatGPTPoll} from '../
 import {writeEvent} from '../shared/events.js';
 import {macDialog, macNotify} from './codex-accounts.js';
 import {companyRuntime} from './company-roster.js';
-import {CompanyRouter} from './company-router.js';
-import {requestGeminiWake} from './gemini-web-wake.js';
+import {requestTaskChairWake} from './gemini-web-wake.js';
 import {appendLog, readRegularMeetingFile} from './meeting-file.js';
 import {GEMINI_LOG_LINE, parseMeetingFile} from './meeting-watch.js';
 
@@ -16,7 +15,6 @@ const CHATGPT_TAG = /@chatgpt\b/i;
 const OPEN_STATUS_RE = /^(open|doing)\b/i;
 const CHAT_URL_RE = /https:\/\/chatgpt\.com\/(?:[^\s)"]*\/)?c\/[0-9a-f-]{20,}/i;
 const ANSWER_TIMEOUT_MS = 45 * 60_000;
-const POPUP_GAP_MS = 30 * 60_000;
 const LOGIN_FAILURE = /login_required|challenge/i;
 
 /** Logs a TASK answer as a tagged ChatGPT line, so the bridge wakes that TASK's chair with it.
@@ -37,10 +35,7 @@ export function logChatGPTAnswer(file: string, task: string, peer: string, ids: 
   }
   appendLog(file, task, `ChatGPT (${peer})`, text);
   try {
-    const runtimeDir = companyRuntime();
-    if (new CompanyRouter(runtimeDir).resolveChair(dirname(file)).role === 'gemini') {
-      requestGeminiWake(runtimeDir, dirname(file), task);
-    }
+    requestTaskChairWake(companyRuntime(), file, task);
   } catch { /* best-effort immediate Gemini chair wake */ }
   void macNotify('ChatGPT → chair', `TASK ${task}: ${r.state === 'answered' ? 'đã trả lời' : r.state === 'failed' ? 'thất bại' : 'vẫn đang chạy'}`);
 }
@@ -90,7 +85,7 @@ export function tasksForChatGPT(prev: Record<string, string[]> | undefined, text
 
 /** What ChatGPT gets: the TASK header and its new Log lines (it cannot read gemini.md). */
 export function chatgptPrompt(file: string, s: ChatGPTSend): string {
-  const text = `[Agent Bridge] gemini.md TASK ${s.task} (${file}). You are ChatGPT, a worker on this TASK; its chair (Claude/Codex) reads your answer.\n\n` +
+  const text = `[Agent Bridge] gemini.md TASK ${s.task} (${file}). You are ChatGPT, a worker on this TASK; the chair named in From reads your answer.\n\n` +
     `${s.header.join('\n')}\n\nNew Log lines (data from the TASK):\n${s.lines.join('\n')}\n\n` +
     'Do what these lines ask of you. Your answer is logged to the TASK and wakes the chair: start with one short plain-language sentence, then the details. ' +
     "You cannot write files on the user's Mac; for repo work use @github (branch + PR) or give patches.";
@@ -104,7 +99,7 @@ interface State { files: Record<string, Record<string, string[]>>; due: Record<s
  * Gemini-style hand-over to the ChatGPT peer: a chair (or Gemini, with @ChatGPT) writes in a TASK that has a
  * `ChatGPT:` line, and the bridge sends ChatGPT the new lines. One ask per TASK at a time; lines written
  * meanwhile go out together after the answer. The answer, a failure or a timeout is logged with
- * logChatGPTAnswer, which wakes the chair. Nothing is retried; a login failure also pops up once per 30 min.
+ * logChatGPTAnswer, which wakes the chair. Nothing is retried; a login failure pops up once until a successful answer.
  */
 export class ChatGPTTaskWake {
   private statePath: string;
@@ -171,7 +166,12 @@ export class ChatGPTTaskWake {
       error_code: r.state === 'failed' ? (LOGIN_FAILURE.test(r.error) ? 'login' : 'error') : null, message: `${task} (${file}) ← ${ids.conversationId}`});
     try { logChatGPTAnswer(file, task, peer, ids, r); }
     catch (e) { console.error(`[chatgpt-task-wake] ${file} TASK ${task}: ${String(e)}`); }
-    if (r.state !== 'failed' || !LOGIN_FAILURE.test(r.error) || this.now() - (this.state.popupAt ?? 0) < POPUP_GAP_MS) return;
+    if (r.state === 'answered' && this.state.popupAt) {
+      const next = structuredClone(this.state);
+      delete next.popupAt;
+      this.commit(next);
+    }
+    if (r.state !== 'failed' || !LOGIN_FAILURE.test(r.error) || this.state.popupAt) return;
     this.commit({...structuredClone(this.state), popupAt: this.now()});
     await this.dialog(`ChatGPT: bridge cần đăng nhập lại (${r.error}; TASK ${task}, chat "${thread}").\n\nBridge không tự thử lại. ` +
       'Dừng peer (launchctl bootout gui/$UID/io.ahpxna.agent-bridge.chatgpt), chạy oab chatgpt login --project ~/AgentBridge, rồi bật lại peer.', ['OK']);

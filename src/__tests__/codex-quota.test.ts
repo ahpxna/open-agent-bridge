@@ -254,6 +254,7 @@ it('uses exhausted rollout reset times for failure reports and caps long resets 
   expect(f.n.unavailable(f.claude,'codex')?.expiresAt).toBe(f.base+31_000+CODEX_MAX_OUTAGE_MS-120_000);
 });
 it('sends one busy notice per route window, retries beyond two hours, and delivers after success',async()=>{
+  vi.spyOn(Date,'now').mockReturnValue(Date.UTC(2026,10,30,13,47));
   let busy=true,attempts=0;const f=dispatcherFixture(async thread=>{attempts++;if(busy)throw new CodexBusy(thread);});f.add('busy-1');
   await f.d.tick();expect(f.notices).toHaveLength(1);f.advance(9*60_000);await f.d.tick();expect(f.notices).toHaveLength(1);
   f.advance(60_000);await f.d.tick();expect(f.notices).toHaveLength(1);expect(f.notices[0].content).toContain('active writer');expect(f.notices[0].toAgentId).toBe(f.claude.agentId);

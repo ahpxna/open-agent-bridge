@@ -287,6 +287,7 @@ export class CompanyRouter {
   }
 
   setChair(role: BossRole, id: string, project?: string): CompanyState {
+    if (!id.trim()) throw Error('Chair requires an explicit chat ID');
     const state = this.readState();
     state.resting = state.resting.filter(r => r !== role);
     if (project && project !== 'all') {

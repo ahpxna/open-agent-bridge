@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import sqlite3
@@ -52,6 +53,21 @@ class Blocked(RuntimeError):
     def __init__(self, kind):
         super().__init__(kind)
         self.kind = kind
+
+def failure_kind(exc):
+    if getattr(exc, "kind", None):
+        return exc.kind
+    # Playwright's class is often just "Error". Expose an operation and known
+    # cause, never raw exception text (which can contain prompts or private URLs).
+    if type(exc).__module__.startswith("playwright."):
+        text = str(exc)
+        operation = re.match(r"([A-Za-z]+\.[A-Za-z_]+):", text)
+        prefix = re.sub(r"(?<!^)(?=[A-Z])", "_", operation[1].replace(".", "_")) if operation else "playwright"
+        code = re.search(r"\bnet::(ERR_[A-Z_]+)\b", text)
+        cause = code[1] if code else ("target_closed" if "closed" in text.lower()
+                                    else "timeout" if "timeout" in text.lower() else type(exc).__name__)
+        return (prefix + "_" + cause).lower()
+    return type(exc).__name__
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
@@ -188,15 +204,25 @@ def open_db(root, init_schema=True):
     return db
 
 class AskPause:
-    """One fail-closed authentication latch for the lifetime of a provider."""
-    def __init__(self):
+    """Authentication latch; only an explicit successful login clears it."""
+    def __init__(self, root=None):
         self.lock = threading.Lock()
         self.reason = None
+        self.root = root
+        if root and (root / "auth-pause.json").exists():
+            state = json.loads((root / "auth-pause.json").read_text())
+            if state.get("kind") in AUTH_FAILURES:
+                self.reason = state["kind"]
 
     def stop(self, kind):
         with self.lock:
             if self.reason is None:
                 self.reason = kind
+                if self.root:
+                    path = self.root / "auth-pause.json"
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps({"kind": kind, "at": time.time()}))
+                    tmp.replace(path)
             return self.reason
 
     def check(self):
@@ -427,6 +453,8 @@ def inspect_turn(db, request):
             raise Blocked("message_id_collision")
         if row["status"] == "failed":
             raise Blocked("conversation_full")
+        if row["status"] == "abandoned":
+            raise Blocked("turn_abandoned")
         if row["status"] == "pending" and not row["url"]:
             raise Blocked("manual_reconciliation_required")
     elif db.execute("SELECT 1 FROM turns WHERE conversation=? AND status='pending'", (conv,)).fetchone():
@@ -733,9 +761,22 @@ def open_page(pw, root, mode, transport_kind, port=None, reclaim_stale=False):
 def turn_failure(db, request, kind):
     row = None if kind == "message_id_collision" else db.execute(
         "SELECT status,url FROM turns WHERE id=?", (request.get("messageId"),)).fetchone()
-    return {"ok": False, "kind": kind,
-            "uncertain": bool(row and row["status"] == "pending"),
-            "recoverable": bool(row and row["status"] == "pending" and row["url"])}
+    pending = bool(row and row["status"] == "pending")
+    recoverable = bool(pending and row["url"] and kind not in AUTH_FAILURES)
+    if pending and not recoverable:
+        abandon_pending(db, kind, request.get("messageId"))
+    return {"ok": False, "kind": kind, "uncertain": pending, "recoverable": recoverable}
+
+
+def abandon_pending(db, note, message_id=None):
+    # Keep the original journal and the reason; never silently replay an uncertain send.
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS turn_failures (id TEXT PRIMARY KEY, note TEXT NOT NULL, at REAL NOT NULL)")
+        where = "status='pending'" + (" AND id=?" if message_id else "")
+        params = (message_id,) if message_id else ()
+        db.execute(f"INSERT OR REPLACE INTO turn_failures SELECT id,?,? FROM turns WHERE {where}",
+                   (note, time.time(), *params))
+        db.execute(f"UPDATE turns SET status='abandoned' WHERE {where}", params)
 
 
 @contextlib.contextmanager
@@ -838,6 +879,9 @@ def poll_bound_reply(db, pw, port, creation_lock, pause, mid, url, marker, assis
 def service_turn(root, port, creation_lock, pause, request, dispatch_lock=None):
     with contextlib.closing(open_db(root, init_schema=False)) as db:
         try:
+            if request.get("action") == "abandon":
+                abandon_pending(db, "reconciliation timed out; not resent", request["messageId"])
+                return {"ok": True}
             pause.check()
             validate_request(request)
             row = inspect_turn(db, request)
@@ -861,13 +905,38 @@ def service_turn(root, port, creation_lock, pause, request, dispatch_lock=None):
                     )
                 return result
         except Exception as exc:
-            kind = getattr(exc, "kind", "worker_error")
+            kind = failure_kind(exc)
             if kind in AUTH_FAILURES:
                 pause.stop(kind)
-            return turn_failure(db, request, pause.reason or kind)
+            result = turn_failure(db, request, pause.reason or kind)
+            if pause.reason:
+                abandon_pending(db, pause.reason)
+            return result
 
 
 def serve(args):
+    with service_lease(args.profile), locked_profile(args.profile) as root:
+        pause = AskPause(root)
+        if not pause.reason:
+            try:
+                return serve_active(args, root, pause)
+            except Exception as exc:
+                kind = pause.reason or getattr(exc, "kind", None)
+                if kind not in AUTH_FAILURES:
+                    raise
+                pause.stop(kind)
+        with contextlib.closing(open_db(root)) as db:
+            abandon_pending(db, pause.reason)
+        # Remain discoverable and fail requests with the real cause, without a browser.
+        print(json.dumps({"ok": True, "paused": pause.reason}), flush=True)
+        for line in sys.stdin:
+            request = json.loads(line)
+            print(json.dumps({"id": request["messageId"], "result": {
+                "ok": False, "kind": pause.reason}}), flush=True)
+    return 0
+
+
+def serve_active(args, root, pause):
     """The parent owns one browser, the provider lease and the profile lock.
 
     JSON-lines protocol: a readiness result followed by one correlated result
@@ -876,7 +945,6 @@ def serve(args):
     """
     from playwright.sync_api import sync_playwright
     transport_kind = select_transport()
-    pause = AskPause()
     creation_lock = threading.Lock()
     dispatch_lock = threading.Lock()
     output_lock = threading.Lock()
@@ -887,50 +955,49 @@ def serve(args):
         with output_lock:
             print(json.dumps(value, ensure_ascii=False), flush=True)
 
-    with service_lease(args.profile), locked_profile(args.profile) as root:
-        # Create the WAL and schema before any concurrent connection opens.
-        with contextlib.closing(open_db(root)):
-            pass
-        port = pick_free_port()
-        with sync_playwright() as pw, open_page(pw, root, "doctor", transport_kind, port, reclaim_stale=True) as anchor:
-            wait_for_cdp(port)
-            transport = HeadlessTransport(anchor, pause)
-            transport.navigate(TARGET, driver.NEW_CHAT_URL)
-            chat = driver.ChatGPTPage(transport, TARGET)
+    # Create the WAL and schema before any concurrent connection opens.
+    with contextlib.closing(open_db(root)):
+        pass
+    port = pick_free_port()
+    with sync_playwright() as pw, open_page(pw, root, "doctor", transport_kind, port, reclaim_stale=True) as anchor:
+        wait_for_cdp(port)
+        transport = HeadlessTransport(anchor, pause)
+        transport.navigate(TARGET, driver.NEW_CHAT_URL)
+        chat = driver.ChatGPTPage(transport, TARGET)
+        try:
+            chat.wait_ready()
+            chat.ensure_model_and_effort()
+        except Exception:
+            pause.check()
+            raise
+        anchor.goto("about:blank")
+        emit({"ok": True})
+
+        def work(request, conv, mid):
             try:
-                chat.wait_ready()
-                chat.ensure_model_and_effort()
-            except Exception:
-                pause.check()
-                raise
-            anchor.goto("about:blank")
-            emit({"ok": True})
+                result = service_turn(root, port, creation_lock, pause, request, dispatch_lock=dispatch_lock)
+            except Exception as exc:
+                kind = failure_kind(exc)
+                if kind in AUTH_FAILURES:
+                    pause.stop(kind)
+                result = {"ok": False, "kind": pause.reason or kind, "uncertain": True}
+            with active_lock:
+                active_threads.remove(conv)
+                emit({"id": mid, "result": result})
 
-            def work(request, conv, mid):
-                try:
-                    result = service_turn(root, port, creation_lock, pause, request, dispatch_lock=dispatch_lock)
-                except Exception as exc:
-                    kind = getattr(exc, "kind", "worker_error")
-                    if kind in AUTH_FAILURES:
-                        pause.stop(kind)
-                    result = {"ok": False, "kind": pause.reason or kind, "uncertain": True}
+        with ThreadPoolExecutor(max_workers=args.max_parallel if args.max_parallel is not None else sys.maxsize) as pool:
+            for line in sys.stdin:
+                request = json.loads(line)
+                conv, mid = request["conversationId"], request["messageId"]
                 with active_lock:
-                    active_threads.remove(conv)
-                    emit({"id": mid, "result": result})
-
-            with ThreadPoolExecutor(max_workers=args.max_parallel if args.max_parallel is not None else sys.maxsize) as pool:
-                for line in sys.stdin:
-                    request = json.loads(line)
-                    conv, mid = request["conversationId"], request["messageId"]
-                    with active_lock:
-                        if pause.reason:
-                            emit({"id": mid, "result": {"ok": False, "kind": pause.reason}})
-                        elif conv in active_threads or (args.max_parallel is not None and len(active_threads) >= args.max_parallel):
-                            # Internal protocol violation, not a retryable browser lock.
-                            emit({"id": mid, "result": {"ok": False, "kind": "admission_violation"}})
-                        else:
-                            active_threads.add(conv)
-                            pool.submit(work, request, conv, mid)
+                    if pause.reason:
+                        emit({"id": mid, "result": {"ok": False, "kind": pause.reason}})
+                    elif conv in active_threads or (args.max_parallel is not None and len(active_threads) >= args.max_parallel):
+                        # Internal protocol violation, not a retryable browser lock.
+                        emit({"id": mid, "result": {"ok": False, "kind": "admission_violation"}})
+                    else:
+                        active_threads.add(conv)
+                        pool.submit(work, request, conv, mid)
     return 0
 
 
@@ -943,15 +1010,22 @@ def run(args, request=None):
         with locked_profile(args.profile) as root, contextlib.closing(open_db(root)) as db:
             with db:
                 if args.message_id:
-                    cur = db.execute("UPDATE turns SET status='abandoned' WHERE id=? AND status='pending'", (args.message_id,))
+                    count = db.execute("SELECT count(*) FROM turns WHERE id=? AND status='pending'", (args.message_id,)).fetchone()[0]
+                    abandon_pending(db, "explicitly abandoned; not resent", args.message_id)
                 elif args.conversation:
-                    cur = db.execute("UPDATE turns SET status='abandoned' WHERE conversation=? AND status='pending'", (args.conversation,))
+                    ids = db.execute("SELECT id FROM turns WHERE conversation=? AND status='pending'", (args.conversation,)).fetchall()
+                    count = len(ids)
+                    for row in ids:
+                        abandon_pending(db, "explicitly abandoned; not resent", row["id"])
                 else:
                     raise Blocked("invalid_request")
-            return {"ok": True, "abandoned": cur.rowcount}
+            return {"ok": True, "abandoned": count}
     from playwright.sync_api import sync_playwright
     transport_kind = select_transport()
     with (service_lease(args.profile) if args.mode in ("login", "recover") else contextlib.nullcontext()), locked_profile(args.profile) as root:
+        pause = AskPause(root)
+        if args.mode != "login":
+            pause.check()
         with contextlib.closing(open_db(root)) as db:
             if request:
                 settled = settle_from_db(db, request)
@@ -962,6 +1036,7 @@ def run(args, request=None):
                 if args.mode == "login":
                     transport.navigate(TARGET, driver.NEW_CHAT_URL)
                     driver.ChatGPTPage(transport, TARGET).wait_ready()
+                    (root / "auth-pause.json").write_text(json.dumps({"kind": None, "at": time.time()}))
                     return {"ok": True}
                 if args.mode == "doctor":
                     transport.navigate(TARGET, driver.NEW_CHAT_URL)
@@ -990,7 +1065,10 @@ def run(args, request=None):
                 try:
                     return execute_turn(db, transport, request)
                 except Exception as exc:
-                    return turn_failure(db, request, getattr(exc, "kind", "worker_error"))
+                    kind = failure_kind(exc)
+                    if kind in AUTH_FAILURES:
+                        pause.stop(kind)
+                    return turn_failure(db, request, kind)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -1015,7 +1093,7 @@ def main():
         request = json.load(sys.stdin) if args.mode == "turn" else None
         result = run(args, request)
     except Exception as exc:
-        result = {"ok": False, "kind": getattr(exc, "kind", type(exc).__name__)}
+        result = {"ok": False, "kind": failure_kind(exc)}
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0 if result.get("ok") else 1
 

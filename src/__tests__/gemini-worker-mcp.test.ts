@@ -107,11 +107,11 @@ it('an accepted job keeps its lease without heartbeats until the four-hour cap, 
  s.workerContext(other.id,bGrant.capability);advance(4*3600_000+1);s.ready();
  expect(s.get(other.id)?.state).toBe('blocked');
 });
-it('MCP exposes only the five bridge and meeting tools',async()=>{
+it('MCP exposes the bridge, employee and meeting tools',async()=>{
  const {path,project}=fixture(),a=project('A');
  const server=createGeminiWorkerServer(path),client=new Client({name:'Gemini-fixture',version:'1'}),[x,y]=InMemoryTransport.createLinkedPair();
  await server.connect(x);await client.connect(y);clean.push(async()=>{await client.close();await server.close();});
- expect((await client.listTools()).tools.map(t=>t.name).sort()).toEqual(['bridge_batch','bridge_call','bridge_wait','meeting_check','meeting_log','meeting_read']);
+ expect((await client.listTools()).tools.map(t=>t.name).sort()).toEqual(['bridge_batch','bridge_call','bridge_wait','chatgpt','meeting_check','meeting_log','meeting_read','staff','wake_gemini']);
  const body=(r:any)=>JSON.parse(r.content[0].text);
  expect((await client.callTool({name:'bridge_call',arguments:{to:'claude',prompt:'hello',thread:'A'}})).isError).toBe(true);
  const meetingFile=join(a.dir,'gemini.md');

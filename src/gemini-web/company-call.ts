@@ -55,7 +55,7 @@ function bossCall(role: BossRole, input: CallInput, context: CallContext): CallR
 }
 export function gptResult(r: ChatGPTPoll, ids: Pick<ChatGPTAsk, 'conversationId' | 'messageId'>): CallResult {
   return {text: r.state === 'answered' ? r.reply : r.state === 'failed' ? 'ChatGPT failed: ' + r.error :
-    'pending; call bridge_wait with conversationId=' + ids.conversationId + ' messageId=' + ids.messageId};
+    'pending; call bridge_wait with conversationId=' + ids.conversationId + ' messageId=' + ids.messageId, ...(r.state === 'failed' ? {isError: true} : {})};
 }
 async function chatgptCall(input: CallInput, context: CallContext): Promise<CallResult> {
   const file = input.task ? callMeeting(input, context) : undefined;
@@ -187,7 +187,7 @@ export async function dispatchBatchCall(
         const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl);
         tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
-          text: meetingFile ? `queued -> ${ids.conversationId} (AUTO-WAKE ARMED: bridge will wake this chat with "@AgentBridge " when done; do NOT ask user to message back)` : `queued -> ${ids.conversationId}:${ids.messageId}`});
+          text: meetingFile ? `queued -> ${ids.conversationId} (AUTO-WAKE ARMED: bridge will wake the TASK's chair when done; do NOT ask user to message back)` : `queued -> ${ids.conversationId}:${ids.messageId}`});
       } else {
         const res = await dispatchCall(target, {prompt: item.prompt, task, thread: item.thread, chatUrl: item.chatUrl, file: opts.file, waitSec: 0}, context);
         dispatched.push({thread: item.thread, text: res.text, isError: res.isError});

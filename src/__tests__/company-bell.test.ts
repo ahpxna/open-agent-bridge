@@ -3,7 +3,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {expect, it} from 'vitest';
 import {dispatchCall, callTargetNames} from '../gemini-web/company-call.js';
-import {CompanyBell} from '../gemini-web/company-bell.js';
+import {bellTarget, CompanyBell} from '../gemini-web/company-bell.js';
+import type {AgentRegistration} from '../types/messages.js';
 import {companyBoss, readCompany, setCompanyBoss} from '../gemini-web/company-roster.js';
 import {appendLog, archiveDone} from '../gemini-web/meeting-file.js';
 
@@ -57,5 +58,16 @@ it('preserves explicit TASK calls without a roster', async () => {
     expect(result.text).toBe('logged');
     expect(readFileSync(file, 'utf8')).toContain('@Claude hello');
     expect(readFileSync(file, 'utf8')).not.toContain('company-desk');
+    const bell = new CompanyBell(join(dir, 'runtime'));
+    try {
+      const [event] = bell.pending('global');
+      expect(event).toMatchObject({role:'claude',task:'old'});
+      expect(event.target).toBeUndefined();
+      const a = (id:string, session:string, projectPath=dir):AgentRegistration => ({agentId:id,entryType:'client',identity:'global',projectPath,sessionContext:{provider:'claude',sessionId:session}} as AgentRegistration);
+      expect(bellTarget(event, [a('one',claude)])?.agentId).toBe('one');
+      expect(bellTarget(event, [a('one',claude),a('two',codex)])).toBeUndefined();
+      expect(bellTarget({...event,target:claude}, [a('unrelated',codex,'/elsewhere'),a('exact',claude)])?.agentId).toBe('exact');
+      expect(bellTarget({...event,target:claude}, [a('unrelated',codex)])).toBeUndefined();
+    } finally {bell.close();}
   } finally {rmSync(dir, {recursive: true, force: true});}
 });

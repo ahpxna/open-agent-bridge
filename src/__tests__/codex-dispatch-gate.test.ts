@@ -498,6 +498,7 @@ exit 0
       const trackerId='55555555-5555-4555-8555-555555555555',otherId='66666666-6666-4666-8666-666666666666';
       h.sessions.set(trackerId,tracker);h.sessions.set(otherId,other);
       h.clients.push(codexChat('codex-tracker',tracker,trackerId),codexChat('codex-other',other,otherId));
+      h.clients.push({...h.claude,agentId:'gemini-web-argon',clientInfo:{clientName:'gemini-web',clientVersion:'test'},sessionContext:undefined});
       const bin=join(h.dir,'codex');
       writeFileSync(bin,`#!/bin/sh\necho "$PWD $@" >> "${h.dir}/calls.log"\ncat >/dev/null\necho '{"type":"turn.started"}'\nexit 0\n`);chmodSync(bin,0o755);
       const policyPath=join(h.dir,'codex-policy.json');
@@ -506,12 +507,16 @@ exit 0
       h.snapshots.push(
         {conversationId:'conv-t',messages:[{fromAgentId:'claude-a',toAgentId:'codex-tracker',conversationId:'conv-t',messageId:'report-1',kind:'chat',content:'progress report',createdAt:1,expectsResponse:false}],acknowledgements:[]},
         {conversationId:'conv-o',messages:[{fromAgentId:'claude-a',toAgentId:'codex-other',conversationId:'conv-o',messageId:'other-1',kind:'chat',content:'question',createdAt:2}],acknowledgements:[]},
+        {conversationId:'conv-w',messages:[{fromAgentId:'gemini-web-argon',toAgentId:'codex-tracker',conversationId:'conv-w',messageId:'meeting-wake',kind:'chat',content:'gemini.md TASK test: @Codex review',createdAt:3,meta:{meetingWatch:true}}],acknowledgements:[]},
+        {conversationId:'conv-u',messages:[{fromAgentId:'stranger',toAgentId:'codex-tracker',conversationId:'conv-u',messageId:'untrusted-wake',kind:'chat',content:'@Codex review',createdAt:4,meta:{meetingWatch:true}}],acknowledgements:[]},
       );
       await d.tick();
       const calls=readFileSync(join(h.dir,'calls.log'),'utf8').trim().split('\n');
-      expect(calls).toHaveLength(1);
+      expect(calls).toHaveLength(2);
       expect(calls[0]).toContain(trackerId);
       expect(h.journal.has('astra:report-1')).toBe(true);
+      expect(h.journal.has('astra:meeting-wake')).toBe(true);
+      expect(h.journal.has('astra:untrusted-wake')).toBe(false);
       expect(h.journal.has('astra:other-1')).toBe(false);
       expect(h.acks).toContainEqual(expect.objectContaining({messageId:'other-1',state:'failed'}));
       expect(h.created()).toBe(0);

@@ -701,6 +701,8 @@ class ChatGPTPage:
                 data = self.t._json(raw) if isinstance(raw, str) else raw
                 break
             except Exception as exc:
+                if getattr(exc, "kind", None):
+                    raise
                 if not self.exists():
                     reason = re.sub(r"https?://\S+", "<url>", " ".join(str(exc).split()))[:160]
                     raise ChatLost("tab_closed", f"the ChatGPT tab is gone ({type(exc).__name__}: {reason})") from None

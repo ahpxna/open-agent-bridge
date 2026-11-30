@@ -72,7 +72,7 @@ describe('chatsToWake', () => {
     expect(afterClaude.next.t1).not.toBe(base.next.t1);
   });
 
-  it('extracts chat id from Gemini: line first, falling back to From: line', () => {
+  it('uses the explicit Gemini chair before a worker chat in the Gemini header', () => {
     const base = chatsToWake(undefined, doc([taskBlock({id: 'seed'})]));
 
     const text = doc([
@@ -97,7 +97,7 @@ describe('chatsToWake', () => {
 
     const res = chatsToWake(base.next, text);
     expect(res.chats).toEqual([
-      {chat: CHAT_A, task: 'prefer-gemini-line'},
+      {chat: CHAT_B, task: 'prefer-gemini-line'},
       {chat: CHAT_B, task: 'fallback-from-line'},
     ]);
     expect(Object.keys(res.next)).toEqual([
@@ -136,5 +136,17 @@ describe('chatsToWake', () => {
 
     const res = chatsToWake(base.next, text);
     expect(res.chats).toEqual([]);
+  });
+
+  it('routes ChatGPT @chair to the explicit Gemini chair while boss tags bypass Gemini', () => {
+    const from = `From: user → Gemini task chat "AgentBridge" (acting chair, c_${CHAT_A}; Claude resting)`;
+    const base = chatsToWake(undefined, doc([taskBlock({id:'g', from, log:[]})]));
+    const answered = doc([taskBlock({id:'g', from, log:['- [11-30 12:00] ChatGPT (peer): @chair answer']})]);
+    expect(chatsToWake(base.next, answered, () => true).chats).toEqual([{chat:CHAT_A,task:'g'}]);
+    const tagged = doc([taskBlock({id:'g', from, log:['- [11-30 12:01] Gemini: @Codex review']})]);
+    expect(chatsToWake(base.next, tagged, () => true).chats).toEqual([]);
+    const claude = doc([taskBlock({id:'c', gemini:`Gemini: c_${CHAT_A}`, log:[]})]);
+    const cb = chatsToWake(undefined, claude);
+    expect(chatsToWake(cb.next, claude.replace('### Log', '### Log\n- [11-30 12:02] ChatGPT: @chair answer')).chats).toEqual([]);
   });
 });

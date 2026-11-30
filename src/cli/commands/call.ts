@@ -6,7 +6,7 @@ import {waitChatGPT, type ChatGPTPoll} from '../../client/chatgpt-ask.js';
 import {appendLog} from '../../gemini-web/meeting-file.js';
 import {CALL_TARGETS, cliCaller, dispatchBatchCall, dispatchCall, type BatchCallItem} from '../../gemini-web/company-call.js';
 import {companyRuntime} from '../../gemini-web/company-roster.js';
-import {requestGeminiWake} from '../../gemini-web/gemini-web-wake.js';
+import {requestTaskChairWake} from '../../gemini-web/gemini-web-wake.js';
 
 interface BatchManifest {
   batchId: string;
@@ -76,10 +76,11 @@ export function registerCallCommand(program: Command): void {
           m.meetingFile,
           m.task,
           'ChatGPT (batch)',
-          `@chair batch done (${ok}/${m.items.length} ok, ${failed} failed, ${pending} pending; full summary: ${summaryPath})`,
+          `@chair batch done (${ok}/${m.items.length} ok, ${failed} failed, ${pending} pending; full summary: ${summaryPath})` +
+            [...new Set([...results.values()].flatMap(r => r.state === 'failed' ? [r.error] : []))].map(e => `; ${e}`).join(''),
         );
         try {
-          requestGeminiWake(companyRuntime(), dirname(m.meetingFile), m.task);
+          requestTaskChairWake(companyRuntime(), m.meetingFile, m.task);
         } catch { /* best-effort immediate wake */ }
       } catch (err) {
         console.error('oab call batch-wait: ' + (err instanceof Error ? err.message : String(err)));

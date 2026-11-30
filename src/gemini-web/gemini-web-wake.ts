@@ -1,7 +1,7 @@
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
-import {basename, dirname, join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {type Locator, type Page} from 'playwright-core';
 import {GeminiBrowser, profileInUse} from './gemini-browser.js';
 import {writeEvent} from '../shared/events.js';
@@ -17,13 +17,12 @@ const OPEN_STATUS_RE = /^(open|doing)\b/i;
 const COOLDOWN_MS = 60_000;
 const DEBOUNCE_MS = 20_000;
 const QUOTA_COOLDOWN_MS = 15 * 60_000;
-const ERROR_COOLDOWN_MS = 5 * 60_000;
 const NAV_TIMEOUT_MS = 30_000;
 const READY_TIMEOUT_MS = 20_000;
 const TOTAL_TIMEOUT_MS = 60_000;
 const POST_SEND_WAIT_MS = 10_000;
 const HISTORY_TIMEOUT_MS = 12_000;
-const QUOTA_RE = /(?:usage|rate)\s+limit|limit\s+reached|reached\s+your\s+limit|available\s+again|try\s+again\s+(?:later|at|in)|hết\s+lượt/i;
+const QUOTA_RE = /(?:usage|rate)\s+limit|limit\s+reached|reached\s+your\s+limit|available\s+again|try\s+again\s+(?:later|at|in)|hết\s+lượt|đã\s+đạt\s+đến\s+hạn\s+mức/i;
 
 export type WakeSendResult =
   | 'sent'
@@ -35,10 +34,10 @@ export type WakeSendResult =
   | 'no_send_box'
   | 'error';
 
-type PauseReason = Extract<WakeSendResult, 'logged_out' | 'captcha'>;
+type PauseReason = Extract<WakeSendResult, 'logged_out' | 'captcha' | 'chat_not_found' | 'no_send_box' | 'error'>;
 
 function isPauseReason(reason: WakeSendResult | undefined): reason is PauseReason {
-  return reason === 'logged_out' || reason === 'captcha';
+  return reason === 'logged_out' || reason === 'captcha' || reason === 'chat_not_found' || reason === 'no_send_box' || reason === 'error';
 }
 
 export interface ChatToWake {
@@ -86,14 +85,17 @@ export function chatsToWake(
 
   for (const task of parseMeetingFile(text)) {
     const log = task.log === undefined ? [] : lines.slice(task.log + 1, task.end).filter(l => /^\s*-\s*\[/.test(l));
-    const others = nonGeminiContent(log.filter(line => !routed(line)).join('\n')).split('\n').filter(Boolean);
+    const others = log.filter(line => {
+      if (/^\s*-\s*\[[^\]]*\]\s*ChatGPT(?:\s*\([^)]*\))?:/i.test(line)) return !!task.geminiChair && /@chair\b/i.test(line);
+      return !routed(line) && !!nonGeminiContent(line).trim();
+    });
     const hash = createHash('sha256').update(others.join('\n'), 'utf8').digest('hex');
     next[task.id] = hash;
 
     if (!prev || !OPEN_STATUS_RE.test(task.status)) continue;
     const isNew = !Object.hasOwn(prev, task.id);
     if (isNew ? log.length > 0 && others.length === 0 : prev[task.id] === hash) continue;
-    const chat = extractChatId(lines, task.start, task.end) ?? fallbackChat;
+    const chat = task.geminiSession ?? extractChatId(lines, task.start, task.end) ?? fallbackChat;
     if (chat) chats.push({chat, task: task.id});
   }
   return {next, chats};
@@ -104,6 +106,7 @@ interface DueEntry {
   task: string;
   file: string;
   retried?: true;
+  taskWake?: true;
 }
 
 /** Set by a failed send: nothing is sent until the user logs in again (login Chrome opened, then quit). */
@@ -119,6 +122,7 @@ interface WakeState {
   files: Record<string, Record<string, string>>;
   due: Record<string, DueEntry>;
   sentAt: Record<string, number>;
+  quotaUntil?: Record<string, number>;
   projectChats?: Record<string, string>;
   paused?: Paused;
 }
@@ -182,7 +186,8 @@ async function isCaptcha(page: Page): Promise<boolean> {
 
 async function isQuotaLimited(page: Page): Promise<boolean> {
   try {
-    const text = await page.evaluate(() => (document.body?.innerText || '').slice(-3000));
+    // Read the composer notice, not quoted limit text in a previous reply.
+    const text = await page.locator('.input-area-container').innerText({timeout: 1_000});
     return QUOTA_RE.test(text);
   } catch {
     return false;
@@ -261,13 +266,18 @@ async function sendOnce(chat: string, browser: GeminiBrowser): Promise<WakeSendR
       for (const end = Date.now() + HISTORY_TIMEOUT_MS; Date.now() < end && (await queries.count()) === 0;) await page.waitForTimeout(400);
       // An id that is not a real web chat opens an empty new chat: typing there would start a new conversation.
       if ((await queries.count()) === 0 || new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
+      if (await isQuotaLimited(page)) return 'quota';
       if (await isVisible(page.locator('button[aria-label*="Stop"]'))) return 'busy';
       if (!box) box = await findSendBox(page);
       if (!box) return 'no_send_box';
+      // Resume only a bridge wake left unsent by the previous version. Preserve other drafts.
+      const draft = (await box.innerText()).trim();
+      if (draft && draft !== 'wake up' && draft !== '@AgentBridge wake up') return 'busy';
 
       const before = await queries.count();
       await box.click();
-      await page.keyboard.type('@AgentBridge ');
+      if (draft === '@AgentBridge wake up') await box.fill('wake up');
+      else if (!draft) await page.keyboard.type('wake up');
       await page.waitForTimeout(300);
       await page.keyboard.press('Enter');
       const sendStart = Date.now();
@@ -292,51 +302,18 @@ async function sendOnce(chat: string, browser: GeminiBrowser): Promise<WakeSendR
   }
 }
 
-/** Auto-discovers a project's real Gemini web chat ID from the sidebar by matching project folder name. */
-async function discoverChatByProject(projectName: string, browser: GeminiBrowser): Promise<string | undefined> {
-  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
-  const want = norm(projectName);
-  if (!want) return undefined;
-  try {
-    return await browser.withPage(TOTAL_TIMEOUT_MS, async (page): Promise<string | undefined> => {
-      await page.goto('https://gemini.google.com/app', {waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS});
-      await page.waitForTimeout(2_000);
-      const links = await page.evaluate(() => {
-        const out: Array<{id: string; title: string}> = [];
-        for (const a of document.querySelectorAll('a[href*="/app/"]')) {
-          const href = a.getAttribute('href') || '';
-          const m = /\/app\/([0-9a-f]{16})\b/i.exec(href);
-          if (!m) continue;
-          const title = (a.textContent || a.getAttribute('aria-label') || '').trim();
-          if (title) out.push({id: m[1]!, title});
-        }
-        return out;
-      });
-      const exact = links.find(l => norm(l.title) === want);
-      if (exact) return exact.id;
-      const prefix = links.find(l => norm(l.title).startsWith(want) || want.startsWith(norm(l.title)));
-      if (prefix) return prefix.id;
-      return links.find(l => norm(l.title).includes(want))?.id;
-    });
-  } catch {
-    return undefined;
-  }
-}
-
 /** Black-box wake enqueue API: any MCP tool, HTTP endpoint, boss, or employee can wake a project's Gemini chat
- * without knowing its web chat ID or URL (auto-discovers from projectChats, company.json, or sidebar). */
-function resolveProjectGeminiChat(stateDir: string, projectDir: string, cached?: string): string {
+ * using an explicitly registered project chat ID. */
+function resolveProjectGeminiChat(stateDir: string, projectDir: string, cached?: string): string | undefined {
   try {
-    const chair = new CompanyRouter(stateDir).resolveChair(projectDir);
-    if (chair.role === 'gemini' && chair.id) {
+    const chair = new CompanyRouter(stateDir).readState().projectChairs[projectDir];
+    if (chair?.role === 'gemini' && chair.id) {
       const m = CHAT_ID_RE.exec(chair.id);
       if (m) return m[1]!;
     }
   } catch { /* fallback below */ }
   const roster = readCompany(stateDir);
-  return cached
-    ?? companyBoss(roster, projectDir, 'gemini')?.replace(/^c_/, '')
-    ?? `auto:${projectDir}`;
+  return companyBoss(roster, projectDir, 'gemini')?.replace(/^c_/, '') ?? cached;
 }
 
 export function requestGeminiWake(
@@ -351,6 +328,7 @@ export function requestGeminiWake(
     cached = parsed.projectChats?.[projectDir];
   } catch { /* ignore */ }
   const chat = resolveProjectGeminiChat(stateDir, projectDir, cached);
+  if (!chat) throw Error('No Gemini chat ID configured for this project; provide the existing chat link');
   mkdirSync(stateDir, {recursive: true, mode: 0o700});
   appendFileSync(
     join(stateDir, 'gemini-wake-requests.jsonl'),
@@ -358,6 +336,19 @@ export function requestGeminiWake(
     {mode: 0o600},
   );
   return {chat, project: projectDir, file};
+}
+
+/** A reply belongs to its TASK's explicit chair, never a project-wide or latest-chat guess. */
+export function requestTaskChairWake(stateDir: string, file: string, id: string): void {
+  const read = readRegularMeetingFile(file);
+  if (!read) return;
+  const task = parseMeetingFile(read.text).find(t => t.id === id);
+  if (!task?.geminiChair || !OPEN_STATUS_RE.test(task.status)) return;
+  const chat = task.geminiSession ?? extractChatId(read.text.split('\n'), task.start, task.end);
+  if (!chat) return;
+  mkdirSync(stateDir, {recursive: true, mode: 0o700});
+  const hash = chatsToWake(undefined, read.text).next[id];
+  appendFileSync(join(stateDir, 'gemini-wake-requests.jsonl'), JSON.stringify({chat, file, task: id, hash, taskWake: true, at: Date.now()}) + '\n', {mode: 0o600});
 }
 
 export class GeminiWebWake {
@@ -379,6 +370,7 @@ export class GeminiWebWake {
         files: parsed.files ?? {},
         due: parsed.due ?? {},
         sentAt: parsed.sentAt ?? {},
+        quotaUntil: parsed.quotaUntil ?? {},
         projectChats: parsed.projectChats ?? {},
         ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused} : {}),
       };
@@ -391,19 +383,13 @@ export class GeminiWebWake {
     const next: WakeState = structuredClone(this.state);
     let dirty = false;
     const now = this.now();
-    const roster = readCompany(this.stateDir);
-
-    const router = new CompanyRouter(this.stateDir);
     for (const file of files) {
       const read = readRegularMeetingFile(file);
       if (!read) continue;
       const prev = next.files[file];
       const projectDir = dirname(file);
       const fallback = resolveProjectGeminiChat(this.stateDir, projectDir, next.projectChats?.[projectDir]);
-      const geminiIsChair = router.resolveChair(projectDir).role === 'gemini';
-      // When Gemini is the active chair for this project, never let stale/resting Claude routing swallow ChatGPT @chair replies.
-      const isRoutedElsewhere = geminiIsChair ? () => false : (line: string) => routed(file, line);
-      const {next: nextHashes, chats} = chatsToWake(prev, read.text, isRoutedElsewhere, fallback);
+      const {next: nextHashes, chats} = chatsToWake(prev, read.text, line => routed(file, line), fallback);
       if (JSON.stringify(prev) !== JSON.stringify(nextHashes)) {
         next.files[file] = nextHashes;
         dirty = true;
@@ -411,7 +397,7 @@ export class GeminiWebWake {
       for (const {chat, task} of chats) {
         const lastSent = next.sentAt[chat] ?? 0;
         // Debounce 20s so back-to-back writes in gemini.md coalesce into one wake (keep COOLDOWN_MS at 60s).
-        next.due[chat] = {at: Math.max(now + DEBOUNCE_MS, lastSent + COOLDOWN_MS), task, file};
+        next.due[chat] = {at: Math.max(now + DEBOUNCE_MS, lastSent + COOLDOWN_MS), task, file, taskWake: true};
         dirty = true;
       }
     }
@@ -450,10 +436,16 @@ export class GeminiWebWake {
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       try {
-        const req = JSON.parse(line) as {chat?: string; task?: string; file?: string};
+        const req = JSON.parse(line) as {chat?: string; task?: string; file?: string; hash?: string; taskWake?: true};
         if (!req.chat || !req.file) continue;
+        if (req.taskWake && req.task && req.hash) {
+          // A direct answer wake consumes the same snapshot as scan(), without hiding later edits.
+          const read = readRegularMeetingFile(req.file);
+          const hash = read && chatsToWake(undefined, read.text).next[req.task];
+          if (hash === req.hash) next.files[req.file] = {...next.files[req.file], [req.task]: hash};
+        }
         const lastSent = next.sentAt[req.chat] ?? 0;
-        next.due[req.chat] = {at: Math.max(now, lastSent + COOLDOWN_MS), task: req.task || 'api-wake', file: req.file};
+        next.due[req.chat] = {at: Math.max(now, lastSent + COOLDOWN_MS), task: req.task || 'api-wake', file: req.file, ...(req.taskWake ? {taskWake: true} : {})};
         dirty = true;
       } catch { /* skip malformed line */ }
     }
@@ -464,7 +456,7 @@ export class GeminiWebWake {
     this.ingestWakeRequests();
     const mode = (process.env.OAB_GEMINI_WAKE_MODE ?? 'web').trim().toLowerCase();
     if (mode === 'notify') {
-      // Default 'notify' mode: NEVER type "wake up" into gemini.google.com web browser!
+      // Optional desktop-only mode keeps Connected Folders on the local Gemini app.
       // Submitting from web pulls the Gemini Desktop Task chat onto Google's cloud Linux VM
       // and drops macOS Connected Folders. Fire a passive macOS notification instead.
       const entries = Object.entries(this.state.due);
@@ -498,36 +490,35 @@ export class GeminiWebWake {
     if (!this.resume()) return;
     const entries = Object.entries(this.state.due);
     for (const [chat, entry] of entries) {
-      if (entry.at > this.now()) continue;
+      if (Math.max(entry.at, this.state.quotaUntil?.[chat] ?? 0) > this.now()) continue;
+      if (entry.taskWake) {
+        const read = readRegularMeetingFile(entry.file);
+        const task = read && parseMeetingFile(read.text).find(t => t.id === entry.task);
+        const expected = task && (task.geminiSession ?? extractChatId(read!.text.split('\n'), task.start, task.end)
+          ?? resolveProjectGeminiChat(this.stateDir, dirname(entry.file)));
+        if (!task || !OPEN_STATUS_RE.test(task.status) || expected !== chat) {
+          const next = structuredClone(this.state);
+          delete next.due[chat];
+          this.commit(next);
+          continue;
+        }
+      }
       if (profileInUse(this.profileDir)) continue;
 
       const projectDir = dirname(entry.file);
-      let targetChat = chat;
+      const targetChat = chat;
       let result: WakeSendResult;
-      if (targetChat.startsWith('auto:')) {
-        const found = await discoverChatByProject(basename(projectDir), this.browser);
-        if (found) {
-          targetChat = found;
-          result = await sendOnce(targetChat, this.browser);
-        } else {
-          result = 'chat_not_found';
-        }
+      if (!/^[0-9a-f]{16}$/.test(targetChat)) {
+        result = 'chat_not_found';
       } else {
         result = await sendOnce(targetChat, this.browser);
-        if (result === 'chat_not_found') {
-          // Auto-heal wrong/folder ID by discovering the real web chat ID from sidebar by project name.
-          const found = await discoverChatByProject(basename(projectDir), this.browser);
-          if (found && found !== targetChat) {
-            targetChat = found;
-            result = await sendOnce(targetChat, this.browser);
-          }
-        }
       }
       const now = this.now();
       const next: WakeState = structuredClone(this.state);
       // A newer wake queued by scan() while this one was sending stays due.
       if (JSON.stringify(next.due[chat]) === JSON.stringify(entry)) delete next.due[chat];
       if (result === 'sent' && !targetChat.startsWith('auto:')) {
+        delete next.quotaUntil?.[chat];
         next.projectChats = {...(next.projectChats ?? {}), [projectDir]: targetChat};
         try { setCompanyBoss('gemini', 'c_' + targetChat, projectDir, this.stateDir); } catch { /* best-effort */ }
       }
@@ -537,14 +528,14 @@ export class GeminiWebWake {
         if (targetChat !== chat) next.sentAt[targetChat] = now;
       }
       if (result === 'busy' && !entry.retried && !next.due[chat]) {
-        next.due[chat] = {at: now + COOLDOWN_MS, task: entry.task, file: entry.file, retried: true};
+        next.due[chat] = {...entry, at: now + COOLDOWN_MS, retried: true};
       }
-      // Transient quota / disabled composer / error: back off and auto-retry instead of pausing forever.
-      const transient = result === 'quota' || result === 'no_send_box' || result === 'error';
+      // Quota can expire by itself; browser/send failures require the user's intervention.
+      const transient = result === 'quota';
       if (transient) {
-        const backoff = result === 'error' ? ERROR_COOLDOWN_MS : QUOTA_COOLDOWN_MS;
+        next.quotaUntil = {...next.quotaUntil, [chat]: now + QUOTA_COOLDOWN_MS};
         next.sentAt[chat] = now;
-        next.due[chat] = {at: now + backoff, task: entry.task, file: entry.file};
+        next.due[chat] = {...entry, at: now + QUOTA_COOLDOWN_MS};
       }
       const shouldPause = isPauseReason(result);
       if (isPauseReason(result)) next.paused = {reason: result, chat: targetChat, entry, at: now};
@@ -570,7 +561,7 @@ export class GeminiWebWake {
           message: `${entry.task} (${entry.file}) → ${chatLabel}${entry.retried ? ' (already retried)' : ' (re-queued 60s)'}`,
         });
       } else if (transient) {
-        const mins = Math.round((result === 'error' ? ERROR_COOLDOWN_MS : QUOTA_COOLDOWN_MS) / 60_000);
+        const mins = Math.round(QUOTA_COOLDOWN_MS / 60_000);
         writeEvent({
           component: 'gemini_web_wake',
           step: 'send',

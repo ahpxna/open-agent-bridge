@@ -87,7 +87,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
           autoWake: ok > 0,
           summaryDir: join(dirname(file), 'runtime', 'chatgpt-answers'),
           next: ok > 0
-            ? 'AUTO-WAKE ARMED: AgentBridge will automatically consolidate all replies into 1 summary file and wake this chat with "@AgentBridge " when done. Tell the user it is running automatically and NEVER ask the user to wait or message back.'
+            ? 'AUTO-WAKE ARMED: AgentBridge will consolidate replies into 1 summary file and wake the TASK chair when done. NEVER ask the user to poll or message back.'
             : 'Batch failed to queue; check ChatGPT peer status.',
         })}],
       };
@@ -145,8 +145,8 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
 
   server.registerTool('wake_gemini', {
     description:
-      'Black-box wake API for Gemini: wakes the project Gemini chat by sending "@AgentBridge " via web bridge. ' +
-      'Zero chat IDs or URLs needed (auto-discovers from project folder). Usable by Claude, Codex, Gemini, and employees.',
+      'Wake the explicitly registered project Gemini chat by sending "wake up" via the headless web bridge. ' +
+      'Requires an existing project chat registration. Usable by bosses and employees.',
     inputSchema: {
       project: z.string().min(1).max(1024).optional(),
       message: z.string().min(1).max(200).optional(),
@@ -158,7 +158,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       const ctx = await context(explicitFile && existsSync(explicitFile) ? explicitFile : undefined, undefined, extra._meta);
       const projectDir = explicitFile ? dirname(explicitFile) : ctx.project;
       const queued = requestGeminiWake(ctx.runtime ?? companyRuntime(), projectDir, message);
-      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'queued', ...queued, wakeMessage: '@AgentBridge '})}]};
+      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'queued', ...queued, wakeMessage: 'wake up'})}]};
     } catch (error) {
       return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};
     }

@@ -10,7 +10,7 @@ export const projectRoot=(p:string)=>canonicalize(p).replace(/\/\.claude\/worktr
 
 /** One `## TASK` block of a gemini.md meeting file (rules: "Meetings in gemini.md", argon-workflow skill).
  * `key` is the id, suffixed when a file repeats it; `gemini` holds a short hash of each Gemini Log line. */
-export interface MeetingTask {key:string; id:string; status:string; provider?:'claude'|'codex'; geminiChair?:boolean; chair?:string; session?:string; worktree?:string; gemini:string[];
+export interface MeetingTask {key:string; id:string; status:string; provider?:'claude'|'codex'; geminiChair?:boolean; geminiSession?:string; chair?:string; session?:string; worktree?:string; gemini:string[];
   /** Line span of the block ([start, end) over text.split('\n')), its `### Log` line, and the Gemini Log lines' text. */
   start:number; end:number; log?:number; geminiText:string[];}
 /** A Gemini Log line: `- [time] Gemini:` or, naming its chat, `- [time] Gemini (c_…):`. */
@@ -39,12 +39,12 @@ export function parseMeetingFile(text:string):MeetingTask[]{
     // The chair comes only from the block's own From line, above its first ### section.
     // `Claude chat "<title>" (session <id>)` is exact; a bare `From: Claude (worktree <path>, …)` also
     // names the provider, and then the chair is found by worktree or as the room's only such chat.
-    const from=inHeader&&!task.provider&&/^From:/i.test(line)&&/\b(Claude|Codex)\b(?:\s+chat\s+"([^"]+)")?/i.exec(line);
+    const from=inHeader&&!task.provider&&!task.geminiChair&&/^From:\s*(?:user\s*(?:→|->)\s*)?(Claude|Codex|Gemini)\b(?:\s+task)?(?:\s+chat\s+"([^"]+)")?/i.exec(line);
     if(from){
+      if(from[1].toLowerCase()==='gemini'){task.geminiChair=true;task.geminiSession=/\bc_([0-9a-f]{16})\b/i.exec(line)?.[1]?.toLowerCase();continue;}
       task.provider=from[1].toLowerCase() as 'claude'|'codex';task.chair=from[2];task.session=SESSION.exec(line)?.[1]?.toLowerCase();
       task.worktree=/\bworktree\s+(\/[^\s,;)]+)/i.exec(line)?.[1];continue;
     }
-    if(inHeader&&!task.provider&&/^From:/i.test(line)&&/\bGemini\b/i.test(line)){task.geminiChair=true;continue;}
     if(inLog&&GEMINI_LOG_LINE.test(line)){task.gemini.push(lineHash(line));task.geminiText.push(line.trim());}
   }
   return tasks;
@@ -201,10 +201,8 @@ export class MeetingWatch {
       const read=readMeetingFile(file);
       if(!read||read.sig!==sig)continue;
       const tasks=parseMeetingFile(read.text);
-      // A TASK whose From line names no Claude/Codex chair (e.g. one Gemini opened) goes to the room's
-      // latest chair: the last open TASK with a session, else the last TASK with one.
-      const withSession=tasks.filter(t=>t.provider&&t.session);
-      const latest=[...withSession].reverse().find(t=>/^(open|doing)\b/i.test(t.status))??withSession.at(-1);
+      // Revalidate persisted events too: a changed From line cannot retain the old chair.
+      next.pending=next.pending.filter(w=>w.file!==file||tasks.some(t=>t.key===w.key&&t.provider===w.provider&&t.session===w.session&&t.chair===w.chair&&t.worktree===w.worktree&&!w.inferredFrom));
       const nextUndelivered:Record<string,string[]>={};
       if(before){
         const prevStatuses=before.statuses??{},prevUndelivered=before.undelivered??{};
@@ -217,8 +215,7 @@ export class MeetingWatch {
           const tagged=carried.some(line=>WAKE_TAG.test(line));
           if(!tagged&&!statusTerminal){nextUndelivered[t.key]=carried;continue;}
           // Never fall back to an older Claude/Codex chair when the TASK's From line explicitly names Gemini as chair.
-          const chair=t.provider?t:(t.geminiChair?undefined:latest),inferred=!t.provider&&!t.geminiChair&&!!latest;
-          if(chair?.provider)next.pending.push({event:randomUUID(),file,key:t.key,id:t.id,status:t.status,provider:chair.provider,chair:chair.chair,session:chair.session,worktree:chair.worktree,fresh:carried.length,lines:carried,since:now,...(inferred?{inferredFrom:chair.id}:{})});
+          if(t.provider)next.pending.push({event:randomUUID(),file,key:t.key,id:t.id,status:t.status,provider:t.provider,chair:t.chair,session:t.session,worktree:t.worktree,fresh:carried.length,lines:carried,since:now});
         }
       }
       next.files[file]={sig,tasks:Object.fromEntries(tasks.map(t=>[t.key,t.gemini])),statuses:Object.fromEntries(tasks.map(t=>[t.key,t.status])),undelivered:nextUndelivered};
@@ -227,6 +224,11 @@ export class MeetingWatch {
     if(dirty)this.commit(next);
   }
   pending():MeetingWake[]{return [...this.state.pending];}
+  /** Delivery checks current authority even when a persisted file signature is unchanged. */
+  current(w:MeetingWake):boolean{
+    const read=readMeetingFile(w.file);if(!read)return false;
+    return !w.inferredFrom&&parseMeetingFile(read.text).some(t=>t.key===w.key&&t.provider===w.provider&&t.session===w.session&&t.chair===w.chair&&t.worktree===w.worktree);
+  }
   /** Removes a wake once delivered (or given up on). */
   done(w:MeetingWake):void{this.commit({...this.state,pending:this.state.pending.filter(p=>p.event!==w.event)});}
   expired(w:MeetingWake):boolean{return this.now()-w.since>=86_400_000;}

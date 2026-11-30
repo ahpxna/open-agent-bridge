@@ -2,13 +2,23 @@ import {DatabaseSync} from 'node:sqlite';
 import {createHash, randomUUID} from 'node:crypto';
 import {chmodSync, mkdirSync} from 'node:fs';
 import {dirname, join} from 'node:path';
-import {parseMeetingFile} from './meeting-watch.js';
+import {meetingRoom, parseMeetingFile, projectRoot} from './meeting-watch.js';
 import {readRegularMeetingFile} from './meeting-file.js';
 import {bossTags, companyBoss, readCompany, type BossRole} from './company-roster.js';
+import type {AgentRegistration} from '../types/messages.js';
 
 export interface BellEvent {
   event: string; role: BossRole | 'tracker'; target?: string; file?: string;
   task?: string; line: string; identity: string; since: number;
+}
+/** An explicit session is authoritative, including when offline. Otherwise require one chat in the room. */
+export function bellTarget(event: BellEvent, clients: AgentRegistration[]): AgentRegistration | undefined {
+  const pool = clients.filter(a => a.entryType === 'client' && (a.identity ?? 'global') === event.identity &&
+    a.sessionContext?.provider === event.role && a.agentId !== 'codex-progress-tracker');
+  if (event.target) return pool.find(a => a.sessionContext!.sessionId.toLowerCase() === event.target!.toLowerCase());
+  const local = pool.filter(a => !!event.file && !!a.projectPath && meetingRoom(a.projectPath) === projectRoot(event.file));
+  const sessions = new Map(local.map(a => [a.sessionContext!.sessionId, a]));
+  return sessions.size === 1 ? [...sessions.values()][0] : undefined;
 }
 /** A separate durable outbox for explicit roster calls. A first scan is a baseline;
  * the call path establishes it before appending, including for a newly created desk. */

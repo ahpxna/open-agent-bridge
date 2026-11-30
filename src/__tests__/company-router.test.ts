@@ -49,6 +49,7 @@ describe('CompanyRouter black-box routing', () => {
   it('switches chair in one call, respects resting bosses, and writes centralized debug logs', () => {
     dir = mkdtempSync(join(tmpdir(), 'company-router-'));
     const router = new CompanyRouter(dir, () => 10_000);
+    expect(() => router.setChair('codex', '', '/Users/phanan/AgentBridge')).toThrow('explicit chat ID');
     router.setChair('claude', 'sess-claude-1', '/Users/phanan/AgentBridge');
     expect(router.resolveChair('/Users/phanan/AgentBridge')).toEqual({role: 'claude', id: 'sess-claude-1'});
 

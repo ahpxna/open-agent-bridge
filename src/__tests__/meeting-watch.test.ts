@@ -40,6 +40,9 @@ describe('gemini.md meeting watch', () => {
     expect(wake).toMatchObject({id:'20261125-0251-wake',status:'open',provider:'claude',chair:'AgentBridge',session:SESSION});
     expect(wake.gemini).toHaveLength(1);
     expect(other).toMatchObject({provider:'codex',chair:'Optimixer',session:undefined});
+    const geminiChair=parseMeetingFile('## TASK g · status: open\nFrom: user → Gemini task chat "AgentBridge" (acting chair, c_d49651caadc65d24; Claude 561cdda1 resting)\n### Log')[0];
+    expect(geminiChair).toMatchObject({geminiChair:true,geminiSession:'d49651caadc65d24'});
+    expect(geminiChair.provider).toBeUndefined();
     expect(parseMeetingFile(`## TASK t · status: open\n### Log\nFrom: user → Claude chat "X" (chair, session ${SESSION})`)[0].provider).toBeUndefined();
     const room=(p:string)=>p.startsWith('/x/')?'/x/gemini.md':undefined;
     const clients=[client('a',SESSION),client('b','11111111-1111-1111-1111-111111111111')];
@@ -76,10 +79,10 @@ describe('gemini.md meeting watch', () => {
     expect(w).toMatchObject({key:'20261125-0251-wake',session:SESSION,fresh:2,lines:['- [11-25 02:59] Gemini: đang kiểm tra','- [11-25 03:00] Gemini: đã đọc file @Claude']});
     watch.done(w);
     expect(new MeetingWatch(state,30_000,120_000,()=>now).pending()).toEqual([]);
-    // A TASK Gemini opened names no chair: its wake goes to the latest open TASK's chair, marked inferred.
+    // Gemini's own TASK never inherits the Claude chair of an unrelated TASK.
     writeFileSync(path,file(['- [11-25 02:59] Gemini: đang kiểm tra','- [11-25 03:00] Gemini: đã đọc file @Claude'])+'\n## TASK g-own · status: open\nFrom: user → Gemini chat (c_457f612352b3f7de)\n### Log\n- [11-25 04:00] Gemini: mở việc mới @Claude');
     now+=60_000;utimesSync(path,new Date(now),new Date(now-60_000));watch.scan([path]);
-    expect(watch.pending()).toMatchObject([{id:'g-own',provider:'claude',session:SESSION,inferredFrom:'20261125-0251-wake'}]);
+    expect(watch.pending()).toEqual([]);
     // Branch hint rate-limit persists in the same state file (once per 24 h per chat).
     expect(watch.branchHintDue(SESSION)).toBe(true);
     watch.markBranchHint(SESSION);
