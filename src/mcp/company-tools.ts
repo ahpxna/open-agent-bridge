@@ -54,7 +54,11 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
           count: items.length,
           ok,
           failed,
+          autoWake: ok > 0,
           summaryDir: join(dirname(file), 'runtime', 'chatgpt-answers'),
+          next: ok > 0
+            ? 'AUTO-WAKE ARMED: AgentBridge will automatically consolidate all replies into 1 summary file and wake this chat with "@AgentBridge " when done. Tell the user it is running automatically and NEVER ask the user to wait or message back.'
+            : 'Batch failed to queue; check ChatGPT peer status.',
         })}],
       };
     }

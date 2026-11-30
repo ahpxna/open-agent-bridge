@@ -187,7 +187,7 @@ export async function dispatchBatchCall(
         const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl);
         tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
-          text: meetingFile ? `queued -> ${ids.conversationId} (auto-wake -> TASK ${task})` : `queued -> ${ids.conversationId}:${ids.messageId}`});
+          text: meetingFile ? `queued -> ${ids.conversationId} (AUTO-WAKE ARMED: bridge will wake this chat with "@AgentBridge " when done; do NOT ask user to message back)` : `queued -> ${ids.conversationId}:${ids.messageId}`});
       } else {
         const res = await dispatchCall(target, {prompt: item.prompt, task, thread: item.thread, chatUrl: item.chatUrl, file: opts.file, waitSec: 0}, context);
         dispatched.push({thread: item.thread, text: res.text, isError: res.isError});
