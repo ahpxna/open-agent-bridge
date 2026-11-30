@@ -27,6 +27,8 @@ MAX_THREAD_TURNS = 40
 BIND_URL_WAIT_SECONDS = 600
 SIDEBAR_SCAN_LIMIT = 5
 SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "3.0")))
+CLOSE_TAB_AFTER_SEND = os.getenv("OAB_CHATGPT_CLOSE_TAB_AFTER_SEND", "1").strip().lower() not in {"0", "false", "no", "off"}
+REOPEN_POLL_SECONDS = max(5.0, float(os.getenv("OAB_CHATGPT_REOPEN_POLL_SECONDS", "20.0")))
 AUTH_FAILURES = frozenset({"login_required", "challenge"})
 
 SIDEBAR_LINKS_FN = r"""() => {
@@ -391,9 +393,9 @@ def retire_chat(db, conv):
         db.execute("INSERT INTO retired_chats SELECT url,id FROM conversations WHERE id=?", (conv,))
         db.execute("DELETE FROM conversations WHERE id=?", (conv,))
 
-def execute_turn(db, transport, request, dispatch_lock=None):
+def execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=False):
     try:
-        return _execute_turn(db, transport, request, dispatch_lock=dispatch_lock)
+        return _execute_turn(db, transport, request, dispatch_lock=dispatch_lock, close_after_bind=close_after_bind)
     except Exception as exc:
         conv, mid = request.get("conversationId"), request.get("messageId")
         if getattr(exc, "kind", None) == "conversation_full" and isinstance(conv, str) and conv.startswith("gpt-"):
@@ -422,7 +424,7 @@ def inspect_turn(db, request):
         raise Blocked("prior_turn_unresolved")
     return row
 
-def _execute_turn(db, transport, request, dispatch_lock=None):
+def _execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=False):
     validate_request(request)
     tool_name, prompt_body = parse_tool_request(request)
     mid, conv = request["messageId"], request["conversationId"]
@@ -434,6 +436,8 @@ def _execute_turn(db, transport, request, dispatch_lock=None):
             return {"ok": True, "reply": row["reply"], "url": row["url"]}
         if row["status"] == "abandoned":
             raise Blocked("turn_abandoned")
+        if close_after_bind and row["url"]:
+            return {"_bound_url": row["url"], "_marker": marker, "_assistants_before": None}
         transport.navigate(TARGET, row["url"])
         page = driver.ChatGPTPage(transport, TARGET)
         state = page.wait_loaded()
@@ -538,6 +542,8 @@ def _execute_turn(db, transport, request, dispatch_lock=None):
                 and state.get("userCount", 0) > before.get("userCount", 0)):
             bind_url(db, conv, mid, url)
             transport.expected = url
+            if close_after_bind:
+                return {"_bound_url": url, "_marker": marker, "_assistants_before": before.get("assistantCount", 0)}
             reply, end_url = wait_for_answer(page, marker, before.get("assistantCount", 0))
             if end_url != url:
                 raise Blocked("conversation_mismatch")
@@ -547,6 +553,8 @@ def _execute_turn(db, transport, request, dispatch_lock=None):
     if found_url and found_page:
         bind_url(db, conv, mid, found_url)
         transport.expected = found_url
+        if close_after_bind:
+            return {"_bound_url": found_url, "_marker": marker, "_assistants_before": before.get("assistantCount", 0)}
         reply, end_url = wait_for_answer(found_page, marker, before.get("assistantCount", 0))
         if end_url != found_url:
             raise Blocked("conversation_mismatch")
@@ -783,6 +791,41 @@ def ask_page(pw, port, creation_lock, pause):
                 browser.close()
 
 
+def poll_bound_reply(db, pw, port, creation_lock, pause, mid, url, marker, assistants_before=None):
+    """Low-RAM collector: tab stays CLOSED between checks; briefly reopens /c/<uuid> every REOPEN_POLL_SECONDS."""
+    no_start = time.monotonic() + driver.NO_START_SECONDS
+    while True:
+        pause.check()
+        time.sleep(REOPEN_POLL_SECONDS)
+        pause.check()
+        with ask_page(pw, port, creation_lock, pause) as poll_page:
+            poll_transport = HeadlessTransport(poll_page, pause)
+            poll_transport.navigate(TARGET, url)
+            chat = driver.ChatGPTPage(poll_transport, TARGET)
+            state = chat.wait_loaded()
+            chat.check_blockers(state)
+            if not marker_matches(state, marker):
+                raise Blocked("turn_marker_mismatch")
+            if state.get("error"):
+                raise Blocked("chat_reply_error")
+            if state.get("continueButton"):
+                raise Blocked("continuation_required")
+            cur_url = safe_chat_url(state.get("url", ""))
+            if cur_url != url:
+                raise Blocked("conversation_mismatch")
+            text = str(state.get("lastText") or "")
+            newer = assistants_before is None or state.get("assistantCount", 0) > assistants_before
+            if newer and text.strip() and state.get("lastRole") == "assistant" and not state.get("streaming"):
+                time.sleep(driver.STABLE_SECONDS)
+                state2 = chat.state()
+                chat.check_blockers(state2)
+                text2 = str(state2.get("lastText") or "")
+                if not state2.get("streaming") and text2 == text:
+                    return finish(db, mid, text2, url)
+            elif not state.get("streaming") and time.monotonic() > no_start:
+                raise Blocked("no_verified_reply")
+
+
 def service_turn(root, port, creation_lock, pause, request, dispatch_lock=None):
     with contextlib.closing(open_db(root, init_schema=False)) as db:
         try:
@@ -794,8 +837,20 @@ def service_turn(root, port, creation_lock, pause, request, dispatch_lock=None):
             from playwright.sync_api import sync_playwright
             # Playwright's sync API is thread-affine: each ask has its own
             # connection and SQLite handle, but shares the browser and profile.
-            with sync_playwright() as pw, ask_page(pw, port, creation_lock, pause) as page:
-                return execute_turn(db, HeadlessTransport(page, pause), request, dispatch_lock=dispatch_lock)
+            with sync_playwright() as pw:
+                with ask_page(pw, port, creation_lock, pause) as page:
+                    result = execute_turn(
+                        db, HeadlessTransport(page, pause), request,
+                        dispatch_lock=dispatch_lock, close_after_bind=CLOSE_TAB_AFTER_SEND,
+                    )
+                # Tab is now closed immediately after binding /c/<uuid>; reopen periodically to collect.
+                if isinstance(result, dict) and "_bound_url" in result:
+                    return poll_bound_reply(
+                        db, pw, port, creation_lock, pause,
+                        request["messageId"], result["_bound_url"], result["_marker"],
+                        result.get("_assistants_before"),
+                    )
+                return result
         except Exception as exc:
             kind = getattr(exc, "kind", "worker_error")
             if kind in AUTH_FAILURES:
