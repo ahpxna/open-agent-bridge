@@ -33,14 +33,14 @@ function bossCall(role: BossRole, input: CallInput, context: CallContext): CallR
   const runtime = context.runtime ?? companyRuntime(), task = input.task ?? COMPANY_DESK;
   const file = callMeeting(input, context, !input.task);
   const roster = readCompany(runtime);
-  // Explicit --task is backward compatible with meetings that predate the roster.
-  if (!input.task && !companyBoss(roster, dirname(file), role)) throw Error('No company ' + role + ' configured; use oab company set');
+  // Only Gemini web wake needs an explicit c_... chat ID; Codex/Claude are auto-discovered by relay.
+  if (!input.task && role === 'gemini' && !companyBoss(roster, dirname(file), role)) throw Error('No company ' + role + ' configured; use oab company set');
   if (!input.task && !existsSync(file)) {
     try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
     catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
   }
   const tag = '@' + role[0].toUpperCase() + role.slice(1);
-  if (input.task && !companyBoss(roster, dirname(file), role)) {
+  if (input.task && role === 'gemini' && !companyBoss(roster, dirname(file), role)) {
     appendLog(file, task, context.author, tag + ' ' + input.prompt);
     return {text: 'logged'};
   }

@@ -48,9 +48,10 @@ export class CompanyBell {
             const count = snapshot[key] = (snapshot[key] ?? 0) + 1;
             if (!before || count <= (before[key] ?? 0)) continue;
             const target = companyBoss(roster, project, role);
-            if (!target) continue; // Existing unconfigured TASKs retain their legacy wake behavior.
             const author = /^\s*-\s*\[[^\]]+\]\s*(Claude|Codex|Gemini)(?:\s*\([^)]*\))?:/i.exec(line)?.[1];
             if (author?.toLowerCase() === role) continue;
+            // For codex/claude, still enqueue even without manual company.json setup so relay auto-discovers by project.
+            if (!target && role === 'gemini') continue;
             this.enqueue({event: randomUUID(), role, target, file, task: task.id, line: line.trim(), identity, since: Date.now()});
           }
         }
