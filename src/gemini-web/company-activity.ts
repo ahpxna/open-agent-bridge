@@ -279,8 +279,9 @@ export function collectLiveOfficeState(opts: {
         const m = LOG_LINE_RE.exec(line.trim());
         if (m) matched.push({ts: m[1]!, who: m[2]!.trim(), body: m[3]!.trim()});
       }
-      // Only take recent lines from the top/active tasks
-      for (const item of matched.slice(0, 10)) {
+      // Sort by actual MM-DD HH:MM timestamp newest-first so old lines never overshadow fresh handoffs
+      matched.sort((a, b) => b.ts.localeCompare(a.ts));
+      for (const item of matched.slice(0, 12)) {
         const from = classifyActor(item.who, pKey);
         const inlineId = extractInlineChatId(item.who);
         const {to, kind} = classifyRecipient(from, item.body, currentChair, pKey);
@@ -405,6 +406,8 @@ export function collectLiveOfficeState(opts: {
     }
   }
 
+  // Global sort newest timestamp first across all projects
+  events.sort((a, b) => b.ts.localeCompare(a.ts));
   return {
     liveAgents: [...agents.values()],
     liveActivity: events.slice(0, opts.limit ?? 30),
