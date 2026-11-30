@@ -70,6 +70,10 @@
         :live-agents="data?.liveAgents ?? []"
         :live-activity="data?.liveActivity ?? []"
         :active-projects="data?.activeProjects ?? []"
+        :chat-sending="chatSending"
+        :chat-feedback="chatFeedback"
+        @set-chair="onOfficeSetChair"
+        @chat-agent="onOfficeChatAgent"
       />
     </section>
 
@@ -272,6 +276,8 @@ const notice = ref("");
 const data = ref<any>(null);
 const preview = ref<any>(null);
 const escalateText = ref("");
+const chatSending = ref(false);
+const chatFeedback = ref("");
 
 const form = reactive({
   project: "/Users/phanan/AgentBridge",
@@ -329,6 +335,48 @@ async function setChair(role: string) {
     error.value = e?.message ?? String(e);
   } finally {
     busy.value = false;
+  }
+}
+
+async function onOfficeSetChair(payload: { role: string; id: string; project: string }) {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    await control.request("/company/chair", {
+      action: "set",
+      role: payload.role,
+      id: payload.id && payload.id !== "—" ? payload.id : undefined,
+      project: payload.project || "all",
+    });
+    notice.value = `Đã đổi Chair sang ${payload.role.toUpperCase()} (${shortPath(payload.project || "all")}).`;
+    await load();
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function onOfficeChatAgent(payload: { provider: string; chatId: string; projectPath: string; prompt: string }) {
+  chatSending.value = true;
+  chatFeedback.value = "";
+  error.value = "";
+  try {
+    const res = await control.request("/company/chat-agent", payload);
+    if (res?.ok) {
+      chatFeedback.value = res.detail || `Đã gửi tới ${payload.provider.toUpperCase()} (${payload.chatId}).`;
+      notice.value = chatFeedback.value;
+      await load();
+    } else {
+      chatFeedback.value = `Lỗi: ${res?.error ?? "Không gửi được"}`;
+      error.value = res?.error ?? "Không gửi được tin nhắn riêng";
+    }
+  } catch (e: any) {
+    chatFeedback.value = `Lỗi: ${e?.message ?? String(e)}`;
+    error.value = e?.message ?? String(e);
+  } finally {
+    chatSending.value = false;
   }
 }
 

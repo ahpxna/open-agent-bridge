@@ -7,22 +7,24 @@
         <span v-for="p in props.activeProjects" :key="p" class="pa-proj-pill">{{ p }}</span>
       </div>
       <div class="pa-live-dot">
-        <i class="dot-pulse" /> Đồng bộ trực tiếp mỗi 5s (không mô phỏng giả)
+        <i class="dot-pulse" /> Kéo Sếp thả vào vùng 👑 CHAIR để đổi chủ trì · Bấm nhân vật để giữ Details &amp; Chat riêng
       </div>
     </div>
 
-    <div class="pa-stage" @mouseleave="hoveredChar = null">
+    <div class="pa-stage" @mouseleave="onStageLeave">
       <canvas
         ref="canvasRef"
         :width="COLS * TILE"
         :height="ROWS * TILE"
         class="pa-canvas"
-        @mousemove="onCanvasHover"
-        @click="onCanvasClick"
+        :class="{ 'pa-canvas--dragging': !!dragChar }"
+        @mousedown="onCanvasDown"
+        @mousemove="onCanvasMove"
+        @mouseup="onCanvasUp"
       />
-      <!-- Hover tooltip showing exact Chat ID & /<project> -->
+      <!-- Hover tooltip showing exact Chat ID & /<project> (hidden while dragging) -->
       <div
-        v-if="hoveredChar"
+        v-if="hoveredChar && !dragChar"
         class="pa-tooltip"
         :style="{ left: hoverPos.x + 'px', top: hoverPos.y + 'px' }"
       >
@@ -35,27 +37,57 @@
       </div>
     </div>
 
-    <!-- Real Agent Inspector (Click any agent to view & copy exact Chat ID) + Real Bridge Activity Feed -->
+    <!-- Sticky Agent Details + Direct Private Chat + Real Bridge Activity Feed -->
     <div class="pa-bottom">
-      <div class="pa-inspector">
+      <div class="pa-inspector" :class="{ 'pa-inspector--pinned': !!selectedChar }">
         <template v-if="selectedChar">
           <div class="pa-ins-head">
             <strong>{{ selectedChar.name }}</strong>
             <span class="pa-proj-pill">{{ selectedChar.projectName }}</span>
             <span class="pa-role">{{ selectedChar.roleLabel }}</span>
             <span class="pa-state">{{ stateLabel(selectedChar.state) }}</span>
+            <button
+              v-if="selectedChar.kind === 'boss' && selectedChar.roleLabel !== 'CHAIR'"
+              class="pa-btn-sm pa-btn-gold"
+              title="Đặt agent này làm Chair"
+              @click="emit('set-chair', { role: selectedChar.provider, id: selectedChar.chatId, project: selectedChar.projectPath })"
+            >
+              👑 Đặt làm Chair
+            </button>
+            <button class="pa-btn-close" title="Bỏ chọn" @click="selectedId = ''">×</button>
           </div>
           <div class="pa-chatid-row">
             <span>Chat ID:</span>
             <code class="pa-chatid-code">{{ selectedChar.chatId }}</code>
             <button class="pa-btn-sm" @click="copyChatId(selectedChar.chatId)">
-              {{ copiedId === selectedChar.chatId ? "Đã chép" : "Chép ID" }}
+              {{ copiedId === selectedChar.chatId ? "Đã chép!" : "Chép ID" }}
             </button>
           </div>
           <div class="pa-ins-meta">{{ selectedChar.currentTask }}</div>
+
+          <!-- Direct private chat box with ANY selected agent (Boss or Staff) -->
+          <div v-if="selectedChar.kind !== 'owner'" class="pa-chat-box">
+            <div class="pa-chat-row">
+              <input
+                v-model="chatPrompt"
+                class="pa-chat-input"
+                :placeholder="`Nhắn riêng tới ${selectedChar.name} (${selectedChar.projectName})…`"
+                :disabled="props.chatSending"
+                @keydown.enter.prevent="submitPrivateChat"
+              />
+              <button
+                class="pa-btn-sm pa-btn-send"
+                :disabled="props.chatSending || !chatPrompt.trim()"
+                @click="submitPrivateChat"
+              >
+                {{ props.chatSending ? "Đang gửi…" : "Gửi" }}
+              </button>
+            </div>
+            <div v-if="props.chatFeedback" class="pa-chat-feedback">{{ props.chatFeedback }}</div>
+          </div>
         </template>
         <div v-else class="pa-hint">
-          Di chuột hoặc bấm vào bất kỳ agent nào trên bản đồ (kể cả trên tên của nó) để xem <strong>Chat ID</strong> đang làm việc và dự án <code>/&lt;project&gt;</code>.
+          Bấm vào bất kỳ agent nào trên bản đồ để <strong>ghim khung Details</strong>, chép <strong>Chat ID</strong> và <strong>chat riêng</strong> với từng Sếp hoặc nhân viên. Kéo một Sếp thả vào vùng <strong>👑 CHAIR</strong> (góc trên bên trái) để đổi Chair.
         </div>
       </div>
 
@@ -107,11 +139,20 @@ const props = defineProps<{
   liveAgents: LiveOfficeAgent[];
   liveActivity: LiveOfficeEvent[];
   activeProjects: string[];
+  chatSending?: boolean;
+  chatFeedback?: string;
+}>();
+
+const emit = defineEmits<{
+  (e: "set-chair", payload: { role: string; id: string; project: string }): void;
+  (e: "chat-agent", payload: { provider: string; chatId: string; projectPath: string; prompt: string }): void;
 }>();
 
 const TILE = 24;
 const COLS = 38;
 const ROWS = 18;
+// Golden Chair drop zone around Owner / Chair throne (tiles c=1..7, r=1..5)
+const CHAIR_ZONE = { x1: 1 * TILE, y1: 1 * TILE, x2: 8 * TILE, y2: 6 * TILE };
 
 type CharState = "idle" | "walk" | "type" | "handoff" | "talk" | "rest";
 interface TilePt { c: number; r: number; }
@@ -141,10 +182,17 @@ const selectedId = ref<string>("");
 const hoveredChar = ref<OfficeChar | null>(null);
 const hoverPos = ref({ x: 0, y: 0 });
 const copiedId = ref("");
+const chatPrompt = ref("");
+
+// Drag-and-drop state for dragging a Boss onto the Chair throne zone
+const dragCandidate = ref<OfficeChar | null>(null);
+const dragChar = ref<OfficeChar | null>(null);
+const dragStart = ref({ x: 0, y: 0 });
+const dragPos = ref({ x: 0, y: 0 });
+const overChairZone = ref(false);
 
 const liveAgentCount = computed(() => chars.value.filter(c => c.kind !== "owner").length);
 const selectedChar = computed(() => chars.value.find(c => c.id === selectedId.value));
-const multiProject = computed(() => props.activeProjects.length > 1);
 
 const blocked: boolean[][] = Array.from({ length: ROWS }, () => Array(COLS).fill(false));
 const desks: Array<{ c: number; r: number; w: number; label?: string }> = [];
@@ -167,22 +215,18 @@ function buildOfficeMap() {
       blocked[r]![c] = r === 0 || r === ROWS - 1 || c === 0 || c === COLS - 1;
     }
   }
-  // Wall between Boss zone (rows 1..6) and Staff zone (rows 8..16) with 3 wide doorways
   for (let c = 1; c < COLS - 1; c++) {
     const isDoor = (c >= 4 && c <= 6) || (c >= 17 && c <= 20) || (c >= 30 && c <= 32);
     if (!isDoor) blocked[7]![c] = true;
   }
   desks.length = 0;
-  // Owner desk
   desks.push({ c: 3, r: 2, w: 3, label: "OWNER" });
   for (let dx = 0; dx < 3; dx++) blocked[2]![3 + dx] = true;
 
-  // Boss desks (10 distinct non-overlapping seats across 2 rows)
   for (const s of BOSS_SLOTS) {
     desks.push({ c: s.c - 1, r: s.r - 1, w: 3 });
     for (let dx = 0; dx < 3; dx++) blocked[s.r - 1]![s.c - 1 + dx] = true;
   }
-  // Staff desks (up to 14 real simultaneous staff/batch workers)
   for (const s of STAFF_SLOTS) {
     desks.push({ c: s.c, r: s.r - 1, w: 2 });
     blocked[s.r - 1]![s.c] = true;
@@ -204,8 +248,9 @@ function findPath(start: TilePt, goal: TilePt): TilePt[] {
   prev.set(key(sc, sr), null);
   const dirs = [{ c: 1, r: 0 }, { c: -1, r: 0 }, { c: 0, r: 1 }, { c: 0, r: -1 }];
   let found: TilePt | null = null;
-  while (q.length > 0) {
-    const cur = q.shift()!;
+  let head = 0;
+  while (head < q.length) {
+    const cur = q[head++]!;
     if (cur.c === gc && cur.r === gr) { found = cur; break; }
     for (const d of dirs) {
       const nc = cur.c + d.c, nr = cur.r + d.r;
@@ -295,6 +340,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     }
   }
   chars.value = next;
+  // Keep user's pinned selection sticky across 5s refreshes; only pick default if nothing is selected.
   if (!selectedId.value && next.length > 1) {
     selectedId.value = next[1]!.id;
   }
@@ -320,6 +366,10 @@ function animateRealEvent(ev: LiveOfficeEvent) {
   const start = { c: Math.round(from.x / TILE), r: Math.round(from.y / TILE) };
   const dest = nearestWalkableBeside({ c: Math.round(to.x / TILE), r: Math.round(to.y / TILE) });
   from.path = findPath(start, dest);
+  if (from.path.length === 0) {
+    from.bubble = { text: `${ev.projectName} → ${to.name}`, ttl: 100, tone: "handoff" };
+    return;
+  }
   from.state = ev.kind === "handoff" ? "handoff" : "walk";
   from.targetId = to.id;
   from.pendingMode = ev.kind;
@@ -345,19 +395,25 @@ function stateLabel(st: CharState): string {
   return map[st];
 }
 
-function hitTestChar(ev: MouseEvent): OfficeChar | null {
+function canvasCoords(ev: MouseEvent): { mx: number; my: number } | null {
   const canvas = canvasRef.value;
   if (!canvas) return null;
   const rect = canvas.getBoundingClientRect();
-  const mx = ((ev.clientX - rect.left) / rect.width) * canvas.width;
-  const my = ((ev.clientY - rect.top) / rect.height) * canvas.height;
+  return {
+    mx: ((ev.clientX - rect.left) / rect.width) * canvas.width,
+    my: ((ev.clientY - rect.top) / rect.height) * canvas.height,
+  };
+}
+
+function hitTestChar(ev: MouseEvent): OfficeChar | null {
+  const pt = canvasCoords(ev);
+  if (!pt) return null;
   let best: OfficeChar | null = null;
   let bestDist = 34;
   for (const c of chars.value) {
     const cx = c.x + TILE / 2;
-    // Hit both the character body and the name/project label above/below their head
     const cy = c.y + TILE / 2;
-    const d = Math.min(Math.hypot(mx - cx, my - cy), Math.hypot(mx - cx, my - (cy - 18)));
+    const d = Math.min(Math.hypot(pt.mx - cx, pt.my - cy), Math.hypot(pt.mx - cx, pt.my - (cy - 18)));
     if (d < bestDist) {
       bestDist = d;
       best = c;
@@ -366,7 +422,38 @@ function hitTestChar(ev: MouseEvent): OfficeChar | null {
   return best;
 }
 
-function onCanvasHover(ev: MouseEvent) {
+function isInChairZone(mx: number, my: number): boolean {
+  return mx >= CHAIR_ZONE.x1 && mx <= CHAIR_ZONE.x2 && my >= CHAIR_ZONE.y1 && my <= CHAIR_ZONE.y2;
+}
+
+function onCanvasDown(ev: MouseEvent) {
+  const pt = canvasCoords(ev);
+  const found = hitTestChar(ev);
+  if (!found || !pt) return;
+  // Always pin sticky details immediately on click
+  selectedId.value = found.id;
+  if (found.kind === "boss") {
+    dragCandidate.value = found;
+    dragStart.value = { x: pt.mx, y: pt.my };
+    dragPos.value = { x: pt.mx, y: pt.my };
+  }
+}
+
+function onCanvasMove(ev: MouseEvent) {
+  const pt = canvasCoords(ev);
+  if (!pt) return;
+  if (dragCandidate.value) {
+    const dist = Math.hypot(pt.mx - dragStart.value.x, pt.my - dragStart.value.y);
+    if (dist >= 6) {
+      dragChar.value = dragCandidate.value;
+      hoveredChar.value = null;
+    }
+    if (dragChar.value) {
+      dragPos.value = { x: pt.mx, y: pt.my };
+      overChairZone.value = isInChairZone(pt.mx, pt.my);
+      return;
+    }
+  }
   const found = hitTestChar(ev);
   hoveredChar.value = found;
   if (found && canvasRef.value) {
@@ -378,9 +465,37 @@ function onCanvasHover(ev: MouseEvent) {
   }
 }
 
-function onCanvasClick(ev: MouseEvent) {
-  const found = hitTestChar(ev);
-  if (found) selectedId.value = found.id;
+function onCanvasUp(ev: MouseEvent) {
+  const pt = canvasCoords(ev);
+  if (dragChar.value && pt && isInChairZone(pt.mx, pt.my)) {
+    const dropped = dragChar.value;
+    emit("set-chair", { role: dropped.provider, id: dropped.chatId, project: dropped.projectPath });
+    dropped.bubble = { text: "👑 Lên làm CHAIR!", ttl: 120, tone: "handoff" };
+  }
+  dragCandidate.value = null;
+  dragChar.value = null;
+  overChairZone.value = false;
+}
+
+function onStageLeave() {
+  hoveredChar.value = null;
+  dragCandidate.value = null;
+  dragChar.value = null;
+  overChairZone.value = false;
+}
+
+function submitPrivateChat() {
+  const target = selectedChar.value;
+  const prompt = chatPrompt.value.trim();
+  if (!target || target.kind === "owner" || !prompt) return;
+  emit("chat-agent", {
+    provider: target.provider,
+    chatId: target.chatId,
+    projectPath: target.projectPath,
+    prompt,
+  });
+  target.bubble = { text: "📩 Nhận tin từ Chủ!", ttl: 100, tone: "reply" };
+  chatPrompt.value = "";
 }
 
 async function copyChatId(id: string) {
@@ -459,16 +574,15 @@ function drawDesk(ctx: CanvasRenderingContext2D, d: { c: number; r: number; w: n
   ctx.fillRect(mx + 2, y + 3, 10, 6);
 }
 
-function drawCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar) {
-  const cx = Math.round(c.x + TILE / 2);
-  const cy = Math.round(c.y + TILE / 2);
-  const walking = c.path.length > 0;
-  const typing = c.state === "type";
+function drawCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideX?: number, overrideY?: number) {
+  const cx = Math.round((overrideX ?? c.x) + TILE / 2);
+  const cy = Math.round((overrideY ?? c.y) + TILE / 2);
+  const walking = c.path.length > 0 && overrideX === undefined;
+  const typing = c.state === "type" && overrideX === undefined;
   const step = walking ? Math.sin(c.animFrame * 0.35) * 2.5 : 0;
   const bob = typing ? Math.sin(c.animFrame * 0.4) * 0.9 : walking ? Math.abs(Math.sin(c.animFrame * 0.35)) * -1.8 : 0;
 
-  // Highlight ring on hover or select
-  if (c.id === selectedId.value || hoveredChar.value?.id === c.id) {
+  if (overrideX === undefined && (c.id === selectedId.value || hoveredChar.value?.id === c.id)) {
     ctx.strokeStyle = c.id === selectedId.value ? "#fbbf24" : "#38bdf8";
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -519,8 +633,7 @@ function drawCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar) {
     ctx.fillRect(cx + 6, py - 4, 6, 1);
   }
 
-  // Overhead label: Name + /<project> (when working across multiple projects or always clearly shown)
-  const label = c.kind === "owner" ? c.name : multiProject.value ? `${c.name} ${c.projectName}` : `${c.name} ${c.projectName}`;
+  const label = c.kind === "owner" ? c.name : `${c.name} ${c.projectName}`;
   ctx.font = "bold 8px monospace";
   const lw = Math.max(42, ctx.measureText(label.slice(0, 22)).width + 8);
   ctx.fillStyle = "rgba(15,23,42,0.85)";
@@ -578,9 +691,27 @@ function renderOffice() {
     }
   }
 
+  // Chair throne drop zone highlight (always subtle border, glows gold when dragging a Boss)
+  ctx.save();
+  ctx.fillStyle = dragChar.value
+    ? (overChairZone.value ? "rgba(251, 191, 36, 0.30)" : "rgba(251, 191, 36, 0.14)")
+    : "rgba(251, 191, 36, 0.05)";
+  ctx.strokeStyle = dragChar.value
+    ? (overChairZone.value ? "#fbbf24" : "rgba(251, 191, 36, 0.7)")
+    : "rgba(251, 191, 36, 0.28)";
+  ctx.lineWidth = dragChar.value ? 2.5 : 1;
+  ctx.setLineDash(dragChar.value ? [5, 3] : [3, 3]);
+  ctx.strokeRect(CHAIR_ZONE.x1, CHAIR_ZONE.y1, CHAIR_ZONE.x2 - CHAIR_ZONE.x1, CHAIR_ZONE.y2 - CHAIR_ZONE.y1);
+  ctx.fillRect(CHAIR_ZONE.x1, CHAIR_ZONE.y1, CHAIR_ZONE.x2 - CHAIR_ZONE.x1, CHAIR_ZONE.y2 - CHAIR_ZONE.y1);
+  ctx.restore();
+
+  ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
+  ctx.font = "bold 9px monospace";
+  ctx.fillText(dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR ZONE", CHAIR_ZONE.x1 + 6, CHAIR_ZONE.y2 - 6);
+
   ctx.fillStyle = "rgba(251, 191, 36, 0.75)";
   ctx.font = "bold 10px monospace";
-  ctx.fillText("BAN LANH DAO (OWNER / GEMINI / CODEX / CLAUDE)", 2 * TILE, TILE - 6);
+  ctx.fillText("BAN LANH DAO (OWNER / GEMINI / CODEX / CLAUDE)", 9 * TILE, TILE - 6);
   ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
   ctx.fillText("NHAN VIEN & LO CHAY SONG SONG (CHATGPT / GEMINI CHAT)", 2 * TILE, 8 * TILE - 6);
 
@@ -594,8 +725,22 @@ function renderOffice() {
   for (const d of desks) drawDesk(ctx, d);
 
   const sorted = [...chars.value].sort((a, b) => a.y - b.y);
-  for (const c of sorted) drawCharacter(ctx, c);
+  for (const c of sorted) {
+    if (dragChar.value?.id === c.id) {
+      ctx.save();
+      ctx.globalAlpha = 0.35;
+      drawCharacter(ctx, c);
+      ctx.restore();
+    } else {
+      drawCharacter(ctx, c);
+    }
+  }
   for (const c of sorted) drawBubble(ctx, c);
+
+  // Draw dragged Boss sprite floating under cursor
+  if (dragChar.value) {
+    drawCharacter(ctx, dragChar.value, dragPos.value.x - TILE / 2, dragPos.value.y - TILE / 2);
+  }
 }
 
 let timer: number | undefined;
@@ -643,27 +788,37 @@ onBeforeUnmount(() => {
 .pa-proj-pill { font-family: monospace; font-size: 0.72rem; padding: 2px 7px; border-radius: 999px; background: rgba(16,185,129,0.18); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); font-weight: 700; }
 .pa-live-dot { display: flex; align-items: center; gap: 6px; font-size: 0.74rem; color: #6ee7b7; }
 .dot-pulse { width: 8px; height: 8px; border-radius: 999px; background: #10b981; display: inline-block; box-shadow: 0 0 8px #10b981; }
-.pa-stage { position: relative; overflow-x: auto; border-radius: 10px; border: 1px solid rgba(148,163,184,0.28); background: #0f172a; }
+.pa-stage { position: relative; overflow-x: auto; border-radius: 10px; border: 1px solid rgba(148,163,184,0.28); background: #0f172a; user-select: none; }
 .pa-canvas { display: block; width: 100%; max-width: 912px; height: auto; margin: 0 auto; cursor: pointer; image-rendering: pixelated; }
+.pa-canvas--dragging { cursor: grabbing; }
 .pa-tooltip { position: absolute; pointer-events: none; z-index: 10; min-width: 200px; max-width: 280px; padding: 8px 10px; border-radius: 8px; background: rgba(15,23,42,0.96); border: 1px solid rgba(56,189,248,0.6); box-shadow: 0 8px 24px rgba(0,0,0,0.45); font-size: 0.76rem; color: #f8fafc; }
 .pa-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
 .pa-tt-proj { font-family: monospace; font-size: 0.7rem; color: #6ee7b7; font-weight: 700; }
 .pa-tt-id { margin-bottom: 3px; word-break: break-all; }
 .pa-tt-id code { color: #fde68a; font-size: 0.72rem; }
 .pa-tt-task { opacity: 0.8; font-size: 0.72rem; }
-.pa-bottom { display: grid; grid-template-columns: 1.15fr 1.25fr; gap: 10px; }
+.pa-bottom { display: grid; grid-template-columns: 1.25fr 1.15fr; gap: 10px; }
 @media (max-width: 820px) { .pa-bottom { grid-template-columns: 1fr; } }
 .pa-inspector, .pa-feed { padding: 10px 12px; border-radius: 10px; background: rgba(15,23,42,0.65); border: 1px solid rgba(148,163,184,0.22); }
+.pa-inspector--pinned { border-color: rgba(251,191,36,0.5); }
 .pa-ins-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
 .pa-role { font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; background: rgba(245,158,11,0.2); color: #fde68a; font-weight: 700; }
 .pa-state { font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; background: rgba(59,130,246,0.2); color: #93c5fd; }
 .pa-chatid-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; font-size: 0.78rem; }
-.pa-chatid-code { padding: 2px 6px; border-radius: 5px; background: rgba(30,41,59,0.9); color: #fde68a; font-size: 0.75rem; word-break: break-all; }
+.pa-chatid-code { padding: 2px 6px; border-radius: 5px; background: rgba(30,41,59,0.9); color: #fde68a; font-size: 0.75rem; word-break: break-all; user-select: all; }
 .pa-btn-sm { padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(148,163,184,0.35); background: rgba(51,65,85,0.75); color: #f8fafc; font-size: 0.72rem; cursor: pointer; }
-.pa-ins-meta { font-size: 0.78rem; opacity: 0.82; }
+.pa-btn-gold { background: rgba(245,158,11,0.25); border-color: rgba(245,158,11,0.6); color: #fde68a; font-weight: 700; }
+.pa-btn-send { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; padding: 5px 12px; }
+.pa-btn-close { margin-left: auto; border: none; background: transparent; color: #94a3b8; font-size: 1rem; line-height: 1; cursor: pointer; padding: 0 4px; }
+.pa-btn-close:hover { color: #f8fafc; }
+.pa-ins-meta { font-size: 0.78rem; opacity: 0.85; margin-bottom: 8px; }
+.pa-chat-box { display: flex; flex-direction: column; gap: 5px; padding-top: 8px; border-top: 1px solid rgba(148,163,184,0.18); }
+.pa-chat-row { display: flex; gap: 6px; }
+.pa-chat-input { flex: 1; padding: 6px 9px; border-radius: 6px; border: 1px solid rgba(148,163,184,0.35); background: rgba(15,23,42,0.9); color: #f8fafc; font-size: 0.78rem; }
+.pa-chat-feedback { font-size: 0.74rem; color: #6ee7b7; }
 .pa-hint { font-size: 0.78rem; opacity: 0.78; line-height: 1.45; }
 .pa-feed-title { font-size: 0.76rem; font-weight: 700; opacity: 0.85; margin-bottom: 6px; }
-.pa-feed-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 112px; overflow-y: auto; font-size: 0.75rem; }
+.pa-feed-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 140px; overflow-y: auto; font-size: 0.75rem; }
 .pa-feed-list li { display: flex; gap: 6px; align-items: baseline; }
 .pa-ts { font-family: monospace; opacity: 0.55; flex-shrink: 0; }
 .pa-ev-proj { font-family: monospace; color: #6ee7b7; font-size: 0.72rem; flex-shrink: 0; }

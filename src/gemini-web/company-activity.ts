@@ -157,8 +157,8 @@ export function collectLiveOfficeState(opts: {
         chatId,
         online: !isOffline,
         resting: resting.has(prov),
-        busy: !isOffline && !resting.has(prov),
-        currentTask: c.sessionContext?.title || `Đang nối vào ${pName}`,
+        busy: false,
+        currentTask: c.sessionContext?.title || `Đang chờ lệnh tại ${pName}`,
       });
     } else if (c.agentId.startsWith('client-chatgpt-')) {
       ensureAgent({
@@ -172,7 +172,7 @@ export function collectLiveOfficeState(opts: {
         chatId: c.agentId,
         online: !isOffline,
         resting: false,
-        busy: !isOffline,
+        busy: false,
         currentTask: isOffline ? 'Offline' : 'Sẵn sàng nhận việc song song (@github)',
       });
     }
@@ -194,7 +194,7 @@ export function collectLiveOfficeState(opts: {
       chatId: chair.id || '—',
       online: !resting.has(chair.role),
       resting: resting.has(chair.role),
-      busy: !resting.has(chair.role),
+      busy: false,
       currentTask: `Chủ trì dự án ${pName}`,
     });
   }
@@ -343,6 +343,8 @@ export function collectLiveOfficeState(opts: {
         const pName = projectTag(pPath);
         const pKey = pName.slice(1);
         projectSet.add(pName);
+        const summaryFile = join(answersDir, f.replace(/\.json$/, '-summary.md'));
+        const stillRunning = !existsSync(summaryFile);
         const ts = new Date(mtime).toTimeString().slice(0, 5);
         for (const it of (data.items ?? []).slice(0, 10)) {
           ensureAgent({
@@ -356,8 +358,8 @@ export function collectLiveOfficeState(opts: {
             chatId: `${it.conversationId} (${it.messageId.slice(0, 8)})`,
             online: true,
             resting: false,
-            busy: true,
-            currentTask: `Batch ${data.task ?? ''}: ${it.thread}`,
+            busy: stillRunning,
+            currentTask: stillRunning ? `Đang chạy lô ${data.task ?? ''}: ${it.thread}` : `Đã xong lô ${data.task ?? ''}: ${it.thread}`,
           });
         }
         if ((data.items?.length ?? 0) > 0) {

@@ -9,10 +9,13 @@ import {GeminiWebStore} from '../gemini-web/store.js';
 import {SessionRouter} from '../gemini-web/session-router.js';
 import {takeOver, giveBack} from '../gemini-web/takeover.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
-import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
+import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, enrichPromptWithAutoTool, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
-import {askChatGPT} from '../client/chatgpt-ask.js';
+import {COMPANY_DESK} from '../gemini-web/company-roster.js';
+import {appendLog} from '../gemini-web/meeting-file.js';
+import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
+import {askGeminiChat} from '../client/gemini-chat-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
 import {latestCodexRateReading, codexLiveRateLimits} from '../gemini-web/codex-quota.js';
 import {readAgyUsageCache, fetchAgyUsage, findAgyBinary} from '../gemini-web/antigravity-run.js';
@@ -378,6 +381,53 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const projectDir = input.project?.trim() ? resolve(input.project.trim()) : join(home, 'AgentBridge');
     const queued = requestGeminiWake(runtime, projectDir, input.message);
     return {ok: true, queued, wakeMessage: '@AgentBridge '};
+  });
+  write('/company/chat-agent', async req => {
+    const input = z.object({
+      provider: z.enum(['claude', 'codex', 'gemini', 'chatgpt', 'gemini-chat']),
+      chatId: z.string().max(256).optional(),
+      projectPath: z.string().max(1024).optional(),
+      prompt: text,
+    }).parse(req.body ?? {});
+    const projDir = input.projectPath?.trim() ? resolve(input.projectPath.trim()) : join(home, 'AgentBridge');
+    if (input.provider === 'claude' || input.provider === 'codex') {
+      const all = await clients();
+      const cid = (input.chatId ?? '').trim();
+      const target = all.find(a => a.sessionContext?.sessionId === cid || a.agentId === cid)
+        ?? all.find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.provider && a.projectPath === projDir)
+        ?? all.find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.provider);
+      if (!target) return {ok: false, error: `Không tìm thấy phiên ${input.provider} (${cid || projDir}) trong registry.`};
+      const message: ChannelMessage = {
+        messageId: randomUUID(),
+        conversationId: `owner-chat-${target.agentId}`,
+        fromAgentId: 'user-ui',
+        fromAgentName: 'Chủ tịch (Owner)',
+        toAgentId: target.agentId,
+        identity: target.identity ?? 'global',
+        kind: 'chat',
+        content: input.prompt,
+        createdAt: Date.now(),
+        requiresAck: true,
+        expectsResponse: false,
+      };
+      await post(message);
+      return {ok: true, detail: `Đã gửi trực tiếp tới ${input.provider.toUpperCase()} (${cid || target.agentId}).`};
+    }
+    if (input.provider === 'gemini') {
+      const mFile = join(projDir, 'gemini.md');
+      appendLog(mFile, COMPANY_DESK, 'Owner (Dashboard)', `@Gemini ${input.prompt}`, undefined, {createStanding: true});
+      const queued = requestGeminiWake(runtime, projDir, COMPANY_DESK);
+      return {ok: true, detail: `Đã ghi vào ${projDir}/gemini.md và gửi "@AgentBridge " đánh thức Gemini (${queued.chat}).`};
+    }
+    if (input.provider === 'chatgpt') {
+      const raw = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+      const thread = raw && !raw.startsWith('client-chatgpt-') ? raw.replace(/^gpt-/, '') : (projDir.split('/').pop() || 'owner-chat');
+      const ids = await askChatGPT(registryUrl, 'owner-ui', buildPrompt(enrichPromptWithAutoTool(input.prompt)), thread);
+      return {ok: true, conversationId: ids.conversationId, messageId: ids.messageId, detail: `Đã gửi tới ChatGPT (${ids.conversationId}).`};
+    }
+    const rawGem = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+    const gIds = await askGeminiChat({prompt: buildPrompt(input.prompt), thread: rawGem || 'owner-chat'}, runtime);
+    return {ok: true, conversationId: gIds.conversationId, messageId: gIds.messageId, detail: `Đã gửi tới Gemini Chat (${gIds.model}).`};
   });
   api.use((error: unknown, _req: Request, res: Response, _next: express.NextFunction) => fail(res, error));
   app.use('/api/control', api);
