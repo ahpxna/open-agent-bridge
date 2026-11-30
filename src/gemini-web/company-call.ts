@@ -165,7 +165,20 @@ export async function dispatchBatchCall(
 ): Promise<BatchCallResult> {
   if (!Array.isArray(items) || items.length === 0) throw Error('items must be a non-empty array');
   const dispatched: BatchCallResult['dispatched'] = [];
-  const meetingFile = opts.task ? callMeeting({prompt: items[0]!.prompt, task: opts.task, file: opts.file}, context) : undefined;
+  const task = opts.task?.trim() || COMPANY_DESK;
+  let meetingFile: string | undefined;
+  try {
+    meetingFile = callMeeting({prompt: items[0]!.prompt, task, file: opts.file}, context, !opts.task);
+    if (!existsSync(meetingFile)) {
+      try {writeFileSync(meetingFile, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
+      catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
+    }
+    if (!opts.task) {
+      appendLog(meetingFile, task, context.author, `Queued ${items.length} batch tasks`, undefined, {createStanding: true});
+    }
+  } catch {
+    meetingFile = undefined;
+  }
   const tracked: Array<{thread: string; conversationId: string; messageId: string}> = [];
   for (const item of items) {
     const target = (item.to ?? 'chatgpt').trim() || 'chatgpt';
@@ -174,21 +187,21 @@ export async function dispatchBatchCall(
         const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl);
         tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
-          text: meetingFile ? `queued -> ${ids.conversationId} (1 batch-waiter -> TASK ${opts.task})` : `queued -> ${ids.conversationId}:${ids.messageId}`});
+          text: meetingFile ? `queued -> ${ids.conversationId} (auto-wake -> TASK ${task})` : `queued -> ${ids.conversationId}:${ids.messageId}`});
       } else {
-        const res = await dispatchCall(target, {prompt: item.prompt, task: opts.task, thread: item.thread, chatUrl: item.chatUrl, file: opts.file, waitSec: 0}, context);
+        const res = await dispatchCall(target, {prompt: item.prompt, task, thread: item.thread, chatUrl: item.chatUrl, file: opts.file, waitSec: 0}, context);
         dispatched.push({thread: item.thread, text: res.text, isError: res.isError});
       }
     } catch (error) {
       dispatched.push({thread: item.thread, text: error instanceof Error ? error.message : String(error), isError: true});
     }
   }
-  if (meetingFile && opts.task && tracked.length > 0) {
+  if (meetingFile && tracked.length > 0) {
     const batchDir = join(dirname(meetingFile), 'runtime', 'chatgpt-answers');
     mkdirSync(batchDir, {recursive: true, mode: 0o700});
-    const batchId = `${opts.task}-batch-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const batchId = `${task}-batch-${Date.now()}-${randomUUID().slice(0, 8)}`;
     const manifestPath = join(batchDir, `${batchId}.json`);
-    writeFileSync(manifestPath, JSON.stringify({batchId, task: opts.task, meetingFile, registryUrl: context.registryUrl, items: tracked}, null, 2), {mode: 0o600});
+    writeFileSync(manifestPath, JSON.stringify({batchId, task, meetingFile, registryUrl: context.registryUrl, items: tracked}, null, 2), {mode: 0o600});
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
     const child = spawn(process.execPath, [cli, 'call', 'batch-wait', manifestPath], {detached: true, stdio: 'ignore'});
     child.unref();
