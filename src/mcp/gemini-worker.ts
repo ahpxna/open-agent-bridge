@@ -5,7 +5,8 @@ import {registerCompanyTools} from './company-tools.js';
 import {localRegistry} from '../gemini-web/relay.js';
 import type {RegistryEntry} from '../types/messages.js';
 import {appendFileSync, mkdirSync, realpathSync} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {homedir} from 'node:os';
+import {basename, dirname, join} from 'node:path';
 import {addMeetingWaiter, readMeetingSnapshot, waitForMeetingChange} from '../gemini-web/gemini-file-watch.js';
 import {appendLog, readRegularMeetingFile, showTask} from '../gemini-web/meeting-file.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
@@ -13,13 +14,18 @@ import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 export function createGeminiWorkerServer(statePath:string,opts:{registryUrl?:string;listAgents?:()=>Promise<RegistryEntry[]>;now?:()=>number}={}){
   const server=new McpServer({name:'argon-worker',version:'0.2.2'},{instructions:
     'ChatGPT first. Send self-contained prompts; request terse answers; never send secrets. Reach meeting peers via meeting_log.'});
-  // gemini.md meetings without the UI: Gemini pulls new work itself instead of the bridge typing into its window.
+  // Allow any gemini.md inside the user's home directory (or any active bound route)
+  // so ANY Gemini chat on ANY project folder can use meeting_* and bridge_batch via MCP
+  // without needing /Users/phanan/AgentBridge in its Connected Folders.
   const meetingFile=(file:string)=>{
     let real:string;try{real=realpathSync(file);}catch{throw new Error('No such meeting file');}
+    if(basename(real)!=='gemini.md')throw new Error('Meeting file must be named gemini.md');
+    const homeReal=realpathSync(homedir());
+    if(real.startsWith(homeReal+'/'))return real;
     const n=new NativeWorkflow(statePath+'.native.sqlite',opts.now);
     try{
       const ok=n.routes().some(r=>r.status==='active'&&(()=>{try{return realpathSync(join(r.folder,'gemini.md'))===real;}catch{return false;}})());
-      if(!ok)throw new Error('Not the gemini.md of an active bound project');
+      if(!ok)throw new Error('Not a valid project gemini.md');
     }finally{n.close();}
     return real;
   };
