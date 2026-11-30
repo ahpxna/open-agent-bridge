@@ -198,23 +198,30 @@ export class GeminiWebRelay {
             this.webWake ??= new GeminiWebWake(runtime);
             this.webWake.enqueueCompanyWake(event.target.replace(/^c_/, ''), event.task, event.file);
           } else {
-            const live = this.meetingClients.list.find(a =>
-              a.entryType === 'client' && a.healthy !== false && (a.identity ?? 'global') === o.identity &&
-              a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target);
-            const sleeping = !live ? offline.find(a => (a.identity ?? 'global') === o.identity &&
-              a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target) : undefined;
+            const projDir = event.file ? dirname(event.file) : undefined;
+            const matchClient = (list: LiveClient[]) =>
+              (event.target ? list.find(a =>
+                a.sessionContext?.provider === event.role && a.sessionContext?.sessionId.toLowerCase() === event.target?.toLowerCase()) : undefined)
+              ?? (projDir ? list.find(a =>
+                a.sessionContext?.provider === event.role && a.agentId !== 'codex-progress-tracker' &&
+                a.projectPath && sameProject(a.projectPath, projDir)) : undefined)
+              ?? list.find(a => a.sessionContext?.provider === event.role && a.agentId !== 'codex-progress-tracker');
+            const livePool = this.meetingClients.list.filter(a => a.entryType === 'client' && a.healthy !== false && (a.identity ?? 'global') === o.identity);
+            const offPool = offline.filter(a => (a.identity ?? 'global') === o.identity);
+            const live = matchClient(livePool);
+            const sleeping = !live ? matchClient(offPool) : undefined;
             const target = event.role === 'tracker' ? 'codex-progress-tracker' : (live ?? sleeping)?.agentId;
             if (!target) {
-              bell.done(event);
-              console.error(`[company bell] dropped event ${event.event}: no registered ${event.role} target ${event.target ?? ''}`);
+              // Keep pending (up to 24h TTL above) instead of dropping immediately so Codex/Claude wakes as soon as available.
               continue;
             }
+            const resolvedSession = (live ?? sleeping)?.sessionContext?.sessionId ?? event.target;
             await this.deliver({messageId: 'company-' + event.event, conversationId: 'company-' + event.event,
               fromAgentId: o.agentId, fromAgentName: 'Agent Bridge (company)', toAgentId: target, identity: o.identity,
               kind: 'chat', createdAt: event.since, requiresAck: false, expectsResponse: false,
               content: event.file ? 'gemini.md TASK ' + event.task + ' (' + event.file + '): ' + event.line : event.line,
               meta: {meetingWatch: true, file: event.file, taskId: event.task,
-                ...(sleeping ? {targetProvider: event.role, targetSessionId: event.target, targetProject: sleeping.projectPath, wakeIfOffline: true} : {})}});
+                ...(sleeping ? {targetProvider: event.role, targetSessionId: resolvedSession, targetProject: sleeping.projectPath, wakeIfOffline: true} : {})}});
           }
           bell.done(event);
         } catch (error) {console.error('[company bell] ' + String(error));}
