@@ -72,6 +72,7 @@
         :pool-size="data?.state.poolSize ?? 100"
         :chatgpt-online="Boolean(data?.chatgptOnline)"
         :debug-events="data?.debug ?? []"
+        :live-activity="data?.liveActivity ?? []"
       />
     </section>
 
@@ -261,7 +262,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { useControlStore } from "@/stores/control";
 import CompanyOffice2D from "@/components/company/CompanyOffice2D.vue";
 
@@ -414,7 +415,16 @@ async function copyGuide() {
   } catch {}
 }
 
-onMounted(() => { void load(); });
+let pollTimer: number | undefined;
+onMounted(() => {
+  void load();
+  pollTimer = window.setInterval(() => {
+    if (!document.hidden && !busy.value) void load();
+  }, 5000);
+});
+onBeforeUnmount(() => {
+  if (pollTimer !== undefined) clearInterval(pollTimer);
+});
 </script>
 
 <style scoped>
