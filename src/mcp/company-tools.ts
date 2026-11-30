@@ -171,7 +171,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
   });
   server.registerTool('bridge_wait', {description: 'Wait up to timeoutSec (default 15, max 20) for GPT.',
     inputSchema: {conversationId: z.string().min(1).max(200), messageId: z.string().min(1).max(100), timeoutSec: z.number().min(1).max(20).optional()},
-    annotations: {readOnlyHint: true, openWorldHint: false}},
+    annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}},
   async ({conversationId, messageId, timeoutSec}) => {
     const ids = {conversationId, messageId};
     return {content: [{type: 'text' as const, text: gptResult(await waitChatGPT(registryUrl, ids, Math.round((timeoutSec ?? 15) * 1000)), ids).text}]};

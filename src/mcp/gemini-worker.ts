@@ -43,7 +43,7 @@ export function createGeminiWorkerServer(statePath:string,opts:{registryUrl?:str
     try{const out=await fn();logCall(tool,true,started);return {content:[{type:'text' as const,text:JSON.stringify(out)}]};}
     catch(error){const msg=String(error instanceof Error?error.message:error);logCall(tool,false,started,msg);return {isError:true,content:[{type:'text' as const,text:msg}]};}
   };
-  server.registerTool('meeting_check',{description:'Check meeting; optionally wait for non-Gemini changes.',inputSchema:{file:z.string().min(1).max(1024),afterSha:z.string().regex(/^[0-9a-f]{64}$/).optional(),timeoutMs:z.number().int().optional()},annotations:{readOnlyHint:true,openWorldHint:false}},
+  server.registerTool('meeting_check',{description:'Check meeting; optionally wait for non-Gemini changes.',inputSchema:{file:z.string().min(1).max(1024),afterSha:z.string().regex(/^[0-9a-f]{64}$/).optional(),timeoutMs:z.number().int().optional()},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}},
     async({file,afterSha,timeoutMs})=>meetingRun('check_meeting',async()=>{
       const f=meetingFile(file);
       if(afterSha===undefined){const snap=readMeetingSnapshot(f);if(!snap)throw new Error('Meeting file unreadable');return {file:f,...snap};}
@@ -52,7 +52,7 @@ export function createGeminiWorkerServer(statePath:string,opts:{registryUrl?:str
       try{return {file:f,...await waitForMeetingChange(f,afterSha,wait,{now})};}
       finally{done();}
     }));
-  server.registerTool('meeting_read',{description:'Read TASK header and last log lines.',inputSchema:{file:z.string().min(1).max(1024),id:z.string().min(1).max(200),tail:z.number().int().min(0).max(200).optional()},annotations:{readOnlyHint:true,openWorldHint:false}},
+  server.registerTool('meeting_read',{description:'Read TASK header and last log lines.',inputSchema:{file:z.string().min(1).max(1024),id:z.string().min(1).max(200),tail:z.number().int().min(0).max(200).optional()},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}},
     async({file,id,tail})=>meetingRun('read_task',()=>{const f=meetingFile(file),read=readRegularMeetingFile(f);if(!read)throw new Error('Meeting file unreadable');const text=showTask(read.text,id,tail??8);if(text===undefined)throw new Error(`No such TASK "${id}"`);return {file:f,id,text};}));
   server.registerTool('meeting_log',{description:'Log TASK progress; wake for questions or review.',inputSchema:{file:z.string().min(1).max(1024),id:z.string().min(1).max(200),text:z.string().min(1).max(4000),status:z.string().min(1).max(200).optional(),chat:z.string().max(64).optional(),wake:z.boolean().optional()},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}},
     async({file,id,text,status,chat,wake})=>meetingRun('append_log',()=>{const f=meetingFile(file),who=chat&&/^c_[0-9a-f]{16}$/.test(chat)?`Gemini (${chat})`:'Gemini';const shouldWake=wake===true||(status!==undefined&&/^(done|blocked)\b/i.test(status.trim()));const body=shouldWake&&!/@chair\b/i.test(text)?`${text.trimEnd()} @chair`:text;return {file:f,id,sha256:appendLog(f,id,who,body,status,{now:opts.now})};}));
