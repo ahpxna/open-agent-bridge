@@ -29,7 +29,7 @@
         :style="{ left: hoverPos.x + 'px', top: hoverPos.y + 'px' }"
       >
         <div class="pa-tt-head">
-          <strong>{{ hoveredChar.name }}</strong>
+          <strong>{{ agentName(hoveredChar) }}</strong>
           <span class="pa-tt-proj">{{ hoveredChar.projectName }}</span>
         </div>
         <div class="pa-tt-id">Chat ID: <code>{{ hoveredChar.chatId }}</code></div>
@@ -42,19 +42,20 @@
       <div class="pa-inspector" :class="{ 'pa-inspector--pinned': !!selectedChar }">
         <template v-if="selectedChar">
           <div class="pa-ins-head">
-            <strong>{{ selectedChar.name }}</strong>
+            <strong>{{ agentName(selectedChar) }}</strong>
             <span class="pa-proj-pill">{{ selectedChar.projectName }}</span>
             <span class="pa-role">{{ selectedChar.roleLabel }}</span>
             <span class="pa-state">{{ stateLabel(selectedChar.state) }}</span>
             <button
-              v-if="selectedChar.kind === 'boss' && selectedChar.roleLabel !== 'CHAIR'"
+              v-if="canSetChair(selectedChar) && selectedChar.roleLabel !== 'CHAIR'"
               class="pa-btn-sm pa-btn-gold"
               title="Đặt agent này làm Chair"
-              @click="emit('set-chair', { role: selectedChar.provider, id: selectedChar.chatId, project: selectedChar.projectPath })"
+              @click="requestChair(selectedChar)"
+              :disabled="props.chairSending"
             >
               👑 Đặt làm Chair
             </button>
-            <button class="pa-btn-close" title="Bỏ chọn" @click="selectedId = ''">×</button>
+            <button class="pa-btn-close" title="Bỏ chọn" @click="selectedId = ''; chatPrompt = ''">×</button>
           </div>
           <div class="pa-chatid-row">
             <span>Chat ID:</span>
@@ -64,6 +65,8 @@
             </button>
           </div>
           <div class="pa-ins-meta">{{ selectedChar.currentTask }}</div>
+          <div v-if="selectedChar.kind !== 'owner' && !verifiedEndpoint(selectedChar)" class="pa-hint">Chưa xác minh endpoint; không thể gửi lệnh.</div>
+          <div v-if="props.chairFeedback" class="pa-hint">{{ props.chairFeedback }}</div>
 
           <!-- Direct private chat box with ANY selected agent (Boss or Staff) -->
           <div v-if="selectedChar.kind !== 'owner'" class="pa-chat-box">
@@ -71,13 +74,13 @@
               <input
                 v-model="chatPrompt"
                 class="pa-chat-input"
-                :placeholder="`Nhắn riêng tới ${selectedChar.name} (${selectedChar.projectName})…`"
-                :disabled="props.chatSending"
+                :placeholder="`Nhắn riêng tới ${agentName(selectedChar)} (${selectedChar.projectName})…`"
+                :disabled="props.chatSending || !verifiedEndpoint(selectedChar)"
                 @keydown.enter.prevent="submitPrivateChat"
               />
               <button
                 class="pa-btn-sm pa-btn-send"
-                :disabled="props.chatSending || !chatPrompt.trim()"
+                :disabled="props.chatSending || !verifiedEndpoint(selectedChar) || !chatPrompt.trim()"
                 @click="submitPrivateChat"
               >
                 {{ props.chatSending ? "Đang gửi…" : "Gửi" }}
@@ -109,6 +112,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
+type BossRole = "claude" | "codex" | "codex-cli" | "gemini";
+type CodexTwin = "desktop" | "cli";
+
 export interface LiveOfficeAgent {
   id: string;
   name: string;
@@ -118,6 +124,12 @@ export interface LiveOfficeAgent {
   projectName: string;
   projectPath: string;
   chatId: string;
+  bossRole?: BossRole | "codex-desktop";
+  codexTwin?: CodexTwin;
+  codexHome?: string;
+  identity?: string;
+  agentId?: string;
+  sessionId?: string;
   online: boolean;
   resting: boolean;
   busy: boolean;
@@ -141,11 +153,22 @@ const props = defineProps<{
   activeProjects: string[];
   chatSending?: boolean;
   chatFeedback?: string;
+  chairSending?: boolean;
+  chairFeedback?: string;
 }>();
 
+interface ExactEndpoint {
+  agentId?: string;
+  sessionId: string;
+  identity: string;
+  projectPath: string;
+  bossRole?: BossRole;
+  codexTwin?: CodexTwin;
+}
+
 const emit = defineEmits<{
-  (e: "set-chair", payload: { role: string; id: string; project: string }): void;
-  (e: "chat-agent", payload: { provider: string; chatId: string; projectPath: string; prompt: string }): void;
+  (e: "set-chair", payload: ExactEndpoint & { role: BossRole; bossRole: BossRole; id: string; project: string }): void;
+  (e: "chat-agent", payload: ExactEndpoint & { provider: string; chatId: string; prompt: string }): void;
 }>();
 
 const TILE = 24;
@@ -284,11 +307,62 @@ function nearestWalkableBeside(target: TilePt): TilePt {
   return { c: target.c, r: Math.min(ROWS - 2, target.r + 1) };
 }
 
+function canonicalRole(a: LiveOfficeAgent): BossRole | undefined {
+  if (a.kind !== "boss") return undefined;
+  const role = a.bossRole === "codex-desktop" ? "codex" : a.bossRole;
+  if (a.provider === "codex") {
+    if (role === "codex" && a.codexTwin === "desktop") return role;
+    if (role === "codex-cli" && a.codexTwin === "cli") return role;
+    return undefined;
+  }
+  if ((role === "claude" || role === "gemini") && a.provider === role && !a.codexTwin) return role;
+  return undefined;
+}
+
+function validEndpointPart(value: string | undefined): value is string {
+  return !!value && value === value.trim() && !/^(?:[-—?]+|unknown|pending|placeholder|null|undefined|n\/a)$/i.test(value);
+}
+
+function verifiedEndpoint(a: LiveOfficeAgent): ExactEndpoint | undefined {
+  if (a.kind === "owner" || !validEndpointPart(a.id) ||
+      !validEndpointPart(a.chatId) || !validEndpointPart(a.identity) ||
+      !validEndpointPart(a.projectPath)) return undefined;
+  if (a.sessionId !== undefined && a.sessionId !== a.chatId) return undefined;
+  if (a.agentId !== undefined && !validEndpointPart(a.agentId)) return undefined;
+  const bossRole = canonicalRole(a);
+  if (a.kind === "boss" && !bossRole) return undefined;
+  if (a.kind === "staff" && (a.provider !== "chatgpt" && a.provider !== "gemini-chat")) return undefined;
+  return {
+    sessionId: a.chatId,
+    identity: a.identity,
+    projectPath: a.projectPath,
+    ...(a.agentId ? { agentId: a.agentId } : {}),
+    ...(bossRole ? { bossRole } : {}),
+    ...(bossRole && a.provider === "codex" ? { codexTwin: a.codexTwin } : {}),
+  };
+}
+
+function sameBinding(a: LiveOfficeAgent, b: LiveOfficeAgent): boolean {
+  return a.id === b.id && a.kind === b.kind && a.provider === b.provider &&
+    a.chatId === b.chatId && a.sessionId === b.sessionId && a.agentId === b.agentId &&
+    a.projectPath === b.projectPath && a.identity === b.identity &&
+    canonicalRole(a) === canonicalRole(b) && a.codexTwin === b.codexTwin && a.codexHome === b.codexHome;
+}
+
+function agentName(a: LiveOfficeAgent): string {
+  if (a.provider !== "codex") return a.name;
+  const role = canonicalRole(a);
+  return role === "codex-cli" ? "Codex CLI" : role === "codex" ? "Codex Desktop" : "Codex (unverified)";
+}
+
 function shirtFor(a: LiveOfficeAgent): string {
+  if (a.provider === "codex") {
+    const role = canonicalRole(a);
+    return role === "codex-cli" ? "#ea580c" : role === "codex" ? "#7c3aed" : "#64748b";
+  }
   if (a.resting) return "#64748b";
   if (a.provider === "owner") return "#1e293b";
   if (a.provider === "gemini") return "#2563eb";
-  if (a.provider === "codex") return "#7c3aed";
   if (a.provider === "claude") return "#059669";
   if (a.provider === "chatgpt") return "#10b981";
   return "#0ea5e9";
@@ -300,8 +374,12 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   let staffIdx = 0;
   const next: OfficeChar[] = [];
 
-  for (const a of list) {
-    const prev = prevById.get(a.id);
+  const counts = new Map<string, number>();
+  for (const a of list) counts.set(a.id, (counts.get(a.id) ?? 0) + 1);
+  for (const a of [...list].sort((a, b) => a.id.localeCompare(b.id))) {
+    if (!validEndpointPart(a.id) || counts.get(a.id) !== 1) continue;
+    const old = prevById.get(a.id);
+    const prev = old && sameBinding(old, a) ? old : undefined;
     let home: TilePt;
     if (a.kind === "owner") {
       home = { c: 4, r: 3 };
@@ -339,24 +417,42 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
       });
     }
   }
-  chars.value = next;
-  // Keep user's pinned selection sticky across 5s refreshes; only pick default if nothing is selected.
-  if (!selectedId.value && next.length > 1) {
-    selectedId.value = next[1]!.id;
+  const current = (old: OfficeChar | null | undefined) =>
+    old ? next.find(c => sameBinding(c, old)) : undefined;
+  if (selectedId.value && !current(prevById.get(selectedId.value))) {
+    selectedId.value = "";
+    chatPrompt.value = "";
   }
+  hoveredChar.value = current(hoveredChar.value) ?? null;
+  if (dragCandidate.value && !current(dragCandidate.value)) {
+    dragCandidate.value = null;
+    dragChar.value = null;
+    overChairZone.value = false;
+  }
+  // Never animate a queued handoff to a recycled/rebound character ID.
+  for (const c of next) {
+    if (c.targetId && !current(prevById.get(c.targetId))) {
+      c.targetId = undefined;
+      c.pendingMode = undefined;
+      c.pendingMsg = undefined;
+      c.path = [];
+      c.carrying = undefined;
+      c.bubble = undefined;
+      c.state = c.resting ? "rest" : c.busy ? "type" : "idle";
+    }
+  }
+  chars.value = next;
 }
 
 const seenLiveIds = new Set<string>();
 
 function resolveChar(id: string): OfficeChar | undefined {
-  const exact = chars.value.find(c => c.id === id);
-  if (exact) return exact;
-  const [prefix, proj] = id.split(":");
-  if (proj) {
-    const sameProj = chars.value.find(c => c.provider === prefix && c.projectName === `/${proj}`);
-    if (sameProj) return sameProj;
-  }
-  return chars.value.find(c => c.provider === prefix || c.id.startsWith(prefix ?? ""));
+  // The activity producer must supply the stable, scoped LiveOfficeAgent.id.
+  // Bare provider, basename and unscoped session IDs are not destinations.
+  const matches = chars.value.filter(c => c.id === id);
+  if (matches.length !== 1) return undefined;
+  const exact = matches[0]!;
+  return exact.kind === "owner" || verifiedEndpoint(exact) ? exact : undefined;
 }
 
 function animateRealEvent(ev: LiveOfficeEvent) {
@@ -367,7 +463,7 @@ function animateRealEvent(ev: LiveOfficeEvent) {
   const dest = nearestWalkableBeside({ c: Math.round(to.x / TILE), r: Math.round(to.y / TILE) });
   from.path = findPath(start, dest);
   if (from.path.length === 0) {
-    from.bubble = { text: `${ev.projectName} → ${to.name}`, ttl: 100, tone: "handoff" };
+    from.bubble = { text: `${ev.projectName} → ${agentName(to)}`, ttl: 100, tone: "handoff" };
     return;
   }
   from.state = ev.kind === "handoff" ? "handoff" : "walk";
@@ -375,12 +471,12 @@ function animateRealEvent(ev: LiveOfficeEvent) {
   from.pendingMode = ev.kind;
   from.pendingMsg = `${ev.projectName} ${ev.text}`;
   from.carrying = ev.kind === "handoff" ? { color: "#fbbf24" } : undefined;
-  from.bubble = { text: `${ev.projectName} → ${to.name}`, ttl: 100, tone: "handoff" };
+  from.bubble = { text: `${ev.projectName} → ${agentName(to)}`, ttl: 100, tone: "handoff" };
 }
 
 function shortActor(id: string): string {
   const found = resolveChar(id);
-  return found ? found.name : id.split(":")[0] ?? id;
+  return found ? agentName(found) : id;
 }
 
 function stateLabel(st: CharState): string {
@@ -431,8 +527,9 @@ function onCanvasDown(ev: MouseEvent) {
   const found = hitTestChar(ev);
   if (!found || !pt) return;
   // Always pin sticky details immediately on click
+  if (selectedId.value !== found.id) chatPrompt.value = "";
   selectedId.value = found.id;
-  if (found.kind === "boss") {
+  if (canSetChair(found) && !props.chairSending) {
     dragCandidate.value = found;
     dragStart.value = { x: pt.mx, y: pt.my };
     dragPos.value = { x: pt.mx, y: pt.my };
@@ -468,9 +565,7 @@ function onCanvasMove(ev: MouseEvent) {
 function onCanvasUp(ev: MouseEvent) {
   const pt = canvasCoords(ev);
   if (dragChar.value && pt && isInChairZone(pt.mx, pt.my)) {
-    const dropped = dragChar.value;
-    emit("set-chair", { role: dropped.provider, id: dropped.chatId, project: dropped.projectPath });
-    dropped.bubble = { text: "👑 Lên làm CHAIR!", ttl: 120, tone: "handoff" };
+    requestChair(dragChar.value);
   }
   dragCandidate.value = null;
   dragChar.value = null;
@@ -484,18 +579,41 @@ function onStageLeave() {
   overChairZone.value = false;
 }
 
+function canSetChair(a: LiveOfficeAgent): boolean {
+  return !!verifiedEndpoint(a)?.bossRole;
+}
+
+function requestChair(candidate: OfficeChar) {
+  if (props.chairSending) return;
+  const target = resolveChar(candidate.id);
+  if (!target || !sameBinding(candidate, target) || target.roleLabel === "CHAIR") return;
+  const endpoint = verifiedEndpoint(target);
+  if (!endpoint?.bossRole) return;
+  emit("set-chair", {
+    ...endpoint,
+    role: endpoint.bossRole,
+    bossRole: endpoint.bossRole,
+    id: endpoint.sessionId,
+    project: endpoint.projectPath,
+  });
+  // The crown is derived only from refreshed liveAgents, never from a local click.
+}
+
 function submitPrivateChat() {
   const target = selectedChar.value;
   const prompt = chatPrompt.value.trim();
-  if (!target || target.kind === "owner" || !prompt) return;
+  if (!target || props.chatSending || !prompt) return;
+  const current = resolveChar(target.id);
+  if (!current || !sameBinding(target, current)) return;
+  const endpoint = verifiedEndpoint(current);
+  if (!endpoint) return;
   emit("chat-agent", {
-    provider: target.provider,
-    chatId: target.chatId,
-    projectPath: target.projectPath,
+    ...endpoint,
+    provider: current.provider,
+    chatId: endpoint.sessionId,
     prompt,
   });
-  target.bubble = { text: "📩 Nhận tin từ Chủ!", ttl: 100, tone: "reply" };
-  chatPrompt.value = "";
+  // Preserve the draft for a failed request; parent owns delivery feedback.
 }
 
 async function copyChatId(id: string) {
@@ -530,13 +648,9 @@ function stepAnimation() {
       }
       if (c.path.length === 0) {
         if (c.pendingMode === "handoff" || c.pendingMode === "talk") {
-          const target = chars.value.find(o => o.id === c.targetId);
           c.state = "talk";
           c.carrying = undefined;
-          c.bubble = { text: c.pendingMsg ?? "Đã bàn giao", ttl: 130, tone: "handoff" };
-          if (target && !target.resting) {
-            target.bubble = { text: "Đã nhận!", ttl: 110, tone: "reply" };
-          }
+          c.bubble = { text: c.pendingMsg ?? "Hoạt động Bridge", ttl: 130, tone: "handoff" };
           c.pendingMode = "return";
           c.waitTicks = 75;
         } else if (c.pendingMode === "return") {
@@ -633,7 +747,7 @@ function drawCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideX?:
     ctx.fillRect(cx + 6, py - 4, 6, 1);
   }
 
-  const label = c.kind === "owner" ? c.name : `${c.name} ${c.projectName}`;
+  const label = c.kind === "owner" ? c.name : `${agentName(c)} ${c.projectName}`;
   ctx.font = "bold 8px monospace";
   const lw = Math.max(42, ctx.measureText(label.slice(0, 22)).width + 8);
   ctx.fillStyle = "rgba(15,23,42,0.85)";
@@ -711,7 +825,7 @@ function renderOffice() {
 
   ctx.fillStyle = "rgba(251, 191, 36, 0.75)";
   ctx.font = "bold 10px monospace";
-  ctx.fillText("BAN LANH DAO (OWNER / GEMINI / CODEX / CLAUDE)", 9 * TILE, TILE - 6);
+  ctx.fillText("BAN LANH DAO (OWNER / GEMINI / CODEX DESKTOP / CODEX CLI / CLAUDE)", 9 * TILE, TILE - 6);
   ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
   ctx.fillText("NHAN VIEN & LO CHAY SONG SONG (CHATGPT / GEMINI CHAT)", 2 * TILE, 8 * TILE - 6);
 
