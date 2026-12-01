@@ -219,8 +219,8 @@ function socketOwner(path: string, uid: number): number | null {
 
 function processUidMatches(pid: number, uid: number): boolean {
   if (process.platform === "linux") {
-    const status = readFileSync(\`/proc/\${pid}/status\`, "utf8");
-    const match = /^Uid:\\s+(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(\\d+)$/m.exec(status);
+    const status = readFileSync(`/proc/${pid}/status`, "utf8");
+    const match = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$/m.exec(status);
     return !!match && match.slice(1).every(value => Number(value) === uid);
   }
   if (process.platform === "darwin") {
@@ -228,7 +228,7 @@ function processUidMatches(pid: number, uid: number): boolean {
       encoding: "utf8", timeout: INSPECTION_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const ids = output.trim().split(/\\s+/).map(Number);
+    const ids = output.trim().split(/\s+/).map(Number);
     return ids.length === 2 && ids.every(value => value === uid);
   }
   return false;
@@ -237,16 +237,16 @@ function processUidMatches(pid: number, uid: number): boolean {
 /** Read only the process environment entries needed to bind the socket to a home. */
 function processEnvironment(pid: number, selectedHome: string, accountHome: string): string[] | null {
   if (process.platform === "linux") {
-    return readFileSync(\`/proc/\${pid}/environ\`, "utf8").split("\\0");
+    return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
   }
   if (process.platform === "darwin") {
     // ps renders environment as whitespace-separated KEY=value entries.
     // Paths containing whitespace cannot be verified with this interface.
-    if (/\\s/.test(selectedHome) || /\\s/.test(accountHome)) return null;
+    if (/\s/.test(selectedHome) || /\s/.test(accountHome)) return null;
     return execFileSync("ps", ["eww", "-p", String(pid), "-o", "command="], {
       encoding: "utf8", timeout: INSPECTION_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"],
-    }).trim().split(/\\s+/);
+    }).trim().split(/\s+/);
   }
   return null;
 }
