@@ -1,4 +1,4 @@
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -24,10 +24,15 @@ const reading = (primary: number | null, secondary: number | null, extra: Partia
   ({at: 0, primary, secondary, primaryResetsAt: null, secondaryResetsAt: null, reached: false, ...extra});
 
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'codex-lane-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-lane-')));
   const statePath = join(root, 'queue');
   let now = new Date('2026-11-24T13:00:00.000Z').getTime();
-  vi.stubEnv('CODEX_HOME', join(root, 'codex'));
+  const desktop = join(root, 'codex'), cli = join(root, 'codex-cli');
+  mkdirSync(desktop);
+  mkdirSync(cli);
+  vi.stubEnv('CODEX_HOME', desktop);
+  vi.stubEnv('OAB_CODEX_CLI_HOME', cli);
+  vi.stubEnv('AGENT_BRIDGE_IDENTITY', 'global');
   clean.push(() => rmSync(root, {recursive: true, force: true}));
   const run = (
     execImpl: NonNullable<CodexRunOptions['exec']>,
@@ -44,7 +49,15 @@ function fixture() {
     reading: () => reading(10, 10),
     ...extra,
   });
-  return {root, statePath, now: () => now, advance: (ms: number) => { now += ms; }, run};
+  const writeRollout = (thread: string) => {
+    // findRollout scans wall-clock local calendar days, not the injected quota clock.
+    const date = new Date();
+    const dir = join(desktop, 'sessions', String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0'));
+    mkdirSync(dir, {recursive: true});
+    writeFileSync(join(dir, `rollout-${date.toISOString().replace(/[:.]/g, '-')}-${thread}.jsonl`),
+      JSON.stringify({timestamp: date.toISOString(), type: 'session_meta', payload: {id: thread, cwd: root}}) + '\n');
+  };
+  return {root, statePath, now: () => now, advance: (ms: number) => { now += ms; }, run, writeRollout};
 }
 
 describe('oab codex persistent lane', () => {
@@ -78,6 +91,7 @@ describe('oab codex persistent lane', () => {
       seenArgs.push(args);
       seenProgress.push(env.OAB_CODEX_PROGRESS);
       if (seenArgs.length === 1) {
+        f.writeRollout(fixedThread);
         return {code: 0, tail: `{"type":"thread.started","thread_id":"${fixedThread}"}\n{"type":"turn.completed"}`};
       }
       return {code: 0, tail: '{"type":"turn.completed"}'};
@@ -174,8 +188,13 @@ describe('oab codex persistent lane', () => {
       expect(await f.run(execOther, ['--oab-lane', 'A', '--', 'Continue'], {twin: 'cli'})).toBe(CODEX_PREFLIGHT_EXIT);
       expect(execOther).not.toHaveBeenCalled();
 
-      // Rollout bị mất -> đánh dấu broken, không tạo chat mới
+      // Missing local provenance must fail before execution; a verified thread
+      // that Codex subsequently cannot load must mark the lane broken.
       const execMissing = vi.fn(async () => ({code: 1, tail: 'Error: thread not found'}));
+      expect(await f.run(execMissing, ['--oab-lane', 'A', '--', 'Continue'])).toBe(CODEX_PREFLIGHT_EXIT);
+      expect(execMissing).not.toHaveBeenCalled();
+      expect(err.mock.calls.map(c => String(c[0])).join('')).toContain('has no verified rollout');
+      f.writeRollout(fixedThread);
       expect(await f.run(execMissing, ['--oab-lane', 'A', '--', 'Continue'])).toBe(1);
       expect(await f.run(execMissing, ['--oab-lane', 'A', '--', 'Continue'])).toBe(CODEX_PREFLIGHT_EXIT);
       expect(execMissing).toHaveBeenCalledTimes(1);
@@ -212,6 +231,7 @@ describe('oab codex persistent lane', () => {
     expect(status.summaryLine).toContain('Codex OK (5h 12%, wk 34%).');
     expect(status.summaryLine).toContain('Codex CLI OK (5h 0%, wk 48%).');
     expect(status.codexQuota?.codex?.primaryUsedPct).toBe(12);
+    expect(status.codexQuota?.['codex-cli']).toMatchObject({home: join(f.root, 'codex-cli'), primaryUsedPct: 0, secondaryUsedPct: 48});
     expect(status.lanes?.[0]).toMatchObject({lane: 'A', threadId: fixedThread});
   });
 });
