@@ -17,43 +17,43 @@
  */
 
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
-// Keep this directory normalization identical in the standalone OpenCode plugin and adapter.
-function canonicalHostInboxDirectory(directory: string): string {
+// Keep this scope calculation identical in the standalone OpenCode plugin and adapter.
+// Resolve once at registration/listen time, never again during delivery.
+export function pinHostInboxScope(directory: string | undefined): string | null {
+  if (!directory || !isAbsolute(directory)) return null;
   try {
-    return realpathSync(directory);
+    const canonical = realpathSync(directory);
+    if (!statSync(canonical).isDirectory()) return null;
+    return createHash("sha256").update(canonical).digest("hex").slice(0, 12);
   } catch {
-    return resolve(directory);
+    return null;
   }
 }
 
 /**
  * `inbox-<pid>.sock`, or `inbox-<pid>-<dirhash>.sock` when one host process
  * serves several projects (OpenCode 2's server runs a plugin instance per
- * directory) — the adapter knows its directory, so it can compute either.
+ * directory). Scoped callers must pass the digest pinned at registration.
  */
 export function hostInboxSocketPath(
   hostPid: number,
   env: NodeJS.ProcessEnv = process.env,
-  directory?: string,
+  scope?: string,
 ): string {
-  const scope = directory ? `-${createHash("sha256").update(canonicalHostInboxDirectory(directory)).digest("hex").slice(0, 12)}` : "";
-  return join(env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${hostPid}${scope}.sock`);
+  return join(env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${hostPid}${scope === undefined ? "" : `-${scope}`}.sock`);
 }
 
-/** The inbox socket the parent agent's in-host component opened for `directory`, if any. */
-export function parentHostInboxSocket(env: NodeJS.ProcessEnv = process.env, directory?: string): string | null {
-  for (const path of [
-    ...(directory ? [hostInboxSocketPath(process.ppid, env, directory)] : []),
-    hostInboxSocketPath(process.ppid, env),
-  ]) {
-    if (existsSync(path)) return path;
-  }
-  return null;
+/** A pinned scope selects only its own socket; null is invalid, undefined is unscoped pi.
+ *  Check existence on every lookup so a late listener can become available. */
+export function parentHostInboxSocket(env: NodeJS.ProcessEnv = process.env, scope?: string | null): string | null {
+  if (scope === null) return null;
+  const path = hostInboxSocketPath(process.ppid, env, scope);
+  return existsSync(path) ? path : null;
 }
 
 /**
