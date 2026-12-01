@@ -1,8 +1,11 @@
 import {createHash} from 'node:crypto';
-import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
-import {basename, dirname, join} from 'node:path';
+import {existsSync, readdirSync, readFileSync, realpathSync, statSync} from 'node:fs';
+import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import type {AgentRegistration} from '../types/messages.js';
 import type {BossRole, CompanyDebugEvent, CompanyState} from './company-router.js';
+import {bossDisplayName, bossRoleToCodexTwin, normalizeBossRole} from './boss-roles.js';
+import type {CodexTwin} from './codex-twins.js';
+import {classifyRegistrationBossRole} from './session-router.js';
 import {discoverMeetingFiles} from './meeting-watch.js';
 
 export interface LiveOfficeAgent {
@@ -10,8 +13,14 @@ export interface LiveOfficeAgent {
   name: string;
   kind: 'owner' | 'boss' | 'staff';
   provider: 'owner' | 'claude' | 'codex' | 'gemini' | 'chatgpt' | 'gemini-chat';
+  bossRole?: BossRole;
+  codexTwin?: CodexTwin;
+  codexHome?: string;
+  identity?: string;
+  sessionId?: string;
+  agentId?: string;
   roleLabel: string;
-  projectName: string; // formatted as "/<folder>"
+  projectName: string;
   projectPath: string;
   chatId: string;
   online: boolean;
@@ -25,25 +34,38 @@ export interface LiveOfficeEvent {
   ts: string;
   from: string;
   to: string;
-  projectName: string; // formatted as "/<folder>"
+  projectName: string;
+  projectPath?: string;
   kind: 'handoff' | 'talk';
   text: string;
   source: 'gemini.md' | 'router' | 'batch';
 }
 
 const LOG_LINE_RE = /^-\s+\[(\d{2}-\d{2}\s+\d{2}:\d{2})\]\s+([^:]+):\s*(.+)$/;
-const CHAT_ID_RE = /\(([^)]+)\)/;
+const UNKNOWN = 'unknown';
 
-function projectTag(pathOrName: string): string {
-  const clean = pathOrName.trim().replace(/\/+$/, '');
-  if (!clean) return '/AgentBridge';
-  const base = basename(clean) || clean;
-  return base.startsWith('/') ? base : `/${base}`;
+function canonicalProject(path: unknown): string | undefined {
+  if (typeof path !== 'string' || !path.trim() || !isAbsolute(path)) return undefined;
+  try { return realpathSync(path); } catch { return resolve(path); }
+}
+
+function projectTag(path: string): string {
+  return '/' + (basename(path) || path.replace(/^\/+/, ''));
+}
+
+function digest(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function officeId(scope: string, identity: string | undefined, project: string,
+  role: string, home: string | undefined, exactId: string): string {
+  // Null is deliberately not the documented registry default ("global").
+  return 'office:' + digest([scope, identity ?? null, digest(project), role, home ?? null, exactId]);
 }
 
 function shortText(raw: string, max = 56): string {
   const clean = raw
-    .replace(/@(?:Claude|Codex|Gemini|chair|ChatGPT|GeminiChat)\b/gi, '')
+    .replace(/@(?:Claude|Codex(?:-desktop|-cli)?|Gemini|chair|ChatGPT|GeminiChat)\b/gi, '')
     .replace(/https?:\/\/\S+/g, '')
     .replace(/\/Users\/\S+/g, '')
     .replace(/\s+/g, ' ')
@@ -51,39 +73,16 @@ function shortText(raw: string, max = 56): string {
   return (clean || raw.trim()).slice(0, max);
 }
 
-function extractInlineChatId(who: string): string | undefined {
-  const m = CHAT_ID_RE.exec(who);
-  return m?.[1]?.trim() || undefined;
+function nonempty(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
-function classifyActor(who: string, projectKey: string): string {
-  const w = who.toLowerCase();
-  if (w.startsWith('gemini chat')) return `staff-gem-${projectKey}`;
-  if (w.startsWith('gemini')) return `gemini:${projectKey}`;
-  if (w.startsWith('codex')) return `codex:${projectKey}`;
-  if (w.startsWith('claude')) return `claude:${projectKey}`;
-  if (w.startsWith('chatgpt')) return `staff-gpt-${projectKey}`;
-  return 'owner';
+function actorLabel(raw: string): string {
+  return raw.trim().replace(/^@/, '').toLowerCase().replace(/\s+/g, '-');
 }
 
-function classifyRecipient(from: string, body: string, currentChair: BossRole, projectKey: string): {to: string; kind: 'handoff' | 'talk'} {
-  const b = body.toLowerCase();
-  if (b.includes('@codex') && !from.startsWith('codex:')) return {to: `codex:${projectKey}`, kind: 'handoff'};
-  if (b.includes('@claude') && !from.startsWith('claude:')) return {to: `claude:${projectKey}`, kind: 'handoff'};
-  if (b.includes('@gemini') && !from.startsWith('gemini:')) return {to: `gemini:${projectKey}`, kind: 'handoff'};
-  if (b.includes('@chair') && !from.startsWith(`${currentChair}:`)) return {to: `${currentChair}:${projectKey}`, kind: 'handoff'};
-  if (b.includes('@chatgpt')) return {to: `staff-gpt-${projectKey}`, kind: 'handoff'};
-  if (from.startsWith('gemini:') || from.startsWith('codex:') || from.startsWith('claude:')) {
-    const isHandoff = /\b(xong|hoàn tất|done|nộp|merge|commit|pr #|báo cáo|sửa|audit|fix)\b/i.test(body);
-    return {to: 'owner', kind: isHandoff ? 'handoff' : 'talk'};
-  }
-  return {to: `${currentChair}:${projectKey}`, kind: 'handoff'};
-}
-
-/**
- * Collects 100% REAL live agents (with exact Chat IDs & /<project> tags) and REAL bridge activity
- * across ALL projects/folders on the Mac using AgentBridge. Zero fake or simulated entries.
- */
+/** Read-only office projection. Configuration and historical text are not liveness
+ * evidence; never use a provider, basename or most recent registration as an identity. */
 export function collectLiveOfficeState(opts: {
   home: string;
   runtimeDir: string;
@@ -91,328 +90,310 @@ export function collectLiveOfficeState(opts: {
   clients: AgentRegistration[];
   debugEvents: CompanyDebugEvent[];
   limit?: number;
+  /** Explicit scope for otherwise unscoped meeting/config records, if known by caller. */
+  identity?: string;
 }): {liveAgents: LiveOfficeAgent[]; liveActivity: LiveOfficeEvent[]; activeProjects: string[]} {
   const agents = new Map<string, LiveOfficeAgent>();
+  const aliases = new Map<string, Set<string>>();
+  const projects = new Set<string>();
   const resting = new Set(opts.state.resting);
-  const currentChair = opts.state.defaultChair.role;
+  const explicitIdentity = nonempty(opts.identity) ? opts.identity : undefined;
 
-  // Always include Owner
-  agents.set('owner', {
-    id: 'owner',
-    name: 'Chủ tịch',
-    kind: 'owner',
-    provider: 'owner',
-    roleLabel: 'Owner',
-    projectName: '/All',
-    projectPath: opts.home,
-    chatId: 'user-owner',
-    online: true,
-    resting: false,
-    busy: false,
-    currentTask: 'Giám sát toàn bộ dự án qua AgentBridge',
-  });
-
-  // Discover ALL gemini.md meeting rooms across the Mac + configured projectChairs
-  const discoveredFiles = discoverMeetingFiles(opts.home);
-  const meetingFiles = [...new Set([
-    join(dirname(opts.runtimeDir), 'gemini.md'),
-    ...discoveredFiles,
-    ...Object.keys(opts.state.projectChairs).map(p => join(p, 'gemini.md')),
-  ])].filter(f => existsSync(f));
-
-  const projectSet = new Set<string>();
-  const ensureAgent = (agent: LiveOfficeAgent) => {
-    const existing = agents.get(agent.id);
-    if (!existing) {
-      agents.set(agent.id, agent);
-    } else {
-      agents.set(agent.id, {
-        ...existing,
-        chatId: existing.chatId && existing.chatId !== '—' ? existing.chatId : agent.chatId,
-        online: existing.online || agent.online,
-        busy: existing.busy || agent.busy,
-        currentTask: agent.currentTask || existing.currentTask,
-      });
+  const track = (agent: LiveOfficeAgent, verifiedIds?: string[]) => {
+    projects.add(agent.projectPath);
+    const previous = agents.get(agent.id);
+    // IDs only coincide for the same complete tuple (or same source placeholder).
+    agents.set(agent.id, previous ? {
+      ...previous,
+      online: previous.online || agent.online,
+      busy: previous.busy || agent.busy,
+      currentTask: agent.busy || !previous.online ? agent.currentTask : previous.currentTask,
+    } : agent);
+    if (verifiedIds) {
+      const ids = aliases.get(agent.id) ?? new Set<string>();
+      for (const id of verifiedIds) if (nonempty(id)) ids.add(id);
+      aliases.set(agent.id, ids);
     }
   };
 
-  // 1. Live registry clients (real Claude, Codex, ChatGPT peers across ANY project/folder)
+  const owner: LiveOfficeAgent = {
+    id: 'owner', name: 'Chủ tịch', kind: 'owner', provider: 'owner',
+    roleLabel: 'Owner', projectName: '/All', projectPath: opts.home,
+    chatId: 'user-owner', online: true, resting: false, busy: false,
+    currentTask: 'Giám sát toàn bộ dự án qua AgentBridge',
+  };
+  agents.set(owner.id, owner);
+
+  // 1. Registry: the documented default namespace applies only to registrations.
   for (const c of opts.clients) {
-    const isOffline = 'offline' in c && (c as {offline?: boolean}).offline === true;
-    const prov = c.sessionContext?.provider;
-    const pPath = c.projectPath || join(opts.home, 'AgentBridge');
-    const pName = projectTag(pPath);
-    const pKey = pName.slice(1);
-    if (prov === 'claude' || prov === 'codex') {
-      projectSet.add(pName);
-      const chatId = c.sessionContext?.sessionId || c.agentId;
-      ensureAgent({
-        id: `${prov}:${pKey}`,
-        name: prov === 'claude' ? 'Claude' : 'Codex',
-        kind: 'boss',
-        provider: prov,
-        roleLabel: currentChair === prov ? 'CHAIR' : resting.has(prov) ? 'Nghỉ' : 'Boss',
-        projectName: pName,
-        projectPath: pPath,
-        chatId,
-        online: !isOffline,
-        resting: resting.has(prov),
-        busy: false,
-        currentTask: c.sessionContext?.title || `Đang chờ lệnh tại ${pName}`,
+    const project = canonicalProject(c.projectPath);
+    if (!project || !nonempty(c.agentId)) continue;
+    const identity = c.identity ?? 'global';
+    if (!nonempty(identity)) continue;
+    const online = !('offline' in c && c.offline === true);
+    const result = classifyRegistrationBossRole(c);
+    if (result.ok) {
+      const {role, provider, sessionId, twin, home} = result;
+      const id = officeId('verified', identity, project, role, home, sessionId);
+      track({
+        id, name: bossDisplayName(role), kind: 'boss', provider, bossRole: role,
+        codexTwin: twin, codexHome: home, identity, sessionId,
+        agentId: c.agentId, roleLabel: resting.has(role) ? 'Nghỉ' : 'Boss',
+        projectName: projectTag(project), projectPath: project, chatId: sessionId,
+        online, resting: resting.has(role), busy: false,
+        currentTask: c.sessionContext?.title || 'Đang chờ lệnh tại ' + projectTag(project),
+      }, [sessionId, c.agentId]);
+    } else if (c.sessionContext?.provider === 'codex' || c.sessionContext?.provider === 'claude') {
+      // Keep unresolved registrations visible but not selectable as verified actors.
+      const provider = c.sessionContext.provider;
+      track({
+        id: officeId('unresolved-registration', identity, project, provider, undefined, c.agentId),
+        name: provider === 'codex' ? 'Codex (unresolved)' : 'Claude (unresolved)',
+        kind: 'boss', provider, identity, agentId: c.agentId,
+        sessionId: c.sessionContext.sessionId, roleLabel: 'Unresolved',
+        projectName: projectTag(project), projectPath: project,
+        chatId: c.sessionContext.sessionId || c.agentId,
+        online: false, resting: false, busy: false, currentTask: result.detail,
       });
     } else if (c.agentId.startsWith('client-chatgpt-')) {
-      ensureAgent({
-        id: 'staff-gpt-AgentBridge',
-        name: 'ChatGPT Peer',
-        kind: 'staff',
-        provider: 'chatgpt',
-        roleLabel: 'ChatGPT Staff',
-        projectName: '/AgentBridge',
-        projectPath: join(opts.home, 'AgentBridge'),
-        chatId: c.agentId,
-        online: !isOffline,
-        resting: false,
-        busy: false,
-        currentTask: isOffline ? 'Offline' : 'Sẵn sàng nhận việc song song (@github)',
-      });
+      track({
+        id: officeId('verified', identity, project, 'chatgpt', undefined, c.agentId),
+        name: 'ChatGPT Peer', kind: 'staff', provider: 'chatgpt', identity,
+        agentId: c.agentId, roleLabel: 'ChatGPT Staff',
+        projectName: projectTag(project), projectPath: project, chatId: c.agentId,
+        online, resting: false, busy: false,
+        currentTask: online ? 'Sẵn sàng nhận việc song song (@github)' : 'Offline',
+      }, [c.agentId]);
     }
   }
 
-  // 2. Real projectChairs from company-state.json (gives exact Gemini Chair chat IDs per project!)
-  for (const [pPath, chair] of Object.entries(opts.state.projectChairs)) {
-    const pName = projectTag(pPath);
-    const pKey = pName.slice(1);
-    projectSet.add(pName);
-    ensureAgent({
-      id: `${chair.role}:${pKey}`,
-      name: chair.role === 'gemini' ? 'Gemini' : chair.role === 'codex-cli' ? 'Codex CLI' : chair.role === 'codex' ? 'Codex' : 'Claude',
-      kind: 'boss',
-      provider: chair.role === 'codex-cli' ? 'codex' : chair.role,
-      roleLabel: 'CHAIR',
-      projectName: pName,
-      projectPath: pPath,
-      chatId: chair.id || '—',
-      online: !resting.has(chair.role),
-      resting: resting.has(chair.role),
-      busy: false,
-      currentTask: `Chủ trì dự án ${pName}`,
-    });
-  }
-
-  // 3. Real Codex lanes from runtime/worker-status.json (exact Codex threadIds per project!)
+  // 2. Worker lanes: a home must be present and validated. Without an explicit
+  // namespace, the lane cannot be merged into any registry identity.
   const workerStatusPath = join(opts.runtimeDir, 'worker-status.json');
   if (existsSync(workerStatusPath)) {
     try {
       const ws = JSON.parse(readFileSync(workerStatusPath, 'utf8')) as {
-        lanes?: Array<{lane?: string; threadId?: string; cwd?: string; lastTask?: string; running?: boolean}>;
+        lanes?: Array<{lane?: string; threadId?: string; cwd?: string; home?: string;
+          identity?: string; lastTask?: string; running?: boolean; codexTwin?: CodexTwin}>;
       };
       for (const lane of ws.lanes ?? []) {
-        if (!lane.threadId || !lane.cwd) continue;
-        const pName = projectTag(lane.cwd);
-        const pKey = pName.slice(1);
-        projectSet.add(pName);
-        ensureAgent({
-          id: `codex:${pKey}`,
-          name: 'Codex',
-          kind: 'boss',
-          provider: 'codex',
-          roleLabel: currentChair === 'codex' ? 'CHAIR' : 'Boss',
-          projectName: pName,
-          projectPath: lane.cwd,
-          chatId: lane.threadId,
-          online: true,
-          resting: resting.has('codex'),
-          busy: Boolean(lane.running),
-          currentTask: lane.lastTask ? `Task: ${lane.lastTask}` : `Lane ${lane.lane ?? 'meeting'}`,
-        });
+        const project = canonicalProject(lane.cwd);
+        if (!project || !nonempty(lane.threadId)) continue;
+        const identity = nonempty(lane.identity) ? lane.identity : explicitIdentity;
+        const result = nonempty(lane.home) ? classifyRegistrationBossRole({
+          sessionContext: {provider: 'codex', sessionId: lane.threadId,
+            codexHome: lane.home, codexTwin: lane.codexTwin},
+        }) : undefined;
+        const bound = result?.ok === true && identity !== undefined;
+        const role = result?.ok ? result.role : undefined;
+        const home = result?.ok ? result.home : undefined;
+        const verifiedIds = bound ? [lane.threadId] : undefined;
+        track({
+          id: officeId(bound ? 'verified' : 'unresolved-lane', identity, project,
+            role ?? 'codex', home, lane.threadId),
+          name: role ? bossDisplayName(role) : 'Codex (unresolved)',
+          kind: 'boss', provider: 'codex', bossRole: role, codexTwin: result?.ok ? result.twin : undefined,
+          codexHome: home, identity, sessionId: lane.threadId,
+          roleLabel: bound ? 'Boss' : 'Unresolved',
+          projectName: projectTag(project), projectPath: project, chatId: lane.threadId,
+          online: bound && lane.running === true, resting: role ? resting.has(role) : false,
+          busy: bound && lane.running === true,
+          currentTask: bound ? (lane.lastTask ? 'Task: ' + lane.lastTask : 'Lane ' + (lane.lane ?? 'meeting'))
+            : result?.ok ? 'Lane identity unavailable' : result?.detail ?? 'Lane home unavailable',
+        }, verifiedIds);
       }
-    } catch {
-      // ignore malformed worker-status.json
-    }
+    } catch { /* Ignore unreadable worker status. */ }
   }
 
-  // 4. Real staff slots from company-state.json
-  for (const s of opts.state.staff) {
-    const pName = projectTag(s.project);
-    projectSet.add(pName);
-    ensureAgent({
-      id: s.staffId,
-      name: s.staffId,
-      kind: 'staff',
-      provider: s.provider,
-      roleLabel: s.provider === 'chatgpt' ? 'ChatGPT Staff' : 'Gemini Staff',
-      projectName: pName,
-      projectPath: s.project,
-      chatId: s.chatUrl || s.thread || s.staffId,
-      online: true,
-      resting: false,
-      busy: s.status === 'busy',
-      currentTask: s.lastTask || `Thread ${s.thread}`,
+  // 3. Configuration placeholders: a chair assignment lacks a verified
+  // namespace/home. Never promote it to live or merge it by role or chat ID alone.
+  const chairs = new Map<string, CompanyState['defaultChair']>();
+  for (const [path, chair] of Object.entries(opts.state.projectChairs)) {
+    const project = canonicalProject(path);
+    const role = normalizeBossRole(chair.role);
+    if (!project || !role) continue;
+    chairs.set(project, {...chair, role});
+    const exactId = chair.id || '—';
+    const matching = explicitIdentity && nonempty(chair.id)
+      ? [...agents.values()].filter(a => aliases.has(a.id) && a.identity === explicitIdentity
+        && a.projectPath === project && a.bossRole === role && a.sessionId === chair.id
+        && (a.provider !== 'codex' || (a.codexTwin === bossRoleToCodexTwin(role) && a.codexHome)))
+      : [];
+    if (matching.length === 1) {
+      matching[0]!.roleLabel = 'CHAIR';
+      continue;
+    }
+    track({
+      id: officeId('configured-chair', explicitIdentity, project, role, undefined, exactId),
+      name: bossDisplayName(role), kind: 'boss', provider: role === 'codex-cli' ? 'codex' : role,
+      bossRole: role, codexTwin: bossRoleToCodexTwin(role), identity: explicitIdentity,
+      roleLabel: 'CHAIR', projectName: projectTag(project), projectPath: project, chatId: exactId,
+      online: false, resting: resting.has(role), busy: false,
+      currentTask: 'Configured chair (offline / unverified)',
     });
   }
 
-  // 5. Real live events from ALL discovered gemini.md files across the Mac
-  const events: LiveOfficeEvent[] = [];
-  const seenEv = new Set<string>();
-  const addEvent = (ev: Omit<LiveOfficeEvent, 'id'>) => {
-    const id = createHash('sha256').update(`${ev.ts}|${ev.projectName}|${ev.from}|${ev.to}|${ev.text}`).digest('hex').slice(0, 12);
-    if (seenEv.has(id)) return;
-    seenEv.add(id);
-    events.push({id, ...ev});
+  for (const s of opts.state.staff) {
+    const project = canonicalProject(s.project);
+    if (!project || !nonempty(s.staffId)) continue;
+    track({
+      id: officeId('configured-staff', explicitIdentity, project, s.provider, undefined, s.staffId),
+      name: s.staffId, kind: 'staff', provider: s.provider, identity: explicitIdentity,
+      roleLabel: s.provider === 'chatgpt' ? 'ChatGPT Staff' : 'Gemini Staff',
+      projectName: projectTag(project), projectPath: project,
+      chatId: s.chatUrl || s.thread || s.staffId, online: false, resting: false, busy: false,
+      currentTask: s.lastTask || 'Configured staff (offline)',
+    });
+  }
+
+  // Resolve exact IDs before names. A legacy exact session/agent ID may establish
+  // its namespace only if it uniquely identifies a verified tuple in this project.
+  const candidates = (project: string, identity?: string) => [...agents.values()].filter(a =>
+    aliases.has(a.id) && a.projectPath === project && (identity === undefined || a.identity === identity));
+  const unique = (matches: LiveOfficeAgent[]): string => matches.length === 1 ? matches[0]!.id : UNKNOWN;
+
+  const roleMatches = (label: string, a: LiveOfficeAgent): boolean => {
+    const token = actorLabel(label);
+    if (token === 'codex') return a.provider === 'codex'; // legacy unsuffixed provider is ambiguous across twins
+    const role = normalizeBossRole(token);
+    if (role) return a.bossRole === role;
+    if (token === 'geminichat' || token === 'gemini-chat') return a.provider === 'gemini-chat';
+    return token === 'chatgpt' && a.provider === 'chatgpt';
   };
 
-  // Sort meeting files by most recently modified so newest real activity across ANY project comes first
-  const sortedMeetingFiles = meetingFiles
-    .map(f => ({f, mtime: statSync(f).mtimeMs}))
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, 8);
+  const exact = (raw: string, project: string, identity?: string, label?: string): string =>
+    unique(candidates(project, identity).filter(a =>
+      (a.id === raw || aliases.get(a.id)?.has(raw)) && (!label || roleMatches(label, a))));
+
+  const actor = (raw: string, project: string, identity?: string): string => {
+    const inline = /^(.+?)\s*\(([^)]+)\)\s*$/.exec(raw.trim());
+    if (inline) return exact(inline[2]!.trim(), project, identity, inline[1]!);
+    const token = raw.trim().replace(/^@/, '');
+    if (['owner', 'chủ tịch', 'user-owner'].includes(token.toLowerCase())) return 'owner';
+    const byId = exact(token, project, identity);
+    if (byId !== UNKNOWN) return byId;
+    if (identity === undefined) return UNKNOWN;
+    return unique(candidates(project, identity).filter(a => roleMatches(token, a)));
+  };
+
+  const chairFor = (project: string, identity?: string): string => {
+    if (identity === undefined) return UNKNOWN;
+    const chair = chairs.get(project) ?? opts.state.defaultChair;
+    const role = normalizeBossRole(chair.role);
+    return role && nonempty(chair.id) ? unique(candidates(project, identity).filter(a =>
+      a.bossRole === role && aliases.get(a.id)?.has(chair.id))) : UNKNOWN;
+  };
+
+  const events: LiveOfficeEvent[] = [];
+  const seenEv = new Set<string>();
+  const addEvent = (project: string, ev: Omit<LiveOfficeEvent, 'id' | 'projectName' | 'projectPath'>) => {
+    projects.add(project);
+    const id = digest([ev.ts, project, ev.from, ev.to, ev.text, ev.source]);
+    if (seenEv.has(id)) return;
+    seenEv.add(id);
+    events.push({id, projectName: projectTag(project), projectPath: project, ...ev});
+  };
+
+  // 4. Meeting activity is historical evidence only: it cannot create live agents.
+  const meetingFiles = [...new Set([
+    join(dirname(opts.runtimeDir), 'gemini.md'),
+    ...discoverMeetingFiles(opts.home),
+    ...Object.keys(opts.state.projectChairs).map(p => join(p, 'gemini.md')),
+  ])];
+  const sortedMeetingFiles = meetingFiles.flatMap(f => {
+    try { return [{f, mtime: statSync(f).mtimeMs}]; } catch { return []; }
+  }).sort((a, b) => b.mtime - a.mtime).slice(0, 8);
 
   for (const {f: file} of sortedMeetingFiles) {
-    const projDir = dirname(file);
-    const pName = projectTag(projDir);
-    const pKey = pName.slice(1);
+    const project = canonicalProject(dirname(file));
+    if (!project) continue;
     try {
-      const content = readFileSync(file, 'utf8');
-      const lines = content.split('\n');
       const matched: Array<{ts: string; who: string; body: string}> = [];
-      for (const line of lines) {
+      for (const line of readFileSync(file, 'utf8').split('\n')) {
         const m = LOG_LINE_RE.exec(line.trim());
         if (m) matched.push({ts: m[1]!, who: m[2]!.trim(), body: m[3]!.trim()});
       }
-      // Sort by actual MM-DD HH:MM timestamp newest-first so old lines never overshadow fresh handoffs
       matched.sort((a, b) => b.ts.localeCompare(a.ts));
       for (const item of matched.slice(0, 12)) {
-        const from = classifyActor(item.who, pKey);
-        const inlineId = extractInlineChatId(item.who);
-        const {to, kind} = classifyRecipient(from, item.body, currentChair, pKey);
-        if (inlineId && from !== 'owner') {
-          const prov = from.startsWith('gemini:') ? 'gemini'
-            : from.startsWith('codex:') ? 'codex'
-            : from.startsWith('claude:') ? 'claude'
-            : from.startsWith('staff-gem-') ? 'gemini-chat' : 'chatgpt';
-          projectSet.add(pName);
-          ensureAgent({
-            id: from,
-            name: prov === 'gemini' ? 'Gemini' : prov === 'codex' ? 'Codex' : prov === 'claude' ? 'Claude' : prov === 'gemini-chat' ? 'Gemini Chat' : 'ChatGPT',
-            kind: prov === 'chatgpt' || prov === 'gemini-chat' ? 'staff' : 'boss',
-            provider: prov,
-            roleLabel: prov === 'chatgpt' || prov === 'gemini-chat' ? 'Staff' : resting.has(prov as BossRole) ? 'Nghỉ' : currentChair === prov ? 'CHAIR' : 'Boss',
-            projectName: pName,
-            projectPath: projDir,
-            chatId: inlineId,
-            online: !resting.has(prov as BossRole),
-            resting: resting.has(prov as BossRole),
-            busy: false,
-            currentTask: shortText(item.body, 70),
-          });
-        }
-        if (from === to) continue;
-        addEvent({
-          ts: item.ts,
-          from,
-          to,
-          projectName: pName,
-          kind,
-          text: shortText(item.body),
-          source: 'gemini.md',
-        });
+        const from = actor(item.who, project, explicitIdentity);
+        const identity = explicitIdentity ?? agents.get(from)?.identity;
+        const mentions = [...item.body.matchAll(/@([\w-]+(?::[\w-]+)?)(?:\s*\(([^)]+)\))?/g)];
+        const targets = new Set(mentions.map(m => {
+          const label = m[1]!;
+          if (label.toLowerCase() === 'chair' && !m[2]) return chairFor(project, identity);
+          return actor(m[2] ? label + ' (' + m[2] + ')' : label, project, identity);
+        }));
+        // Several targets or unresolved targets cannot be represented as one edge.
+        const to = targets.size === 1 ? [...targets][0]! : UNKNOWN;
+        if (from !== UNKNOWN && from === to) continue;
+        addEvent(project, {ts: item.ts, from, to, kind: mentions.length ? 'handoff' : 'talk',
+          text: shortText(item.body), source: 'gemini.md'});
       }
-    } catch {
-      // ignore unreadable file
-    }
+    } catch { /* Ignore unreadable meeting file. */ }
   }
 
-  // 6. Real active batch manifests (e.g. 10-bot @github audit threads with exact conversationId!)
+  // 5. Batch manifests are historical/work evidence, not a registry connection.
   const answersDir = join(opts.runtimeDir, 'chatgpt-answers');
   if (existsSync(answersDir)) {
     try {
-      const manifests = readdirSync(answersDir)
-        .filter(f => f.includes('-batch-') && f.endsWith('.json'))
-        .map(f => ({f, mtime: statSync(join(answersDir, f)).mtimeMs}))
-        .sort((a, b) => b.mtime - a.mtime)
-        .slice(0, 2);
+      const manifests = readdirSync(answersDir).filter(f => f.includes('-batch-') && f.endsWith('.json'))
+        .flatMap(f => {try {return [{f, mtime: statSync(join(answersDir, f)).mtimeMs}];} catch {return [];}})
+        .sort((a, b) => b.mtime - a.mtime).slice(0, 2);
       const cutoff = Date.now() - 2 * 3600_000;
       for (const {f, mtime} of manifests) {
         if (mtime < cutoff) continue;
         const data = JSON.parse(readFileSync(join(answersDir, f), 'utf8')) as {
-          task?: string;
-          meetingFile?: string;
+          task?: string; meetingFile?: string; identity?: string;
           items?: Array<{thread: string; conversationId: string; messageId: string}>;
         };
-        const pPath = data.meetingFile ? dirname(data.meetingFile) : join(opts.home, 'AgentBridge');
-        const pName = projectTag(pPath);
-        const pKey = pName.slice(1);
-        projectSet.add(pName);
-        const summaryFile = join(answersDir, f.replace(/\.json$/, '-summary.md'));
-        const stillRunning = !existsSync(summaryFile);
+        const project = canonicalProject(data.meetingFile ? dirname(data.meetingFile) : undefined);
+        if (!project) continue;
+        const identity = nonempty(data.identity) ? data.identity : explicitIdentity;
+        const stillRunning = !existsSync(join(answersDir, f.replace(/\.json$/, '-summary.md')));
         const ts = new Date(mtime).toTimeString().slice(0, 5);
         for (const it of (data.items ?? []).slice(0, 10)) {
-          ensureAgent({
-            id: it.conversationId,
-            name: it.thread.slice(0, 14),
-            kind: 'staff',
-            provider: 'chatgpt',
-            roleLabel: 'ChatGPT @github',
-            projectName: pName,
-            projectPath: pPath,
-            chatId: `${it.conversationId} (${it.messageId.slice(0, 8)})`,
-            online: true,
-            resting: false,
-            busy: stillRunning,
-            currentTask: stillRunning ? `Đang chạy lô ${data.task ?? ''}: ${it.thread}` : `Đã xong lô ${data.task ?? ''}: ${it.thread}`,
-          });
-        }
-        if ((data.items?.length ?? 0) > 0) {
-          addEvent({
-            ts,
-            from: `${currentChair}:${pKey}`,
-            to: data.items![0]!.conversationId,
-            projectName: pName,
-            kind: 'handoff',
-            text: `Phát lô ${data.items!.length} bot ChatGPT (${data.task ?? 'batch'})`,
-            source: 'batch',
-          });
+          if (!nonempty(it.conversationId)) continue;
+          const id = officeId('batch-conversation', identity, project, 'chatgpt', undefined, it.conversationId);
+          track({
+            id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
+            sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
+            projectName: projectTag(project), projectPath: project,
+            chatId: it.conversationId, online: false, resting: false, busy: stillRunning,
+            currentTask: (stillRunning ? 'Đang chạy lô ' : 'Đã xong lô ') + (data.task ?? '') + ': ' + it.thread,
+          }, identity !== undefined ? [it.conversationId] : undefined);
+          addEvent(project, {ts, from: UNKNOWN, to: id, kind: 'handoff',
+            text: shortText('Phát lô ChatGPT (' + (data.task ?? 'batch') + '): ' + it.thread), source: 'batch'});
         }
       }
-    } catch {
-      // ignore batch read errors
-    }
+    } catch { /* Ignore unreadable batch manifests. */ }
   }
 
-  // 7. Real company-router debug events
+  // 6. Legacy debug records contain no structured sender identity or target
+  // session; do not reconstruct an edge from today's chair or a generic provider.
   for (const d of opts.debugEvents.slice(0, 10)) {
-    const pName = projectTag(d.project || 'AgentBridge');
-    const pKey = pName.slice(1);
-    const ts = d.ts.slice(11, 16);
-    if (d.action === 'delegate') {
-      const staffMatch = /\b(bot-[a-z]+-\d+)\b/i.exec(d.detail);
-      addEvent({
-        ts,
-        from: `${currentChair}:${pKey}`,
-        to: staffMatch?.[1] ?? `staff-gpt-${pKey}`,
-        projectName: pName,
-        kind: 'handoff',
-        text: shortText(d.detail),
-        source: 'router',
-      });
-    } else if (d.action === 'escalate') {
-      addEvent({
-        ts,
-        from: `gemini:${pKey}`,
-        to: `codex:${pKey}`,
-        projectName: pName,
-        kind: 'handoff',
-        text: shortText(d.detail),
-        source: 'router',
-      });
-    }
+    if (d.action !== 'delegate' && d.action !== 'escalate') continue;
+    const project = canonicalProject(d.project);
+    if (!project) continue;
+    const staffMatch = d.action === 'delegate' ? /\b(bot-[a-z]+-\d+)\b/i.exec(d.detail) : null;
+    addEvent(project, {ts: d.ts.slice(11, 16), from: UNKNOWN,
+      to: staffMatch ? exact(staffMatch[1]!, project, explicitIdentity) : UNKNOWN,
+      kind: 'handoff', text: shortText(d.detail), source: 'router'});
   }
 
-  // Global sort newest timestamp first across all projects
+  // Preserve short display names for unique basenames; collisions must remain
+  // distinct in the GUI's project selector and on every agent/event.
+  const byTag = new Map<string, number>();
+  for (const project of projects) {
+    const tag = projectTag(project);
+    byTag.set(tag, (byTag.get(tag) ?? 0) + 1);
+  }
+  const label = (project: string) => (byTag.get(projectTag(project)) ?? 0) > 1 ? project : projectTag(project);
+  for (const a of agents.values()) if (a.kind !== 'owner') a.projectName = label(a.projectPath);
+  for (const ev of events) if (ev.projectPath) ev.projectName = label(ev.projectPath);
   events.sort((a, b) => b.ts.localeCompare(a.ts));
   return {
     liveAgents: [...agents.values()],
     liveActivity: events.slice(0, opts.limit ?? 30),
-    activeProjects: [...projectSet].sort(),
+    activeProjects: [...projects].map(label).sort(),
   };
 }
