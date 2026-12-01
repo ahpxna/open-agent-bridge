@@ -22,22 +22,98 @@ const UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const SESSION=new RegExp('\\bsession\\s+(?:local_)?('+UUID+')\\b','i');
 const PAREN_SESSION=new RegExp('\\(\\s*(?:local_)?('+UUID+')\\s*\\)','i');
 const CHAIR_LABEL='Codex(?:[ \\t]+|-)(?:Desktop|CLI)|Codex|Claude|Gemini';
-const FROM=new RegExp('^From:\\s*(?:user\\s*(?:→|->)\\s*)?('+CHAIR_LABEL+')(?![\\w-])(?:\\s+task)?(?:\\s+chat\\s+"([^"]+)")?','i');
-const LOG_AUTHOR=new RegExp('^\\s*-\\s*\\[[^\\]]*\\]\\s*('+CHAIR_LABEL+'|ChatGPT)(?![\\w-])(?:\\s*\\(([^)]*)\\))?:','i');
+const MEETING_ROLE=new RegExp('^\\\\s*('+CHAIR_LABEL+')(?![\\\\w-])(?:\\\\s+task)?(?:\\\\s+chat\\\\s+"([^"]+)")?','i');
+const LOG_AUTHOR=new RegExp('^\\\\s*-\\\\s*\\\\[[^\\\\]]*\\\\]\\\\s*('+CHAIR_LABEL+'|ChatGPT)(?![\\\\w-])(?:\\\\s*\\\\(([^)]*)\\\\))?:','i');
 const sessionIn=(text:string)=>(SESSION.exec(text)?.[1]??PAREN_SESSION.exec(text)?.[1])?.toLowerCase();
 
+/** Split handoffs only at top level: arrows inside quoted titles or parenthetical metadata are data. */
+function splitTopLevelHandoffs(line:string):{segments:string[];balanced:boolean}{
+  const value=line.replace(/^\\s*From:\\s*/i,'');
+  const segments:string[]=[];
+  let start=0,depth=0,quoted=false,escaped=false;
+  for(let i=0;i<value.length;i++){
+    const ch=value[i];
+    if(quoted){
+      if(escaped){escaped=false;continue;}
+      if(ch==='\\\\'){escaped=true;continue;}
+      if(ch==='"')quoted=false;
+      continue;
+    }
+    if(ch==='"'){quoted=true;continue;}
+    if(ch==='('){depth++;continue;}
+    if(ch===')'){if(depth===0)return {segments:[],balanced:false};depth--;continue;}
+    if(depth===0&&(ch==='→'||(ch==='-'&&value[i+1]==='>'))){
+      segments.push(value.slice(start,i).trim());
+      if(ch==='-')i++;
+      start=i+1;
+    }
+  }
+  segments.push(value.slice(start).trim());
+  return {segments,balanced:!quoted&&depth===0};
+}
+
 function chairLabel(label:string):{provider:'claude'|'codex'|'gemini'|'chatgpt';bossRole?:BossRole;codexTwin?:CodexTwin}{
-  switch(label.toLowerCase().replace(/[ \t]+/g,'-')){
+  switch(label.toLowerCase().replace(/[ \\t]+/g,'-')){
     case 'codex-desktop':return {provider:'codex',bossRole:'codex',codexTwin:'desktop'};
     case 'codex-cli':return {provider:'codex',bossRole:'codex-cli',codexTwin:'cli'};
-    case 'codex':return {provider:'codex'}; // Legacy spelling: never silently mean Desktop.
+    case 'codex':return {provider:'codex'}; // Legacy spelling: resolve the exact rollout; never assume Desktop.
     case 'claude':return {provider:'claude',bossRole:'claude'};
     case 'gemini':return {provider:'gemini',bossRole:'gemini'};
     default:return {provider:'chatgpt'};
   }
 }
 
-/** Parse only the author prefix; Codex-authored Log lines never count as worker wakes. */
+interface ParsedFromSegment {
+  label:ReturnType<typeof chairLabel>;
+  title?:string;
+  session?:string;
+  worktree?:string;
+  declaresChair:boolean;
+  resting:boolean;
+  geminiSession?:string;
+}
+function parseFromSegment(segment:string):ParsedFromSegment|undefined{
+  const match=MEETING_ROLE.exec(segment);
+  if(!match)return undefined;
+  const label=chairLabel(match[1]),tail=segment.slice(match[0].length);
+  return {
+    label,title:match[2],session:sessionIn(tail),
+    worktree:/\\bworktree\\s+(\\/[^\\s,;)]+)/i.exec(tail)?.[1],
+    declaresChair:label.provider!=='gemini'&&/\\bchair\\b/i.test(tail),
+    resting:/\\bresting\\b/i.test(tail),
+    geminiSession:label.provider==='gemini'?/\\bc_([0-9a-f]{16})\\b/i.exec(segment)?.[1]?.toLowerCase():undefined,
+  };
+}
+
+/** Resolve only one explicit non-Gemini chair declaration. A multi-hop handoff needs its exact session. */
+function parseMeetingFrom(line:string):Partial<MeetingTask>{
+  const split=splitTopLevelHandoffs(line);
+  const actors=split.segments.map(parseFromSegment).filter((v):v is ParsedFromSegment=>!!v);
+  const gemini=actors.filter(a=>a.label.provider==='gemini');
+  const geminiSessions=[...new Set(gemini.map(a=>a.geminiSession).filter((v):v is string=>!!v))];
+  const base:Partial<MeetingTask>=gemini.length?{
+    geminiChair:true,
+    ...(geminiSessions.length===1?{geminiSession:geminiSessions[0]}:{}),
+    ...(gemini.length===1?{bossRole:'gemini' as const}:{}),
+  }:{};
+  if(!split.balanced)return base;
+
+  const declarations=actors.filter(a=>a.declaresChair);
+  if(declarations.length>1)return base;
+  let selected=declarations[0];
+  // Backward compatibility for the old one-chat From form. "Claude resting" is not a chair.
+  if(!selected&&actors.length===1){
+    const only=actors[0];
+    if((only.label.provider==='claude'||only.label.provider==='codex')&&!only.resting&&(only.session||only.title))selected=only;
+  }
+  if(!selected||!(selected.label.provider==='claude'||selected.label.provider==='codex'))return base;
+  if((actors.length>1&&!selected.session)||(!selected.session&&!selected.title))return base;
+  return {
+    ...base,provider:selected.label.provider,bossRole:selected.label.bossRole,codexTwin:selected.label.codexTwin,
+    chair:selected.title,session:selected.session,worktree:selected.worktree,
+  };
+}
+
 export function parseMeetingLogAuthor(line:string){
   const match=LOG_AUTHOR.exec(line);
   if(!match)return undefined;
@@ -47,7 +123,7 @@ const lineHash=(line:string)=>createHash('sha256').update(line.trim()).digest('h
 
 export function parseMeetingFile(text:string):MeetingTask[]{
   const tasks:MeetingTask[]=[],seen=new Map<string,number>();
-  let task:MeetingTask|undefined,inHeader=false,inLog=false,fence:string|undefined;
+  let task:MeetingTask|undefined,inHeader=false,inLog=false,fence:string|undefined,fromSeen=false;
   const lines=text.split('\n');
   for(const [i,line] of lines.entries()){
     if(task)task.end=i+1;
@@ -55,23 +131,24 @@ export function parseMeetingFile(text:string):MeetingTask[]{
     if(fence){if(mark&&mark[0]===fence[0]&&mark.length>=fence.length&&!line.trim().slice(mark.length).trim())fence=undefined;continue;}
     if(mark){fence=mark;continue;}
     const head=/^##\s+TASK\s+(\S+)(?:.*?status:\s*(.*))?$/.exec(line);
-    if(head||(task&&/^#{1,2}\s/.test(line))){if(task)task.end=i;task=undefined;}
+    if(head||(task&&/^#{1,2}\s/.test(line))){if(task)task.end=i;task=undefined;fromSeen=false;}
     if(head){
       const n=(seen.get(head[1])??0)+1;seen.set(head[1],n);
-      tasks.push(task={key:n>1?`${head[1]}#${n}`:head[1],id:head[1],status:(head[2]??'').trim(),gemini:[],start:i,end:i+1,geminiText:[]});inHeader=true;inLog=false;continue;
+      tasks.push(task={key:n>1?`${head[1]}#${n}`:head[1],id:head[1],status:(head[2]??'').trim(),gemini:[],start:i,end:i+1,geminiText:[]});inHeader=true;inLog=false;fromSeen=false;continue;
     }
     if(!task)continue;
     if(/^###\s/.test(line)){inHeader=false;inLog=/^###\s+Log\b/i.test(line);if(inLog)task.log=i;continue;}
-    // The chair comes only from the block's own From line, above its first ### section.
-    const from=inHeader&&!task.provider&&!task.geminiChair&&FROM.exec(line);
-    if(from){
-      const label=chairLabel(from[1]);
-      if(label.provider==='gemini'){task.bossRole='gemini';task.geminiChair=true;task.geminiSession=/\bc_([0-9a-f]{16})\b/i.exec(line.slice(from[0].length))?.[1]?.toLowerCase();continue;}
-      if(label.provider==='claude'||label.provider==='codex'){
-        task.provider=label.provider;task.bossRole=label.bossRole;task.codexTwin=label.codexTwin;
-        task.chair=from[2];task.session=sessionIn(line.slice(from[0].length));
-        task.worktree=/\bworktree\s+(\/[^\s,;)]+)/i.exec(line.slice(from[0].length))?.[1];continue;
-      }
+    // Parse the complete handoff chain, not just its first (possibly Gemini) participant.
+    if(inHeader&&/^\s*From:/i.test(line)){
+      const parsed=parseMeetingFrom(line);
+      if(fromSeen){
+        // More than one From declaration is malformed authority: keep no routable chair.
+        task.provider=undefined;task.bossRole=undefined;task.codexTwin=undefined;
+        task.chair=undefined;task.session=undefined;task.worktree=undefined;
+        task.geminiChair=task.geminiChair||parsed.geminiChair;
+        if(task.geminiSession!==parsed.geminiSession)task.geminiSession=undefined;
+      }else Object.assign(task,parsed);
+      fromSeen=true;continue;
     }
     const author=inLog?parseMeetingLogAuthor(line):undefined;
     if(author&&(author.provider==='gemini'||author.provider==='chatgpt')){task.gemini.push(lineHash(line));task.geminiText.push(line.trim());}
