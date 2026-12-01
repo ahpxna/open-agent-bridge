@@ -53,7 +53,7 @@ function splitTopLevelHandoffs(line:string):{segments:string[];balanced:boolean}
 }
 
 function chairLabel(label:string):{provider:'claude'|'codex'|'gemini'|'chatgpt';bossRole?:BossRole;codexTwin?:CodexTwin}{
-  switch(label.toLowerCase().replace(/[ \\t]+/g,'-')){
+  switch(label.toLowerCase().replace(/[ \t]+/g,'-')){
     case 'codex-desktop':return {provider:'codex',bossRole:'codex',codexTwin:'desktop'};
     case 'codex-cli':return {provider:'codex',bossRole:'codex-cli',codexTwin:'cli'};
     case 'codex':return {provider:'codex'}; // Legacy spelling: resolve the exact rollout; never assume Desktop.
