@@ -151,6 +151,8 @@ describe('CompanyRouter black-box routing', () => {
     expect(() => router.setChair('codex', '', projectDesktop)).toThrow('valid exact session UUID');
     expect(() => router.setChair('codex', 'sess-claude-1', projectDesktop)).toThrow('valid exact session UUID');
     expect(() => router.setChair('codex-cli', desktopId, projectCli)).toThrow('belongs to desktop home');
+    expect(() => router.setChair('codex', desktopId, projectCli)).toThrow('belongs to project');
+    expect(() => router.setChair('gemini', desktopId, 'all')).toThrow('valid exact Gemini chat ID');
 
     router.setChair('claude', claudeSession.sessionId, projectClaude);
     router.setChair('codex-desktop', desktopSession.sessionId, projectDesktop);
