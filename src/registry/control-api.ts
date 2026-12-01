@@ -14,7 +14,7 @@ import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.j
 import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
-import {requestDirectGeminiWake, requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
+import {verifyDirectGeminiTarget, requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
@@ -680,8 +680,8 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
           !input.sessionId || (input.chatId !== undefined && input.chatId !== input.sessionId)) {
         return {ok: false, error: 'Gemini direct send requires an exact project, global identity and session ID.'};
       }
-      const queued = requestDirectGeminiWake(runtime, projDir, input.sessionId, input.prompt);
-      return {ok: true, detail: `Đã xếp hàng gửi trực tiếp tới Gemini (c_${queued.chat}).`};
+      verifyDirectGeminiTarget(runtime, projDir, input.sessionId);
+      return {ok: false, error: 'Gemini direct send unavailable: no private inbox bound to the exact session and project.'};
     }
     if (normalizedRole === 'claude' || normalizedRole === 'codex' || normalizedRole === 'codex-cli') {
       const all = await clients();

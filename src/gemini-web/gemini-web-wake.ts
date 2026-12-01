@@ -1,5 +1,5 @@
 import {execFile} from 'node:child_process';
-import {createHash, randomUUID} from 'node:crypto';
+import {createHash} from 'node:crypto';
 import {appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {type Locator, type Page} from 'playwright-core';
@@ -107,11 +107,7 @@ interface DueEntry {
   file: string;
   retried?: true;
   taskWake?: true;
-  direct?: DirectWake;
 }
-
-interface DirectWake {id: string; chat: string; prompt: string}
-const wakeKey = (chat: string, entry: DueEntry) => entry.direct ? `direct:${entry.direct.id}` : chat;
 
 /** Set by a failed send: nothing is sent until the user logs in again (login Chrome opened, then quit). */
 interface Paused {
@@ -198,9 +194,7 @@ async function isQuotaLimited(page: Page): Promise<boolean> {
   }
 }
 
-const normalizeMessage = (text: string) => text.replace(/\s+/g, ' ').trim();
-
-async function lastBubbleHasWakeUp(page: Page, directMessage?: string): Promise<boolean> {
+async function lastBubbleHasWakeUp(page: Page): Promise<boolean> {
   const selectors = [
     'user-query',
     '.user-query-container',
@@ -213,8 +207,7 @@ async function lastBubbleHasWakeUp(page: Page, directMessage?: string): Promise<
       const count = await loc.count();
       if (count > 0) {
         const text = (await loc.nth(count - 1).innerText({timeout: 2_000})).trim();
-        if (directMessage === undefined ? /@AgentBridge|wake up/i.test(text)
-          : normalizeMessage(text) === normalizeMessage(directMessage)) return true;
+        if (/@AgentBridge|wake up/i.test(text)) return true;
       }
     } catch {
       // try next selector
@@ -223,8 +216,7 @@ async function lastBubbleHasWakeUp(page: Page, directMessage?: string): Promise<
   return false;
 }
 
-async function sendOnce(chat: string, browser: GeminiBrowser, prompt?: string): Promise<WakeSendResult> {
-  const directMessage = prompt;
+async function sendOnce(chat: string, browser: GeminiBrowser): Promise<WakeSendResult> {
   try {
     return await browser.withPage(TOTAL_TIMEOUT_MS, async (page): Promise<WakeSendResult> => {
       const expectedPath = `/app/${chat}`;
@@ -280,23 +272,18 @@ async function sendOnce(chat: string, browser: GeminiBrowser, prompt?: string): 
       if (!box) return 'no_send_box';
       // Resume only a bridge wake left unsent by the previous version. Preserve other drafts.
       const draft = (await box.innerText()).trim();
-      if (directMessage !== undefined) {
-        if (draft && normalizeMessage(draft) !== normalizeMessage(directMessage)) return 'busy';
-      } else if (draft && draft !== 'wake up' && draft !== '@AgentBridge wake up') return 'busy';
+      if (draft && draft !== 'wake up' && draft !== '@AgentBridge wake up') return 'busy';
 
       const before = await queries.count();
       await box.click();
-      if (directMessage !== undefined) {
-        if (!draft) await box.fill(directMessage);
-      } else if (draft === '@AgentBridge wake up') await box.fill('wake up');
+      if (draft === '@AgentBridge wake up') await box.fill('wake up');
       else if (!draft) await page.keyboard.type('wake up');
       await page.waitForTimeout(300);
-      if (new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
       await page.keyboard.press('Enter');
       const sendStart = Date.now();
       let retriedEnter = false;
       for (const end = sendStart + POST_SEND_WAIT_MS; Date.now() < end;) {
-        if ((await queries.count()) > before && (await lastBubbleHasWakeUp(page, directMessage))) {
+        if ((await queries.count()) > before && (await lastBubbleHasWakeUp(page))) {
           if (new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
           // Give the web turn 3s to commit cleanly before closing headless Chrome.
           await page.waitForTimeout(3_000);
@@ -304,7 +291,6 @@ async function sendOnce(chat: string, browser: GeminiBrowser, prompt?: string): 
         }
         if (!retriedEnter && (await queries.count()) === before && Date.now() - sendStart >= 1_200) {
           retriedEnter = true;
-          if (new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
           await page.keyboard.press('Enter').catch(() => undefined);
         }
         await page.waitForTimeout(400);
@@ -354,7 +340,7 @@ export function requestGeminiWake(
 
 /** The Gemini roster is project-scoped and belongs to the dashboard's global namespace.
  * A default, cached wake, native route title or unverified chair is not an exact binding. */
-function verifyDirectGeminiTarget(stateDir: string, projectDir: string, sessionId: string): string {
+export function verifyDirectGeminiTarget(stateDir: string, projectDir: string, sessionId: string): string {
   if (!/^c_[0-9a-f]{16}$/.test(sessionId) || !isAbsolute(projectDir)) throw Error('Invalid Gemini session or project');
   const project = realpathSync(projectDir);
   if (!statSync(project).isDirectory()) throw Error('Gemini project is not a directory');
@@ -369,18 +355,6 @@ function verifyDirectGeminiTarget(stateDir: string, projectDir: string, sessionI
     throw Error('Gemini session is not uniquely bound to the selected project');
   }
   return project;
-}
-
-/** Keep private direct prompts out of the shared meeting/bell routing path. */
-export function requestDirectGeminiWake(stateDir: string, projectDir: string, sessionId: string, prompt: string):
-  {chat: string; project: string; file: string} {
-  const project = verifyDirectGeminiTarget(stateDir, projectDir, sessionId);
-  const chat = sessionId.slice(2), file = join(project, 'gemini.md');
-  const direct: DirectWake = {id: randomUUID(), chat, prompt};
-  mkdirSync(stateDir, {recursive: true, mode: 0o700});
-  appendFileSync(join(stateDir, 'gemini-wake-requests.jsonl'),
-    JSON.stringify({chat, project, file, task: 'dashboard-direct', direct, at: Date.now()}) + '\n', {mode: 0o600});
-  return {chat, project, file};
 }
 
 /** A reply belongs to its TASK's explicit chair, never a project-wide or latest-chat guess. */
@@ -413,11 +387,12 @@ export class GeminiWebWake {
       const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as Partial<WakeState>;
       this.state = {
         files: parsed.files ?? {},
-        due: parsed.due ?? {},
+        // Never replay requests persisted by the superseded direct-prompt implementation.
+        due: Object.fromEntries(Object.entries(parsed.due ?? {}).filter(([key, entry]) => !key.startsWith('direct:') && !('direct' in entry))),
         sentAt: parsed.sentAt ?? {},
         quotaUntil: parsed.quotaUntil ?? {},
         projectChats: parsed.projectChats ?? {},
-        ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused} : {}),
+        ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused.entry && 'direct' in parsed.paused.entry ? {...parsed.paused, entry: undefined} : parsed.paused} : {}),
       };
     } catch {
       // Fresh state: first scan establishes baseline without waking.
@@ -481,10 +456,8 @@ export class GeminiWebWake {
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       try {
-        const req = JSON.parse(line) as {chat?: string; task?: string; file?: string; hash?: string; taskWake?: true; direct?: DirectWake};
-        if (!req.chat || !req.file) continue;
-        if (req.direct && (req.taskWake || req.direct.chat !== req.chat ||
-            !/^[0-9a-f-]{36}$/.test(req.direct.id) || typeof req.direct.prompt !== 'string' || !req.direct.prompt.trim())) continue;
+        const req = JSON.parse(line) as {chat?: string; task?: string; file?: string; hash?: string; taskWake?: true};
+        if (!req.chat || !req.file || 'direct' in req) continue;
         if (req.taskWake && req.task && req.hash) {
           // A direct answer wake consumes the same snapshot as scan(), without hiding later edits.
           const read = readRegularMeetingFile(req.file);
@@ -492,9 +465,7 @@ export class GeminiWebWake {
           if (hash === req.hash) next.files[req.file] = {...next.files[req.file], [req.task]: hash};
         }
         const lastSent = next.sentAt[req.chat] ?? 0;
-        const entry: DueEntry = {at: Math.max(now, lastSent + COOLDOWN_MS), task: req.task || 'api-wake', file: req.file,
-          ...(req.taskWake ? {taskWake: true} : {}), ...(req.direct ? {direct: req.direct} : {})};
-        next.due[wakeKey(req.chat, entry)] = entry;
+        next.due[req.chat] = {at: Math.max(now, lastSent + COOLDOWN_MS), task: req.task || 'api-wake', file: req.file, ...(req.taskWake ? {taskWake: true} : {})};
         dirty = true;
       } catch { /* skip malformed line */ }
     }
@@ -513,8 +484,7 @@ export class GeminiWebWake {
       let dirty = false;
       const next: WakeState = structuredClone(this.state);
       for (const [chat, entry] of entries) {
-        // A passive notification cannot deliver a private direct prompt.
-        if (entry.direct || entry.at > now) continue;
+        if (entry.at > now) continue;
         if (JSON.stringify(next.due[chat]) === JSON.stringify(entry)) delete next.due[chat];
         next.sentAt[chat] = now;
         dirty = true;
@@ -539,21 +509,8 @@ export class GeminiWebWake {
   private async flushLocked(): Promise<void> {
     if (!this.resume()) return;
     const entries = Object.entries(this.state.due);
-    for (const [key, entry] of entries) {
-      const chat = entry.direct?.chat ?? key;
-      const lastSent = this.state.sentAt[chat];
-      if (Math.max(entry.at, lastSent === undefined ? 0 : lastSent + COOLDOWN_MS, this.state.quotaUntil?.[chat] ?? 0) > this.now()) continue;
-      if (entry.direct) {
-        try { verifyDirectGeminiTarget(this.stateDir, dirname(entry.file), 'c_' + chat); }
-        catch {
-          const next = structuredClone(this.state);
-          delete next.due[key];
-          this.commit(next);
-          writeEvent({component: 'gemini_web_wake', step: 'send', event: 'binding_invalid', outcome: 'error',
-            error_code: 'binding_invalid', message: `Direct Gemini binding changed: ${chat} (${entry.file})`});
-          continue;
-        }
-      }
+    for (const [chat, entry] of entries) {
+      if (Math.max(entry.at, this.state.quotaUntil?.[chat] ?? 0) > this.now()) continue;
       if (entry.taskWake) {
         const read = readRegularMeetingFile(entry.file);
         const task = read && parseMeetingFile(read.text).find(t => t.id === entry.task);
@@ -561,7 +518,7 @@ export class GeminiWebWake {
           ?? resolveProjectGeminiChat(this.stateDir, dirname(entry.file)));
         if (!task || !OPEN_STATUS_RE.test(task.status) || expected !== chat) {
           const next = structuredClone(this.state);
-          delete next.due[key];
+          delete next.due[chat];
           this.commit(next);
           continue;
         }
@@ -574,14 +531,14 @@ export class GeminiWebWake {
       if (!/^[0-9a-f]{16}$/.test(targetChat)) {
         result = 'chat_not_found';
       } else {
-        result = await sendOnce(targetChat, this.browser, entry.direct?.prompt);
+        result = await sendOnce(targetChat, this.browser);
       }
       const now = this.now();
       const next: WakeState = structuredClone(this.state);
       // A newer wake queued by scan() while this one was sending stays due.
-      if (JSON.stringify(next.due[key]) === JSON.stringify(entry)) delete next.due[key];
-      if (result === 'sent') delete next.quotaUntil?.[chat];
-      if (result === 'sent' && !entry.direct && !targetChat.startsWith('auto:')) {
+      if (JSON.stringify(next.due[chat]) === JSON.stringify(entry)) delete next.due[chat];
+      if (result === 'sent' && !targetChat.startsWith('auto:')) {
+        delete next.quotaUntil?.[chat];
         next.projectChats = {...(next.projectChats ?? {}), [projectDir]: targetChat};
         try { setCompanyBoss('gemini', 'c_' + targetChat, projectDir, this.stateDir); } catch { /* best-effort */ }
       }
@@ -590,15 +547,15 @@ export class GeminiWebWake {
         next.sentAt[chat] = now;
         if (targetChat !== chat) next.sentAt[targetChat] = now;
       }
-      if (result === 'busy' && !entry.retried && !next.due[key]) {
-        next.due[key] = {...entry, at: now + COOLDOWN_MS, retried: true};
+      if (result === 'busy' && !entry.retried && !next.due[chat]) {
+        next.due[chat] = {...entry, at: now + COOLDOWN_MS, retried: true};
       }
       // Quota can expire by itself; browser/send failures require the user's intervention.
       const transient = result === 'quota';
       if (transient) {
         next.quotaUntil = {...next.quotaUntil, [chat]: now + QUOTA_COOLDOWN_MS};
         next.sentAt[chat] = now;
-        next.due[key] = {...entry, at: now + QUOTA_COOLDOWN_MS};
+        next.due[chat] = {...entry, at: now + QUOTA_COOLDOWN_MS};
       }
       const shouldPause = isPauseReason(result);
       if (isPauseReason(result)) next.paused = {reason: result, chat: targetChat, entry, at: now};
@@ -660,7 +617,7 @@ export class GeminiWebWake {
       if (!disk.paused) {
         const next: WakeState = structuredClone(this.state);
         delete next.paused;
-        if (p.entry) next.due[wakeKey(p.chat, p.entry)] ??= {...p.entry, at: this.now()};
+        if (p.entry) next.due[p.chat] ??= {...p.entry, at: this.now()};
         this.commit(next);
         writeEvent({component: 'gemini_web_wake', step: 'resume', event: 'resumed', outcome: 'ok', error_code: null, message: `cleared on disk after ${p.reason}; resending to ${p.chat}`});
         return true;
@@ -673,7 +630,7 @@ export class GeminiWebWake {
     }
     const next: WakeState = structuredClone(this.state);
     delete next.paused;
-    if (p.entry) next.due[wakeKey(p.chat, p.entry)] ??= {...p.entry, at: this.now()};
+    if (p.entry) next.due[p.chat] ??= {...p.entry, at: this.now()};
     this.commit(next);
     writeEvent({component: 'gemini_web_wake', step: 'resume', event: 'resumed', outcome: 'ok', error_code: null, message: `after ${p.reason}${p.entry ? `; resending to ${p.chat}` : ''}`});
     return true;

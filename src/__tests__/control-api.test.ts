@@ -274,7 +274,7 @@ describe('native workflow and real stores', () => {
     expect((await f.request('/chats/route', {...f.native.routes()[0], account: 'other@example.com', confirm: true})).status).toBe(400);
     expect((await f.request('/chats/route', {...f.native.routes()[0], title: 'Fresh chat', confirm: true})).status).toBe(200);
   });
-  it('queues Gemini dashboard prompts only for an exact rostered project and identity, not its default chair', async () => {
+  it('rejects Gemini dashboard prompts without a private exact-session inbox and preserves ordinary wakes', async () => {
     const f = await fixture(), selected = 'c_0123456789abcdef', other = 'c_fedcba9876543210';
     const roster = {default: {gemini: other}, projects: {[f.project]: {gemini: selected}}};
     const rosterPath = join(f.runtime, 'company.json'), queue = join(f.runtime, 'gemini-wake-requests.jsonl');
@@ -292,20 +292,18 @@ describe('native workflow and real stores', () => {
     expect((await f.request('/company/chat-agent', input)).body.ok).not.toBe(true);
     expect(existsSync(queue)).toBe(false);
     writeFileSync(rosterPath, JSON.stringify(roster));
-    expect((await f.request('/company/chat-agent', input)).body.ok).toBe(true);
-    expect((await f.request('/company/chat-agent', {...input, prompt: 'Second direct prompt'})).body.ok).toBe(true);
-    const requests = readFileSync(queue, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    expect(requests).toHaveLength(2);
-    expect(requests[0]).toMatchObject({chat: selected.slice(2), project: f.project, direct: {chat: selected.slice(2), prompt: input.prompt}});
-    expect(requests[1].direct.prompt).toBe('Second direct prompt');
-    expect(requests[0].direct.id).not.toBe(requests[1].direct.id);
-    // Existing project wake still resolves its chair; direct messages persist separately.
+    const unavailable = {ok: false, error: 'Gemini direct send unavailable: no private inbox bound to the exact session and project.'};
+    expect((await f.request('/company/chat-agent', input)).body).toMatchObject(unavailable);
+    expect((await f.request('/company/chat-agent', {...input, prompt: 'Second direct prompt'})).body).toMatchObject(unavailable);
+    expect(existsSync(queue)).toBe(false);
+    expect(existsSync(join(f.runtime, 'gemini-web-wake.json'))).toBe(false);
+    // A stale direct request from the superseded implementation must not become an ordinary wake.
+    const stale = {chat: selected.slice(2), file: meeting, task: 'dashboard-direct', direct: {id: 'old', chat: selected.slice(2), prompt: input.prompt}};
+    writeFileSync(queue, JSON.stringify(stale) + '\n');
     expect(requestGeminiWake(f.runtime, f.project).chat).toBe(other.slice(2));
     await new GeminiWebWake(f.runtime, () => 0).flush(); // no browser profile in this fixture
     const due = JSON.parse(readFileSync(join(f.runtime, 'gemini-web-wake.json'), 'utf8')).due;
-    expect(Object.keys(due)).toHaveLength(3);
-    expect(due[other.slice(2)].direct).toBeUndefined();
-    for (const request of requests) expect(due['direct:' + request.direct.id].direct).toEqual(request.direct);
+    expect(Object.keys(due)).toEqual([other.slice(2)]);
     expect(readFileSync(meeting, 'utf8')).toBe(before);
     expect(f.post).not.toHaveBeenCalled();
   });
