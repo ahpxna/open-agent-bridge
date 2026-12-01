@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -61,10 +61,10 @@ function prepareCodexHomes(dir: string): string {
   vi.stubEnv("CODEX_HOME", home);
   vi.stubEnv("OAB_CODEX_CLI_HOME", cliHome);
   daemonSocketTest.uid = process.getuid?.() ?? userInfo().uid;
-  daemonSocketTest.home = home;
+  daemonSocketTest.home = realpathSync(home);
   daemonSocketTest.accountHome = userInfo().homedir;
   daemonSocketTest.socketPath = "";
-  return home;
+  return realpathSync(home);
 }
 
 interface FakeDaemon {
@@ -109,7 +109,7 @@ function fakeDaemon(
   return new Promise((resolve) =>
     http.listen(socketPath, () => {
       symlinkSync(socketPath, join(dir, "codex-desktop-profile", "app-server-control", "app-server-control.sock"));
-      daemonSocketTest.socketPath = socketPath;
+      daemonSocketTest.socketPath = realpathSync(socketPath);
       resolve({
         socketPath,
         turnStarts,
