@@ -123,6 +123,10 @@ function protectedDirectoryChain(path: string, uid: number): boolean {
   const absolute = resolve(path);
   if (realpathSync(absolute) !== absolute) return false;
   const root = parse(absolute).root;
+  if (absolute === root) {
+    const stat = lstatSync(root);
+    return stat.isDirectory() && stat.uid === uid && (stat.mode & 0o022) === 0;
+  }
   let current = root;
   for (const part of absolute.slice(root.length).split(/[\\/]/).filter(Boolean)) {
     current = join(current, part);
