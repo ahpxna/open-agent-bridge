@@ -247,6 +247,10 @@ describe("ClientDirectory", () => {
         clientInfo: {clientName: "codex-mcp-client", clientVersion: "1"},
         sessionContext: {...session, sessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd"},
       });
+      const agedOrphan = chat("client-codex-aged-orphan", "/w/aged-orphan", {
+        clientInfo: {clientName: "codex-mcp-client", clientVersion: "1"},
+        sessionContext: {...session, sessionId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"},
+      });
       const insert = (messageId: string, conversationId: string, createdAt: number, expiresAt?: number) => {
         const payload = {messageId, conversationId, createdAt, expiresAt};
         insertMessage.run(messageId, conversationId, createdAt, JSON.stringify(payload));
@@ -266,6 +270,8 @@ describe("ClientDirectory", () => {
 
       directory.record(orphan, 0);
       directory.enqueueOfflineMessage({messageId: "msg-orphan", conversationId: "conv-orphan", toAgentId: orphan.agentId, createdAt: now - 1_000});
+      directory.record(agedOrphan, 0);
+      directory.enqueueOfflineMessage({messageId: "msg-aged-orphan", conversationId: "conv-aged-orphan", toAgentId: agedOrphan.agentId, createdAt: retentionCutoff - 1_000});
 
       insert("msg-terminal", "conv-terminal", now - 2_000);
       directory.enqueueOfflineMessage({messageId: "msg-terminal", conversationId: "conv-terminal", toAgentId: orphan.agentId, createdAt: now - 2_000});
@@ -274,16 +280,18 @@ describe("ClientDirectory", () => {
       expect(directory.isQueuedOffline("msg-terminal")).toBe(false);
       expect(directory.isQueuedOffline("msg-terminal-orphan")).toBe(true);
 
-      expect(directory.prune(retentionCutoff, retentionCutoff)).toBe(2);
+      expect(directory.prune(retentionCutoff, retentionCutoff)).toBe(3);
       expect(directory.isQueuedOffline("msg-valid")).toBe(true);
       expect(directory.isQueuedOffline("msg-expired")).toBe(false);
       expect(directory.isQueuedOffline("msg-stale")).toBe(false);
-      // A missing channel row is not proof that the associated message expired.
+      // Recent missing channel rows remain held; aged rows with no remaining conversation history expire.
       expect(directory.isQueuedOffline("msg-orphan")).toBe(true);
+      expect(directory.isQueuedOffline("msg-aged-orphan")).toBe(false);
       expect(directory.findOfflineById(valid.agentId)).toBeDefined();
       expect(directory.findOfflineById(expired.agentId)).toBeUndefined();
       expect(directory.findOfflineById(stale.agentId)).toBeUndefined();
       expect(directory.findOfflineById(orphan.agentId)).toBeDefined();
+      expect(directory.findOfflineById(agedOrphan.agentId)).toBeUndefined();
     } finally {
       db.close();
     }
