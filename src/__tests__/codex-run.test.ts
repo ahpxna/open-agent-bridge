@@ -76,7 +76,7 @@ describe('oab codex run', () => {
         await q.tick(saved.due-1);expect(q.list()[0].state).toBe('pending');
         // A real detached fixture process proves persisted launch/stdin/account behavior without a model call.
         const otherHome=join(f.root,'other-account'),firstThread='queued:02a15bb4-3b98-70f3-87f2-90680fd71911',secondThread='queued:03a15bb4-3b98-70f3-87f2-90680fd71911';
-        const fixtureId=q.enqueue({...saved,home:otherHome,codexTwin:'cli',thread:firstThread,due:f.now,binary:process.execPath,args:['-e',`const fs=require('node:fs');let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>{if(!fs.existsSync(process.argv[1])){fs.writeFileSync(process.argv[1],'attempted');console.log('ERROR: thread already has an active writer');return;}console.log(JSON.stringify({type:'turn.completed',home:process.env.CODEX_HOME,prompt:s,text:'usage limit reached was discussed'}));});`,join(f.root,'attempt')],start:{prompt:'first queued task'}});
+        const fixtureId=q.enqueue({...saved,home:otherHome,codexTwin:'cli',thread:firstThread,due:f.now,binary:process.execPath,args:['-e',`const fs=require('node:fs');let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>{if(!fs.existsSync(process.argv[1])){fs.writeFileSync(process.argv[1],'attempted');console.log('ERROR: thread already has an active writer');return;}console.log(JSON.stringify({type:'turn.completed',home:process.env.CODEX_HOME,prompt:s,text:'usage limit reached was discussed'}));});`,join(f.root,'attempt')]});
         const secondId=q.enqueue({...saved,home:otherHome,codexTwin:'cli',thread:secondThread,due:f.now-1,binary:process.execPath,args:['-e',`console.log('{"type":"turn.completed"}')`],start:{prompt:'second queued task'}});
         const attempt=()=>q.list().find(r=>r.id===fixtureId)!;
         await q.tick(f.now);
@@ -124,8 +124,13 @@ describe('oab codex run', () => {
       expect(await recorded.done).toBe(CODEX_PREFLIGHT_EXIT);expect(recorded.exec).not.toHaveBeenCalled();
       let q=new CodexResumeQueue(f.statePath);
       try{const saved=JSON.parse(q.list()[0].body);expect(saved).toMatchObject({cwd:realpathSync(f.root),home:join(f.root,'codex'),due:f.now+61*60_000,start:{prompt:expect.stringContaining('fix it')}});expect(saved.args.at(-1)).toBe('-');expect(saved.args).not.toContain('resume');}finally{q.close();}
-      expect(await f.run(0,'done',['exec','resume','--last','continue'],{reading:()=>null}).done).toBe(CODEX_PREFLIGHT_EXIT);
-      q=new CodexResumeQueue(f.statePath);try{const saved=JSON.parse(q.list()[1].body);expect(saved.args.slice(-3)).toEqual(['resume','--last','-']);expect(saved.start.prompt).toContain('continue');}finally{q.close();}
+      const unresolvedResume=f.run(0,'done',['exec','resume','--last','continue'],{reading:()=>null});
+      expect(await unresolvedResume.done).toBe(CODEX_PREFLIGHT_EXIT);
+      expect(unresolvedResume.exec).not.toHaveBeenCalled();
+      q=new CodexResumeQueue(f.statePath);try{
+        expect(q.list()).toHaveLength(1); // An unresolved --last adds no queue row.
+        expect(err.mock.calls.map(c=>String(c[0])).join('')).toContain('resume --last is ambiguous');
+      }finally{q.close();}
       // A known weekly reset is queued too when a new task was refused before launch.
       const weeklyRoot=join(f.root,'weekly');mkdirSync(weeklyRoot);
       const weeklyQueued=f.run(0,'done',['--json','weekly task'],{statePath:join(weeklyRoot,'queue'),reading:()=>reading(10,100,{secondaryResetsAt:f.now+24*3_600_000})});
