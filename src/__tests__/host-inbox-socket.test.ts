@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -72,6 +72,20 @@ describe("host inbox socket", () => {
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(statSync(join(path, "..")).mode & 0o777).toBe(0o700);
     expect(parentHostInboxSocket(env)).toBe(path);
+    const project = join(runtime, "project");
+    const alias = join(runtime, "project-link");
+    const other = join(runtime, "other-project");
+    mkdirSync(project);
+    mkdirSync(other);
+    symlinkSync(project, alias, "dir");
+    const scoped = hostInboxSocketPath(process.ppid, env, project);
+    expect(hostInboxSocketPath(process.ppid, env, alias)).toBe(scoped);
+    expect(hostInboxSocketPath(process.ppid, env, other)).not.toBe(scoped);
+    expect(scoped).not.toBe(path);
+    const missing = join(runtime, "missing");
+    expect(hostInboxSocketPath(process.ppid, env, `${missing}/../missing`))
+      .toBe(hostInboxSocketPath(process.ppid, env, missing));
+    expect(hostInboxSocketPath(process.ppid, env, missing)).not.toBe(path);
     close();
     close = null;
     expect(parentHostInboxSocket(env)).toBeNull();

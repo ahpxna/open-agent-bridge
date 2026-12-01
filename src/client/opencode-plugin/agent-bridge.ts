@@ -17,10 +17,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const MCP_ENTRY = {
   type: "local",
@@ -28,10 +28,19 @@ const MCP_ENTRY = {
   ...(process.env.AGENT_BRIDGE_IDENTITY ? { environment: { AGENT_BRIDGE_IDENTITY: process.env.AGENT_BRIDGE_IDENTITY } } : {}),
 };
 
+// Keep this directory normalization identical in the standalone OpenCode plugin and adapter.
+function canonicalHostInboxDirectory(directory: string): string {
+  try {
+    return realpathSync(directory);
+  } catch {
+    return resolve(directory);
+  }
+}
+
 // Keep in sync with src/client/host-inbox-socket.ts (this file is installed standalone).
 // One OpenCode server can host several projects, so the socket is scoped by directory.
 function listenHostInbox(directory: string, onMessage: (content: string) => void): Promise<() => void> {
-  const scope = createHash("sha256").update(directory).digest("hex").slice(0, 12);
+  const scope = createHash("sha256").update(canonicalHostInboxDirectory(directory)).digest("hex").slice(0, 12);
   const path = join(process.env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${process.pid}-${scope}.sock`);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   rmSync(path, { force: true });
