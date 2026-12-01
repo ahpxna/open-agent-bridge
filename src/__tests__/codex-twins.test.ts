@@ -200,10 +200,11 @@ describe('Codex desktop and CLI twins', () => {
       // its verified twin/home when a SessionStart hook omits those optional fields.
       expect(dir.claimOfflineMessages({...desktopClaim, codexHome: h.cli})).toEqual([]);
       expect(dir.claimOfflineMessages({...desktopClaim, identity: 'other'})).toEqual([]);
-      dir.enqueueOfflineMessage({messageId: 'm-unregistered-agent', conversationId: 'conv-1', toAgentId: 'unregistered-codex', sessionKey: `codex:desktop:${bothId}`, createdAt: 9});
-      expect(dir.claimOfflineMessages({...desktopClaim, agentId: 'unregistered-codex'})).toEqual([]);
       expect(dir.claimOfflineMessages({...legacyClaim, agentId: realLegacyId}).map(r => r.messageId)).toEqual(['m-desktop-only']);
       expect(dir.claimOfflineMessages(desktopClaim)).toEqual([]);
+      dir.enqueueOfflineMessage({messageId: 'm-unregistered-agent', conversationId: 'conv-1', toAgentId: 'unregistered-codex', sessionKey: `codex:desktop:${bothId}`, createdAt: 9});
+      expect(dir.claimOfflineMessages({...desktopClaim, agentId: 'unregistered-codex'})).toEqual([]);
+      expect(dir.isQueuedOffline('m-unregistered-agent')).toBe(true);
       expect(dir.isQueuedOffline('m-unresolved')).toBe(true);
       expect(dir.isQueuedOffline('m-expired')).toBe(true);
 
