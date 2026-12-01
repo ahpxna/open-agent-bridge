@@ -22,20 +22,20 @@ const UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const SESSION=new RegExp('\\bsession\\s+(?:local_)?('+UUID+')\\b','i');
 const PAREN_SESSION=new RegExp('\\(\\s*(?:local_)?('+UUID+')\\s*\\)','i');
 const CHAIR_LABEL='Codex(?:[ \\t]+|-)(?:Desktop|CLI)|Codex|Claude|Gemini';
-const MEETING_ROLE=new RegExp('^\\\\s*('+CHAIR_LABEL+')(?![\\\\w-])(?:\\\\s+task)?(?:\\\\s+chat\\\\s+"([^"]+)")?','i');
-const LOG_AUTHOR=new RegExp('^\\\\s*-\\\\s*\\\\[[^\\\\]]*\\\\]\\\\s*('+CHAIR_LABEL+'|ChatGPT)(?![\\\\w-])(?:\\\\s*\\\\(([^)]*)\\\\))?:','i');
+const MEETING_ROLE=new RegExp('^\\s*('+CHAIR_LABEL+')(?![\\w-])(?:\\s+task)?(?:\\s+chat\\s+"([^"]+)")?','i');
+const LOG_AUTHOR=new RegExp('^\\s*-\\s*\\[[^\\]]*\\]\\s*('+CHAIR_LABEL+'|ChatGPT)(?![\\w-])(?:\\s*\\(([^)]*)\\))?:','i');
 const sessionIn=(text:string)=>(SESSION.exec(text)?.[1]??PAREN_SESSION.exec(text)?.[1])?.toLowerCase();
 
 /** Split handoffs only at top level: arrows inside quoted titles or parenthetical metadata are data. */
 function splitTopLevelHandoffs(line:string):{segments:string[];balanced:boolean}{
-  const value=line.replace(/^\\s*From:\\s*/i,'');
+  const value=line.replace(/^\s*From:\s*/i,'');
   const segments:string[]=[];
   let start=0,depth=0,quoted=false,escaped=false;
   for(let i=0;i<value.length;i++){
     const ch=value[i];
     if(quoted){
       if(escaped){escaped=false;continue;}
-      if(ch==='\\\\'){escaped=true;continue;}
+      if(ch==='\\'){escaped=true;continue;}
       if(ch==='"')quoted=false;
       continue;
     }
@@ -78,10 +78,10 @@ function parseFromSegment(segment:string):ParsedFromSegment|undefined{
   const label=chairLabel(match[1]),tail=segment.slice(match[0].length);
   return {
     label,title:match[2],session:sessionIn(tail),
-    worktree:/\\bworktree\\s+(\\/[^\\s,;)]+)/i.exec(tail)?.[1],
-    declaresChair:label.provider!=='gemini'&&/\\bchair\\b/i.test(tail),
-    resting:/\\bresting\\b/i.test(tail),
-    geminiSession:label.provider==='gemini'?/\\bc_([0-9a-f]{16})\\b/i.exec(segment)?.[1]?.toLowerCase():undefined,
+    worktree:/\bworktree\s+(\/[^\s,;)]+)/i.exec(tail)?.[1],
+    declaresChair:label.provider!=='gemini'&&/\bchair\b/i.test(tail),
+    resting:/\bresting\b/i.test(tail),
+    geminiSession:label.provider==='gemini'?/\bc_([0-9a-f]{16})\b/i.exec(segment)?.[1]?.toLowerCase():undefined,
   };
 }
 
