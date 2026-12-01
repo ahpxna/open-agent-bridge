@@ -607,15 +607,23 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       to: z.enum(['codex', 'codex-desktop', 'codex-cli', 'claude']),
       project: text,
       task: text,
-      agentId: z.string().max(256).optional(),
-      sessionId: z.string().max(128).optional(),
-      identity: z.string().max(128).optional(),
+      agentId: text.max(256),
+      sessionId: text.max(128),
+      identity: text.max(128),
       codexTwin: codexTwinSchema.optional(),
       codexHome: z.string().max(1024).optional(),
     }).parse(req.body);
     const fromRole = normalizeBossRole(input.from)!;
     const toRole = normalizeBossRole(input.to)!;
-    const onlineClients = (await clients()).filter(a => !('offline' in a && a.offline));
+    const expectedTwin = bossRoleToCodexTwin(toRole);
+    if (expectedTwin ? input.codexTwin !== expectedTwin || !input.codexHome?.trim()
+      : input.codexTwin !== undefined || input.codexHome !== undefined) {
+      return {ok: false, error: 'Thông tin Codex twin/home không khớp vai trò đã chọn.'};
+    }
+    const onlineClients = (await clients()).filter(a => !('offline' in a && a.offline) && a.agentId === input.agentId);
+    if (onlineClients.length !== 1) {
+      return {ok: false, error: 'Agent đã chọn không online hoặc không duy nhất.'};
+    }
     const resolvedTarget = matchVerifiedClient(onlineClients, {
       bossRole: toRole,
       codexTwin: input.codexTwin,
@@ -625,29 +633,36 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       identity: input.identity,
       projectPath: input.project,
     });
-    company.logDebug('escalate', `${fromRole} → ${toRole}: ${input.task.slice(0, 120)}`, input.project);
     if (!resolvedTarget.target) {
       return {ok: false, error: resolvedTarget.error ?? `Không tìm thấy chat ${toRole} đang online trong ${input.project} để nhận escalate.`};
     }
     const target = resolvedTarget.target;
     const cls = classifyRegistrationBossRole(target);
+    if (!cls.ok) return {ok: false, error: cls.detail};
+    const identity = target.identity ?? 'global';
+    company.logDebug('escalate', `${fromRole} → ${toRole}: ${input.task.slice(0, 120)}`, target.projectPath);
+    const scope = digest(JSON.stringify([target.agentId, target.projectPath, cls.sessionId, identity, cls.twin, cls.home]));
     const message: ChannelMessage = {
       messageId: randomUUID(),
-      conversationId: `escalate-${fromRole}-${toRole}`,
+      conversationId: `escalate-${fromRole}-${toRole}-${scope}`,
       fromAgentId: `company-${fromRole}`,
       fromAgentName: `Company (${fromRole})`,
       toAgentId: target.agentId,
-      identity: target.identity ?? 'global',
+      identity,
       kind: 'chat',
-      content: `[ESCALATE ${fromRole} → ${toRole}] (${input.project}) ${input.task}`,
+      content: `[ESCALATE ${fromRole} → ${toRole}] (${target.projectPath}) ${input.task}`,
       createdAt: Date.now(),
       requiresAck: true,
       expectsResponse: false,
-      meta: cls.ok ? {
+      meta: {
         bossRole: cls.role,
-        ...(cls.twin ? {codexTwin: cls.twin} : {}),
+        targetClientId: target.agentId,
+        targetProject: target.projectPath,
+        targetProvider: cls.provider,
+        targetSessionId: cls.sessionId,
+        ...(cls.twin ? {codexTwin: cls.twin, targetCodexTwin: cls.twin} : {}),
         ...(cls.home ? {codexHome: cls.home} : {}),
-      } : undefined,
+      },
     };
     await post(message);
     return {ok: true, toAgentId: target.agentId, messageId: message.messageId};
