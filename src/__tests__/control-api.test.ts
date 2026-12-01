@@ -288,6 +288,24 @@ describe('native workflow and real stores', () => {
     expect(existsSync(join(f.runtime, 'gemini-web-wake.json'))).toBe(false);
     expect(f.post).not.toHaveBeenCalled();
   });
+  it('rejects unsafe staff direct sends and contradictory provider roles before routing', async () => {
+    const f = await fixture();
+    const target = {identity: 'global', projectPath: f.project, prompt: 'Private staff prompt'};
+    for (const provider of ['chatgpt', 'gemini-chat']) {
+      const request = {...target, provider, sessionId: 'stored-thread'};
+      expect((await f.request('/company/chat-agent', request)).body).toEqual({
+        ok: false, error: 'Staff direct send unavailable: exact existing-chat-only delivery is not supported.',
+      });
+      expect((await f.request('/company/chat-agent', {...request, bossRole: 'claude', agentId: f.claude.agentId})).body).toEqual({
+        ok: false, error: 'Contradictory provider and bossRole.',
+      });
+    }
+    expect((await f.request('/company/chat-agent', {...target, provider: 'claude', bossRole: 'codex'})).body).toEqual({
+      ok: false, error: 'Contradictory provider and bossRole.',
+    });
+    expect(f.post).not.toHaveBeenCalled();
+    expect(existsSync(join(f.runtime, 'gemini-wake-requests.jsonl'))).toBe(false);
+  });
   it('pairs an existing thread only in the exact folder, restores conversations, and refuses undo once a job pins the pair', async () => {
     const f = await fixture(), threadId = '33333333-3333-4333-8333-333333333333';
     await f.router.route(f.claude, 'pair-conversation');
