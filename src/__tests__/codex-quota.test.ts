@@ -103,7 +103,7 @@ it('keeps bounded recent tails while finding long-lived rollouts in old date dir
     const dir=join(f.home,'sessions',...parts);mkdirSync(dir,{recursive:true});
     const rate_limits={limit_id:'codex',primary:{used_percent:primary,resets_at:Math.trunc((at+3600_000)/1000)},secondary:{used_percent:8,resets_at:Math.trunc((at+7*86_400_000)/1000)}};
     const path=join(dir,name+'.jsonl');
-    writeFileSync(path,JSON.stringify({timestamp:new Date(at).toISOString(),payload:{rate_limits}})+'\\n');
+    writeFileSync(path,JSON.stringify({timestamp:new Date(at).toISOString(),payload:{rate_limits}})+'\n');
     utimesSync(path,new Date(at+10),new Date(at+10));
   };
   // This active rollout was created six days ago, but its event and mtime are recent.
