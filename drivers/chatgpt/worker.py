@@ -28,7 +28,7 @@ MAX_THREAD_TURNS = 40
 BIND_URL_WAIT_SECONDS = 600
 SIDEBAR_SCAN_LIMIT = 5
 SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "3.0")))
-CLOSE_TAB_AFTER_SEND = os.getenv("OAB_CHATGPT_CLOSE_TAB_AFTER_SEND", "1").strip().lower() not in {"0", "false", "no", "off"}
+CLOSE_TAB_AFTER_SEND = os.getenv("OAB_CHATGPT_CLOSE_TAB_AFTER_SEND", "0").strip().lower() in {"1", "true", "yes", "on"}
 REOPEN_POLL_SECONDS = max(5.0, float(os.getenv("OAB_CHATGPT_REOPEN_POLL_SECONDS", "20.0")))
 AUTH_FAILURES = frozenset({"login_required", "challenge"})
 
@@ -864,8 +864,10 @@ def poll_bound_reply(db, pw, port, creation_lock, pause, mid, url, marker, assis
             if cur_url != url:
                 raise Blocked("conversation_mismatch")
             text = str(state.get("lastText") or "")
-            newer = assistants_before is None or state.get("assistantCount", 0) > assistants_before
-            if newer and text.strip() and state.get("lastRole") == "assistant" and not state.get("streaming"):
+            # marker_matches(state, marker) already proves our turn is the last user message,
+            # so lastRole == "assistant" proves the reply after our marker exists even if
+            # ChatGPT virtualizes older assistant nodes on a freshly reopened tab.
+            if text.strip() and state.get("lastRole") == "assistant" and not state.get("streaming"):
                 time.sleep(driver.STABLE_SECONDS)
                 state2 = chat.state()
                 chat.check_blockers(state2)
