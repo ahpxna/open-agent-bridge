@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -86,7 +86,7 @@ describe('Codex desktop and CLI twins', () => {
     const quiet = [vi.spyOn(process.stdout, 'write').mockImplementation(() => true), vi.spyOn(process.stderr, 'write').mockImplementation(() => true)];
     try {
       expect(await runCodex(['--json', 'fix it'], {cwd: h.root, statePath, now: () => now, exec, claudeContact: async () => null, progressDir: join(h.root, 'p'), twin: 'cli', reading: () => null})).toBe(1);
-      expect(exec.mock.calls[0][3]).toMatchObject({CODEX_HOME: h.cli});
+      expect(exec.mock.calls[0][3]).toMatchObject({CODEX_HOME: realpathSync(h.cli)});
       const n = native();
       try {
         const out = n.availabilityStatus();
