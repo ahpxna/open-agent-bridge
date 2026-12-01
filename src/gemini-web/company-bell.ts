@@ -2,23 +2,58 @@ import {DatabaseSync} from 'node:sqlite';
 import {createHash, randomUUID} from 'node:crypto';
 import {chmodSync, mkdirSync} from 'node:fs';
 import {dirname, join} from 'node:path';
-import {meetingRoom, parseMeetingFile, projectRoot} from './meeting-watch.js';
+import {meetingRoom, parseMeetingFile} from './meeting-watch.js';
+import {canonicalize} from './codex-policy.js';
+import {classifyRegistrationBossRole} from './session-router.js';
+import type {CodexTwin} from './codex-twins.js';
 import {readRegularMeetingFile} from './meeting-file.js';
-import {bossTags, companyBoss, readCompany, type BossRole} from './company-roster.js';
+import {bossTags, companyBoss, normalizeBossRole, readCompany, type BossRole} from './company-roster.js';
 import type {AgentRegistration} from '../types/messages.js';
 
+export interface BellDestination {
+  identity: string; projectPath: string; room: string; agentId: string;
+  bossRole: BossRole; provider: 'claude' | 'codex'; sessionId: string;
+  codexTwin?: CodexTwin; codexHome?: string;
+}
 export interface BellEvent {
   event: string; role: BossRole | 'tracker'; target?: string; file?: string;
   task?: string; line: string; identity: string; since: number;
+  destination?: BellDestination;
+  delivery?: 'queued' | 'uncertain' | 'accepted';
+  attempt?: string;
 }
-/** An explicit session is authoritative, including when offline. Otherwise require one chat in the room. */
+interface ResolvedBell {event: BellEvent; target: AgentRegistration}
+
+function destinationFor(event: BellEvent, a: AgentRegistration): BellDestination | undefined {
+  if (!event.file || !a.projectPath || !a.agentId || a.entryType !== 'client' ||
+      (a.identity ?? 'global') !== event.identity || a.agentId === 'codex-progress-tracker') return undefined;
+  const room = meetingRoom(a.projectPath);
+  if (!room || canonicalize(room) !== canonicalize(event.file)) return undefined;
+  const classified = classifyRegistrationBossRole(a);
+  if (!classified.ok || classified.role !== event.role) return undefined;
+  const sessionId = classified.sessionId.toLowerCase();
+  if (event.target !== undefined && sessionId !== event.target.toLowerCase()) return undefined;
+  if (classified.provider === 'codex' && (!classified.twin || !classified.home)) return undefined;
+  return {
+    identity: event.identity, projectPath: canonicalize(a.projectPath), room: canonicalize(room),
+    agentId: a.agentId, bossRole: classified.role, provider: classified.provider, sessionId,
+    ...(classified.twin ? {codexTwin: classified.twin, codexHome: classified.home} : {}),
+  };
+}
+function sameDestination(a: BellDestination, b: BellDestination): boolean {
+  return a.identity === b.identity && a.projectPath === b.projectPath && a.room === b.room &&
+    a.agentId === b.agentId && a.bossRole === b.bossRole && a.provider === b.provider &&
+    a.sessionId === b.sessionId && a.codexTwin === b.codexTwin && a.codexHome === b.codexHome;
+}
+/** Require exactly one in-room registration, including when an explicit target is offline.
+ * A pinned destination may never be replaced by another registration on retry. */
 export function bellTarget(event: BellEvent, clients: AgentRegistration[]): AgentRegistration | undefined {
-  const pool = clients.filter(a => a.entryType === 'client' && (a.identity ?? 'global') === event.identity &&
-    a.sessionContext?.provider === event.role && a.agentId !== 'codex-progress-tracker');
-  if (event.target) return pool.find(a => a.sessionContext!.sessionId.toLowerCase() === event.target!.toLowerCase());
-  const local = pool.filter(a => !!event.file && !!a.projectPath && meetingRoom(a.projectPath) === projectRoot(event.file));
-  const sessions = new Map(local.map(a => [a.sessionContext!.sessionId, a]));
-  return sessions.size === 1 ? [...sessions.values()][0] : undefined;
+  if (event.delivery === 'uncertain' || event.delivery === 'accepted') return undefined;
+  const candidates = clients.filter(a => {
+    const dest = destinationFor(event, a);
+    return dest !== undefined && (!event.destination || sameDestination(event.destination, dest));
+  });
+  return candidates.length === 1 ? candidates[0] : undefined;
 }
 /** A separate durable outbox for explicit roster calls. A first scan is a baseline;
  * the call path establishes it before appending, including for a newly created desk. */
@@ -54,14 +89,17 @@ export class CompanyBell {
           if (fence) {if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length).trim()) fence = undefined; continue;}
           if (mark) {fence = mark; continue;}
           for (const role of bossTags(line)) {
+            // The legacy shared parser sees @codex-cli as @codex. Do not dispatch that
+            // as Desktop; the twin-aware roster parser must emit codex-cli itself.
+            if (role === 'codex' && /@codex-cli\b/i.test(line) &&
+                !/@codex(?:-desktop)?(?![\w-])/i.test(line)) continue;
             const key = createHash('sha256').update(JSON.stringify([task.key, role, line.trim()])).digest('hex');
             const count = snapshot[key] = (snapshot[key] ?? 0) + 1;
             if (!before || count <= (before[key] ?? 0)) continue;
             const target = companyBoss(roster, project, role);
-            const author = /^\s*-\s*\[[^\]]+\]\s*(Claude|Codex|Gemini)(?:\s*\([^)]*\))?:/i.exec(line)?.[1];
-            if (author?.toLowerCase() === role) continue;
-            // For codex/claude, still enqueue even without manual company.json setup so relay auto-discovers by project.
-            if (!target && role === 'gemini') continue;
+            const author = /^\s*-\s*\[[^\]]+\]\s*(Claude|Codex(?:[- ](?:Desktop|CLI))?|Gemini)(?:\s*\([^)]*\))?:/i.exec(line)?.[1];
+            if (author && normalizeBossRole(author.replace(/ /g, '-')) === role) continue;
+            // An absent roster is not a reason to drop intent; unresolved events remain queued.
             this.enqueue({event: randomUUID(), role, target, file, task: task.id, line: line.trim(), identity, since: Date.now()});
           }
         }
@@ -73,8 +111,64 @@ export class CompanyBell {
   enqueue(event: BellEvent): void {
     this.db.prepare('INSERT INTO events VALUES(?,?)').run(event.event, JSON.stringify(event));
   }
-  pending(identity: string): BellEvent[] {
-    return this.db.prepare('SELECT body FROM events ORDER BY rowid').all().map(r => JSON.parse(String(r.body)) as BellEvent).filter(e => e.identity === identity);
+  private events(identity: string): BellEvent[] {
+    return this.db.prepare('SELECT body FROM events ORDER BY rowid').all()
+      .map(r => JSON.parse(String(r.body)) as BellEvent).filter(e => e.identity === identity);
   }
-  done(event: BellEvent): void {this.db.prepare('DELETE FROM events WHERE id=?').run(event.event);}
+  pending(identity: string): BellEvent[] {
+    return this.events(identity).filter(e => !e.delivery || e.delivery === 'queued');
+  }
+  /** An attempt is held even across process restart until its outcome is known. */
+  held(identity: string): BellEvent[] {
+    return this.events(identity).filter(e => e.delivery === 'uncertain');
+  }
+  private read(event: BellEvent): {body: string; event: BellEvent} | undefined {
+    const row = this.db.prepare('SELECT body FROM events WHERE id=?').get(event.event);
+    if (!row) return undefined;
+    const body = String(row.body), current = JSON.parse(body) as BellEvent;
+    return current.identity === event.identity ? {body, event: current} : undefined;
+  }
+  private replace(body: string, event: BellEvent): boolean {
+    return Number(this.db.prepare('UPDATE events SET body=? WHERE id=? AND body=?')
+      .run(JSON.stringify(event), event.event, body).changes) === 1;
+  }
+  private resolve(event: BellEvent, clients: AgentRegistration[], begin: boolean): ResolvedBell | undefined {
+    const row = this.read(event);
+    if (!row) return undefined;
+    const current = row.event, target = bellTarget(current, clients);
+    if (!target) return undefined;
+    const destination = destinationFor(current, target);
+    if (!destination) return undefined;
+    const next: BellEvent = {...current, destination: current.destination ?? destination, delivery: 'queued'};
+    if (begin) {
+      next.delivery = 'uncertain';
+      next.attempt = randomUUID();
+    }
+    if (!this.replace(row.body, next)) return undefined;
+    return {event: next, target};
+  }
+  /** Persist the binding as soon as resolution succeeds, before waiting for availability. */
+  pin(event: BellEvent, clients: AgentRegistration[]): ResolvedBell | undefined {
+    return this.resolve(event, clients, false);
+  }
+  /** Claim before invoking the transport. A crash or unknown ACK cannot cause replay. */
+  beginDelivery(event: BellEvent, clients: AgentRegistration[]): ResolvedBell | undefined {
+    return this.resolve(event, clients, true);
+  }
+  /** Only a definitive transport rejection (no acceptance possible) permits retry. */
+  retryRejected(event: BellEvent): boolean {
+    const row = this.read(event);
+    if (!row || row.event.delivery !== 'uncertain' || !event.attempt || row.event.attempt !== event.attempt) return false;
+    const next: BellEvent = {...row.event, delivery: 'queued'};
+    delete next.attempt;
+    return this.replace(row.body, next);
+  }
+  /** Retain terminal tombstones so an accepted event ID cannot be queued again. */
+  done(event: BellEvent): void {
+    const row = this.read(event);
+    if (!row || row.event.delivery === 'accepted') return;
+    if (row.event.delivery === 'uncertain' && (!event.attempt || row.event.attempt !== event.attempt)) return;
+    if (row.event.delivery !== 'uncertain' && event.attempt) return;
+    this.replace(row.body, {...row.event, delivery: 'accepted'});
+  }
 }
