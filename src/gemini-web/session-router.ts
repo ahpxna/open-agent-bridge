@@ -257,14 +257,59 @@ export function pairedClaude(sender:AgentRegistration,agents:AgentRegistration[]
   if(matches.length!==1)throw Error('Exact imported Claude registration missing or ambiguous; routing held');
   return matches[0];
 }
-export interface ThreadApi {
-  read(id:string):Promise<{id:string;cwd:string}>;
-  create(cwd:string):Promise<string>;
-  name(id:string,title:string):Promise<void>;
+/** Optional metadata from an already-bound target. A path is only a consistency
+ * check against configured homes, never a new home supplied by the caller. */
+export interface CodexRpcContext {
+  codexTwin?: CodexTwin;
+  codexHome?: string;
 }
-/** Official app-server JSON-RPC on its local control socket. No private DB writes. */
-export async function daemonRpc(method:string,params:Record<string,unknown>,socketPath=codexDaemonSocketPath()):Promise<any> {
-  if (!socketPath) throw Error('Codex app-server is not running');
+export interface ThreadApi {
+  read(id:string,context?:CodexRpcContext):Promise<{id:string;cwd:string}>;
+  create(cwd:string,context?:CodexRpcContext):Promise<string>;
+  name(id:string,title:string,context?:CodexRpcContext):Promise<void>;
+}
+type RpcCall = [string,Record<string,unknown>];
+type ResolvedRpcContext = { codexTwin: CodexTwin; codexHome: string };
+
+/** Resolve once per batch, before connecting or spawning. Legacy calls must
+ * identify an exact persisted thread; a new thread requires an explicit twin. */
+function resolveRpcContext(calls:RpcCall[],context?:CodexRpcContext):ResolvedRpcContext {
+  const checked=validateCodexTwinHome(context?.codexTwin,context?.codexHome);
+  if(!checked.ok)throw Error(`Codex RPC routing held: ${checked.detail}`);
+  const ids=new Set<string>();
+  for(const [,params] of calls){
+    if(params.threadId===undefined)continue;
+    if(typeof params.threadId!=='string'||!uuid.test(params.threadId))throw Error('Codex RPC routing held: invalid thread ID');
+    ids.add(params.threadId);
+  }
+  if(checked.twin&&checked.home){
+    for(const id of ids){
+      if(readRolloutMetaInHome(id,checked.home)==='mismatch')throw Error(`Codex RPC routing held: rollout mismatch for ${id}`);
+    }
+    return {codexTwin:checked.twin,codexHome:checked.home};
+  }
+  let resolved:ResolvedRpcContext|undefined;
+  for(const id of ids){
+    const origin=resolveCodexThreadOrigin(id);
+    if(origin.status!=='resolved')throw Error(`Codex RPC routing held: ${origin.reason}`);
+    if(resolved&&resolved.codexHome!==origin.home)throw Error('Codex RPC routing held: batch spans Codex homes');
+    resolved={codexTwin:origin.twin,codexHome:origin.home};
+  }
+  if(!resolved)throw Error('Codex RPC routing held: explicit twin required without a verified thread');
+  return resolved;
+}
+function rpcSocket(context:ResolvedRpcContext):string|null {
+  const socket=codexDaemonSocketPath({...process.env,CODEX_HOME:context.codexHome});
+  if(socket&&realpathSync(socket)!==socket)throw Error('Codex RPC routing held: control socket resolves outside its canonical path');
+  return socket;
+}
+/** Official app-server JSON-RPC on its exact local control socket. The old
+ * socket argument remains accepted only if it matches the resolved home. */
+export async function daemonRpc(method:string,params:Record<string,unknown>,contextOrSocket?:CodexRpcContext|string|null,context?:CodexRpcContext):Promise<any> {
+  const resolved=resolveRpcContext([[method,params]],typeof contextOrSocket==='object'&&contextOrSocket!==null?contextOrSocket:context);
+  const socketPath=rpcSocket(resolved);
+  if(typeof contextOrSocket==='string'&&contextOrSocket!==socketPath)throw Error('Codex RPC routing held: socket/home mismatch');
+  if(contextOrSocket===null||!socketPath)throw Error('Codex app-server is not running for the resolved home');
   return new Promise((resolve,reject)=>{
     const ws=new WebSocket(`ws+unix://${socketPath}:/`);let settled=false;
     const finish=(error?:Error,result?:unknown)=>{if(settled)return;settled=true;clearTimeout(timer);ws.close();error?reject(error):resolve(result);};
@@ -283,15 +328,16 @@ export async function daemonRpc(method:string,params:Record<string,unknown>,sock
 /** Metadata operations may use a short-lived stdio app-server when Desktop owns
  * the runtime without exposing the CLI daemon socket. Inference goes through
  * `codex exec resume` on the exact persisted chat (dispatcher codexExec). */
-export async function stdioRpc(binary:string,method:string,params:Record<string,unknown>):Promise<any>{
-  return (await stdioCalls(binary,[[method,params]]))[0];
+export async function stdioRpc(binary:string,method:string,params:Record<string,unknown>,context?:CodexRpcContext):Promise<any>{
+  return (await stdioCalls(binary,[[method,params]],context))[0];
 }
 /** Several calls in ONE short-lived app-server, e.g. thread/resume then
  * thread/name/set: a fresh process has no thread loaded, so a lone
  * name/set fails with "thread not loaded". */
-export async function stdioCalls(binary:string,calls:[string,Record<string,unknown>][]):Promise<any[]>{
+export async function stdioCalls(binary:string,calls:RpcCall[],context?:CodexRpcContext):Promise<any[]>{
+  const resolved=resolveRpcContext(calls,context);
   return new Promise((resolve,reject)=>{
-    const child=spawn(binary,['app-server','--stdio'],{stdio:['pipe','pipe','ignore']});let settled=false;
+    const child=spawn(binary,['app-server','--stdio'],{env:{...process.env,CODEX_HOME:resolved.codexHome},stdio:['pipe','pipe','ignore']});let settled=false;
     const lines=createInterface({input:child.stdout});const results:any[]=[];
     const finish=(error?:Error)=>{if(settled)return;settled=true;clearTimeout(timer);lines.close();child.stdin.end();child.kill();error?reject(error):resolve(results);};
     const timer=setTimeout(()=>finish(Error('Codex metadata RPC timed out; outcome may be uncertain')),30000);
@@ -311,13 +357,27 @@ export async function stdioCalls(binary:string,calls:[string,Record<string,unkno
   });
 }
 export function localThreads(binary='codex'):ThreadApi {
-  const rpc=(method:string,params:Record<string,unknown>)=>codexDaemonSocketPath()?daemonRpc(method,params):stdioRpc(binary,method,params);
+  const rpc=async(method:string,params:Record<string,unknown>,context?:CodexRpcContext)=>{
+    const resolved=resolveRpcContext([[method,params]],context);
+    const socket=rpcSocket(resolved);
+    return socket?daemonRpc(method,params,socket,resolved):stdioRpc(binary,method,params,resolved);
+  };
   return {
-    async read(threadId){return (await rpc('thread/read',{threadId,includeTurns:false})).thread;},
-    async create(cwd){const r=await rpc('thread/start',{cwd,model:'gpt-6-astra',sandbox:'workspace-write',approvalPolicy:'on-request',ephemeral:false});return r.thread.id;},
-    async name(threadId,name){
-      if(codexDaemonSocketPath()){await daemonRpc('thread/name/set',{threadId,name});return;}
-      await stdioCalls(binary,[['thread/resume',{threadId}],['thread/name/set',{threadId,name}]]);
+    async read(threadId,context){
+      const thread=(await rpc('thread/read',{threadId,includeTurns:false},context)).thread;
+      if(!thread||thread.id!==threadId||typeof thread.cwd!=='string')throw Error('Codex RPC routing held: thread response mismatch');
+      return thread;
+    },
+    async create(cwd,context){
+      const r=await rpc('thread/start',{cwd,model:'gpt-6-astra',sandbox:'workspace-write',approvalPolicy:'on-request',ephemeral:false},context);
+      return r.thread.id;
+    },
+    async name(threadId,name,context){
+      const calls:RpcCall[]=[['thread/resume',{threadId}],['thread/name/set',{threadId,name}]];
+      const resolved=resolveRpcContext(calls,context);
+      const socket=rpcSocket(resolved);
+      if(socket){await daemonRpc('thread/name/set',{threadId,name},socket,resolved);return;}
+      await stdioCalls(binary,calls,resolved);
     },
   };
 }
@@ -342,7 +402,7 @@ export class SessionRouter {
   }
   /** An operator explicitly repairs this exact source chat's broken/missing/stale
    * partner. Old chats are untouched. Reservation precedes external creation. */
-  async pair(sender:AgentRegistration,options:{thread?:string;fresh?:boolean;reason:string}):Promise<any>{
+  async pair(sender:AgentRegistration,options:{thread?:string;fresh?:boolean;reason:string} & CodexRpcContext):Promise<any>{
     const source=sender.sessionContext;
     if(source?.provider!=='claude'||!uuid.test(source.sessionId))throw Error('Exact Claude session required');
     if(!options.reason.trim()||!!options.thread===!!options.fresh)throw Error('Choose --thread or --fresh and supply a reason');
@@ -363,7 +423,7 @@ export class SessionRouter {
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
     try{
-      const thread=options.thread??await this.api.create(cwd);
+      const thread=options.thread??await this.api.create(cwd,{codexTwin:options.codexTwin,codexHome:options.codexHome});
       if(!uuid.test(thread))throw Error('Invalid created thread ID');
       this.db.exec('BEGIN IMMEDIATE');try{
         if(this.list().some(r=>r.source_key!==key&&r.thread_id===thread))throw Error('Codex chat already paired');
@@ -408,15 +468,12 @@ export class SessionRouter {
     this.db.prepare('INSERT OR IGNORE INTO conversation_routes VALUES(?,?,?,?)').run(conversation,identity,key,thread);
     if(this.conversation(conversation,identity)!==thread)throw Error('Conversation belongs to a different source session; routing held');
   }
-  async route(sender:AgentRegistration,conversation:string):Promise<string>{
+  async route(sender:AgentRegistration,conversation:string,createContext?:CodexRpcContext):Promise<string>{
     const source=sender.sessionContext;
     if(!source||!uuid.test(source.sessionId))throw Error('Missing exact source session ID; reconnect this chat MCP. No shared fallback.');
     const identity=sender.identity??'global';const cwd=canonical(sender.projectPath);
     if(source.provider==='codex'){
-      const thread=await this.api.read(source.sessionId).catch(error=>{
-        const cli=/not loaded|no rollout/i.test(String(error))?cliThreadMeta(source.sessionId):undefined;
-        if(!cli)throw error;return cli;
-      });
+      const thread=await this.api.read(source.sessionId,{codexTwin:source.codexTwin,codexHome:source.codexHome});
       if(thread.id!==source.sessionId||canonical(thread.cwd)!==cwd)throw Error('Codex source identity/cwd mismatch');
       this.remember(conversation,identity,'codex:'+source.sessionId,source.sessionId);return source.sessionId;
     }
@@ -433,7 +490,7 @@ export class SessionRouter {
       if(reservation.changes&&!imported){
         // Durable reservation BEFORE creation. A crash/timeout cannot create another chat on retry.
         try{
-          const thread=await this.api.create(cwd);if(!uuid.test(thread))throw Error('Invalid created thread ID');
+          const thread=await this.api.create(cwd,createContext);if(!uuid.test(thread))throw Error('Invalid created thread ID');
           this.db.prepare("UPDATE session_routes SET thread_id=?,state='bound' WHERE source_key=?").run(thread,key);
         }catch(error){this.db.prepare("UPDATE session_routes SET state='uncertain',detail=? WHERE source_key=? AND thread_id IS NULL").run(String(error),key);throw error;}
       }
