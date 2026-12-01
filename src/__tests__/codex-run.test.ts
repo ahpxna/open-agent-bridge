@@ -12,6 +12,7 @@ afterEach(() => { vi.unstubAllEnvs(); while (clean.length) clean.pop()!(); });
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'codex-run-')), statePath = join(root, 'queue'), now = new Date('2026-10-20T17:00:00.000Z').getTime();
   vi.stubEnv('CODEX_HOME', join(root, 'codex'));
+  vi.stubEnv('OAB_CODEX_CLI_HOME', join(root, 'other-account'));
   clean.push(() => rmSync(root, {recursive: true, force: true}));
   const status = () => { const n = new NativeWorkflow(statePath + '.native.sqlite', () => now, join(root, 'policy.json'), join(root, 'codex')); try { return {out: n.availabilityStatus(), notices: n.availabilityNotices()}; } finally { n.close(); } };
   const run = (code: number, tail: string, args = ['--json', 'fix it'], extra: Partial<CodexRunOptions> = {}) => {
@@ -74,12 +75,12 @@ describe('oab codex run', () => {
       try {
         await q.tick(saved.due-1);expect(q.list()[0].state).toBe('pending');
         // A real detached fixture process proves persisted launch/stdin/account behavior without a model call.
-        const otherHome=join(f.root,'other-account');
-        const fixtureId=q.enqueue({...saved,home:otherHome,thread:'02a15bb4-3b98-70f3-87f2-90680fd71911',due:f.now,binary:process.execPath,args:['-e',`const fs=require('node:fs');let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>{if(!fs.existsSync(process.argv[1])){fs.writeFileSync(process.argv[1],'attempted');console.log('ERROR: thread already has an active writer');return;}console.log(JSON.stringify({type:'turn.completed',home:process.env.CODEX_HOME,prompt:s,text:'usage limit reached was discussed'}));});`,join(f.root,'attempt')]});
-        const secondId=q.enqueue({...saved,home:otherHome,thread:'03a15bb4-3b98-70f3-87f2-90680fd71911',due:f.now-1,binary:process.execPath,args:['-e',`console.log('{"type":"turn.completed"}')`]});
+        const otherHome=join(f.root,'other-account'),firstThread='queued:02a15bb4-3b98-70f3-87f2-90680fd71911',secondThread='queued:03a15bb4-3b98-70f3-87f2-90680fd71911';
+        const fixtureId=q.enqueue({...saved,home:otherHome,codexTwin:'cli',thread:firstThread,due:f.now,binary:process.execPath,args:['-e',`const fs=require('node:fs');let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>{if(!fs.existsSync(process.argv[1])){fs.writeFileSync(process.argv[1],'attempted');console.log('ERROR: thread already has an active writer');return;}console.log(JSON.stringify({type:'turn.completed',home:process.env.CODEX_HOME,prompt:s,text:'usage limit reached was discussed'}));});`,join(f.root,'attempt')],start:{prompt:'first queued task'}});
+        const secondId=q.enqueue({...saved,home:otherHome,codexTwin:'cli',thread:secondThread,due:f.now-1,binary:process.execPath,args:['-e',`console.log('{"type":"turn.completed"}')`],start:{prompt:'second queued task'}});
         const attempt=()=>q.list().find(r=>r.id===fixtureId)!;
         await q.tick(f.now);
-        expect(q.held('02a15bb4-3b98-70f3-87f2-90680fd71911')).toBe(true);
+        expect(q.held(firstThread)).toBe(true);
         await vi.waitFor(async()=>{await q.tick(f.now);expect(attempt().state).toBe('pending');},{timeout:5000});
         expect(q.list().find(r=>r.id===secondId)!.state).toBe('pending'); // FIFO retains retry position.
         expect(q.list()[0].state).toBe('pending'); // The other account's future reset does not block this account.
