@@ -9,7 +9,7 @@ import {hasActiveMeetingWaiter} from './gemini-file-watch.js';
 import {GeminiWebWake} from './gemini-web-wake.js';
 import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
 import {archiveDone} from './meeting-file.js';
-import {bellTarget, CompanyBell} from './company-bell.js';
+import {CompanyBell} from './company-bell.js';
 import {CompanyRouter} from './company-router.js';
 import {bossTags, companyBoss, normalizeBossId, readCompany} from './company-roster.js';
 import {normalizeBossRole, type BossRole} from './boss-roles.js';
@@ -96,6 +96,7 @@ export class GeminiWebRelay {
   private healthy: boolean | null = null;
   private meetingWatch?:MeetingWatch;
   private chairless=new Set<string>();
+  private expiredBellEvents=new Set<string>();
   private meetingClients?:{at:number;list:LiveClient[]};
   private discoveredMeetings?:{at:number;list:string[]};
   private meetingArchivedAt?:number;
@@ -190,48 +191,102 @@ export class GeminiWebRelay {
     const candidates=[...new Set([...MeetingWatch.candidates(liveClients(this.meetingClients.list,o.identity)),...this.discoveredMeetings.list])];
     const runtime = dirname(statePath), roster = readCompany(runtime);
     const routed = (_file: string, line: string) => bossTags(line).some(role => role !== 'gemini' || !!companyBoss(roster, dirname(_file), role));
-    const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
     const bell = new CompanyBell(runtime);
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
         try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
       }
       const events = bell.pending(o.identity);
-      const offline = events.some(e => {const role=normalizeBossRole(e.role);return role==='claude'||role==='codex'||role==='codex-cli';})
-        ? await this.registry.listOfflineClients(o.identity) : [];
-      for (const event of events) {
+      const active = events.filter(event => {
+        if (Date.now() - event.since < 24 * 3_600_000) return true;
+        if (!this.expiredBellEvents.has(event.event)) {
+          this.expiredBellEvents.add(event.event);
+          console.error(`[company bell] expired undelivered event ${event.event} (${event.role}: ${event.target ?? 'unregistered'})`);
+        }
+        return false;
+      });
+      const needsOffline = active.some(event => {
+        const role = normalizeBossRole(event.role);
+        return role === 'codex' || role === 'codex-cli';
+      });
+      const offline = needsOffline ? await this.registry.listOfflineClients(o.identity) : [];
+      const livePool = liveClients(this.meetingClients.list, o.identity);
+      const clients = [...livePool, ...offline.filter(a => !livePool.some(l => l.agentId === a.agentId))];
+
+      // Pin every resolvable Codex destination before applying rest or online/offline policy.
+      // The outbox persists the exact identity/project/room/agent/twin/home/session binding.
+      const pinned = new Map<string, Awaited<ReturnType<CompanyBell['pin']>>>();
+      for (const event of active) {
+        const role = normalizeBossRole(event.role);
+        if (role !== 'codex' && role !== 'codex-cli') continue;
         try {
-          if (Date.now() - event.since >= 24 * 3_600_000) {
+          const resolved = bell.pin(event, clients);
+          const destination = resolved?.event.destination;
+          if (resolved && destination && destination.agentId === resolved.target.agentId &&
+              destination.identity === o.identity && destination.bossRole === role &&
+              destination.provider === 'codex' && destination.codexTwin && destination.codexHome) {
+            pinned.set(event.event, resolved);
+          }
+        } catch (error) {console.error('[company bell] pin ' + event.event + ': ' + String(error));}
+      }
+
+      const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
+      for (const event of active) {
+        try {
+          const role = normalizeBossRole(event.role);
+          if (role === 'gemini') {
+            if (resting.has(role) || !event.target || !event.file || !event.task) continue;
+            // enqueueCompanyWake commits the existing headless wake before the outbox is completed.
+            this.geminiWebWake().enqueueCompanyWake(normalizeBossId(role, event.target).slice(2), event.task, event.file);
             bell.done(event);
-            console.error(`[company bell] expired undelivered event ${event.event} (${event.role}: ${event.target ?? 'unregistered'})`);
             continue;
           }
-          const role=normalizeBossRole(event.role);
-          if(event.role!=='tracker'&&(!role||resting.has(role)))continue;
-          if(role==='gemini'){
-            if(!event.target||!event.file||!event.task)continue;
-            this.geminiWebWake().enqueueCompanyWake(normalizeBossId(role,event.target).slice(2),event.task,event.file);
-          }else{
-            const livePool=liveClients(this.meetingClients.list,o.identity);
-            const offPool=offline.filter(a=>!livePool.some(l=>l.agentId===a.agentId));
-            const currentTarget=event.target??(event.file&&role?companyBoss(roster,dirname(event.file),role):undefined);
-            const pool=role?wakePool([...livePool,...offPool],o.identity,role,event.file):[];
-            // The shared resolver owns chair selection. Restrict its candidates to exact role first;
-            // no provider-only fallback, including when a CLI target is not yet resolvable.
-            const resolved=role?bellTarget({...event,role,target:currentTarget},pool):undefined;
-            const binding=resolved&&role?wakeBinding(resolved,role):undefined;
-            if(role&&(!resolved||!binding||pool.filter(a=>
-              a.sessionContext?.sessionId.toLowerCase()===binding.targetSessionId.toLowerCase()).length!==1))continue;
-            const target=event.role==='tracker'?'codex-progress-tracker':resolved?.agentId;
-            if(!target)continue;
-            const sleeping=!!resolved&&!livePool.some(a=>a.agentId===resolved.agentId);
-            await this.deliver({messageId:'company-'+event.event,conversationId:'company-'+event.event,
-              fromAgentId:o.agentId,fromAgentName:'Agent Bridge (company)',toAgentId:target,identity:o.identity,
-              kind:'chat',createdAt:event.since,requiresAck:false,expectsResponse:false,
-              content:event.file?'gemini.md TASK '+event.task+' ('+event.file+'): '+event.line:event.line,
-              meta:{meetingWatch:true,file:event.file,taskId:event.task,...binding,...(sleeping?{wakeIfOffline:true}:{})}});
+          // Claude and non-boss/tracker events are deliberately not woken by this relay.
+          if (role !== 'codex' && role !== 'codex-cli') continue;
+          const resolved = pinned.get(event.event);
+          if (!resolved || resting.has(role)) continue;
+          const attempt = bell.beginDelivery(resolved.event, clients);
+          if (!attempt) continue;
+          const destination = attempt.event.destination;
+          if (!destination || destination.agentId !== attempt.target.agentId ||
+              destination.identity !== o.identity || destination.bossRole !== role) continue;
+          const sleeping = !livePool.some(a => a.agentId === attempt.target.agentId);
+          const message: ChannelMessage = {
+            messageId: 'company-' + attempt.event.event,
+            conversationId: 'company-' + attempt.event.event,
+            fromAgentId: o.agentId,
+            fromAgentName: 'Agent Bridge (company)',
+            toAgentId: attempt.target.agentId,
+            identity: destination.identity,
+            kind: 'chat',
+            createdAt: attempt.event.since,
+            requiresAck: false,
+            expectsResponse: false,
+            content: attempt.event.file
+              ? 'gemini.md TASK ' + attempt.event.task + ' (' + attempt.event.file + '): ' + attempt.event.line
+              : attempt.event.line,
+            meta: {
+              meetingWatch: true,
+              file: attempt.event.file,
+              taskId: attempt.event.task,
+              bossRole: destination.bossRole,
+              targetProvider: destination.provider,
+              targetSessionId: destination.sessionId,
+              targetProject: destination.projectPath,
+              ...(destination.codexTwin ? {codexTwin: destination.codexTwin} : {}),
+              ...(destination.codexHome ? {codexHome: destination.codexHome} : {}),
+              ...(sleeping ? {wakeIfOffline: true} : {}),
+            },
+          };
+          try {
+            await this.deliver(message);
+            // A resolved POST is the registry's durable acceptance; complete this exact attempt only.
+            bell.done(attempt.event);
+          } catch (error) {
+            // Transport errors are ambiguous (the registry may already have persisted the message).
+            // Keep the attempt uncertain; never retryRejected without a proven non-acceptance signal.
+            console.error('[company bell] uncertain delivery ' + attempt.event.event + ': ' + String(error));
           }
-          bell.done(event);
         } catch (error) {console.error('[company bell] ' + String(error));}
       }
     } finally {bell.close();}
@@ -255,7 +310,7 @@ export class GeminiWebRelay {
         if(watch.expired(w)){writeEvent({component:'relay',step:'meeting-watch',event:'wake_expired',outcome:'skip',message:`${w.file} TASK ${w.id}`,duration_ms:0});watch.done(w);continue;}
         if(!watch.current(w)){watch.done(w);continue;}
         const role=normalizeBossRole(w.provider);
-        if(!role||role==='gemini'||resting.has(role))continue;
+        if(!role||role==='gemini'||role==='claude'||resting.has(role))continue;
         const pool=wakePool(clients.filter(a=>a.healthy!==false),o.identity,role,w.file);
         const selected=chairTarget(pool,o.identity,w.file,w);
         const binding=selected?wakeBinding(selected,role):undefined;
