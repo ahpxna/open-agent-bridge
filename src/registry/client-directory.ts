@@ -422,7 +422,7 @@ export class ClientDirectory {
     const scopedKey = ClientDirectory.scopedSessionKey({ provider, sessionId, codexTwin: callerTwin });
     const bareKey = provider && sessionId ? `${provider}:${sessionId}` : null;
     const candidateAgentIds = new Set<string>();
-    if (params.agentId) candidateAgentIds.add(params.agentId);
+    if (params.agentId && (provider !== "codex" || self)) candidateAgentIds.add(params.agentId);
     const knownAgentIds = new Set<string>();
     const foreignAgentIds = new Set<string>();
     const bindings = new Set<string>();
