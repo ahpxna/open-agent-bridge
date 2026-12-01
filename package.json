@@ -9,14 +9,16 @@
   },
   "files": [
     "dist",
-    "bin"
+    "bin",
+    "plugins",
+    "drivers"
   ],
   "license": "MIT",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc && cp src/client/opencode-plugin/agent-bridge.ts dist/client/opencode-plugin/agent-bridge.ts && cp src/client/opencode-plugin/package.json dist/client/opencode-plugin/package.json",
+    "build": "tsc && cp src/client/opencode-plugin/agent-bridge.ts src/client/opencode-plugin/tui.ts dist/client/opencode-plugin/ && cp src/client/opencode-plugin/package.json dist/client/opencode-plugin/package.json && mkdir -p dist/client/pi-extension && cp src/client/pi-extension/agent-bridge.ts dist/client/pi-extension/agent-bridge.ts",
     "dev": "tsx src/cli/index.ts",
     "start": "node dist/cli/index.js",
     "clean": "rm -rf dist",
@@ -28,27 +30,29 @@
     "lint:fix": "biome check src/ --write"
   },
   "dependencies": {
-    "@anthropic-ai/claude-code": "^2.1.79",
+    "@anthropic-ai/claude-code": "^2.1.302",
     "@anthropic-ai/sdk": "^0.91.1",
-    "@clack/prompts": "^1.5.1",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@clack/prompts": "^1.8.1",
+    "@modelcontextprotocol/sdk": "^1.32.1",
     "@openai/codex-sdk": "^0.125.0",
-    "chalk": "^5.3.0",
-    "commander": "^13.0.0",
-    "express": "^5.2.1",
-    "glob": "^11.0.0",
-    "uuid": "^11.0.0",
-    "ws": "^8.18.0",
-    "zod": "^3.25.0"
+    "@playwright/mcp": "0.0.83",
+    "chalk": "^5.6.2",
+    "commander": "^13.1.0",
+    "express": "^5.3.0",
+    "glob": "^11.1.0",
+    "playwright-core": "1.64.0-alpha-1790635538000",
+    "uuid": "^11.1.1",
+    "ws": "^8.22.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.4.11",
-    "@types/express": "^5.0.0",
-    "@types/node": "^22.0.0",
+    "@biomejs/biome": "^2.5.15",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.5",
     "@types/uuid": "^10.0.0",
-    "@types/ws": "^8.5.0",
-    "tsx": "^4.19.0",
-    "typescript": "^5.7.0",
-    "vitest": "^4.1.4"
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
   }
 }

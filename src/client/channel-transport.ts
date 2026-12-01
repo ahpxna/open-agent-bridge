@@ -42,6 +42,7 @@ export class ChannelTransport {
     };
     const response = await fetch(`${this.registryUrl}/agents`, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(enriched),
     });
@@ -54,6 +55,7 @@ export class ChannelTransport {
   async deregisterClient(agentId: string): Promise<void> {
     const response = await fetch(`${this.registryUrl}/agents/${encodeURIComponent(agentId)}`, {
       method: "DELETE",
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!response.ok) {
@@ -64,6 +66,7 @@ export class ChannelTransport {
   async sendHeartbeat(agentId: string): Promise<void> {
     const response = await fetch(`${this.registryUrl}/agents/${encodeURIComponent(agentId)}/heartbeat`, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         agentId,
@@ -97,6 +100,7 @@ export class ChannelTransport {
   }): Promise<ChannelMessage> {
     const response = await fetch(`${this.registryUrl}/channel/messages`, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(message),
     });
@@ -111,6 +115,7 @@ export class ChannelTransport {
   async postChannelAck(ack: Omit<ChannelAck, "timestamp"> & { timestamp?: number }): Promise<void> {
     const response = await fetch(`${this.registryUrl}/channel/acks`, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         ...ack,

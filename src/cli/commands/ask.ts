@@ -32,6 +32,15 @@ export function registerAskCommand(program: Command): void {
           console.error(chalk.red(`Agent "${agentId}" not found`));
           process.exit(1);
         }
+        // Chat sessions have no A2A endpoint: only the registry relay reaches them.
+        if (!entry.url && !options.relay) {
+          console.error(
+            chalk.red(`"${entry.agentId}" is a chat session, not an A2A agent. `) +
+            `Send it a new message with --relay; to answer its question from this chat's shell, ` +
+            `use oab argon inbox, then oab argon reply.`,
+          );
+          process.exit(1);
+        }
 
         console.error(
           chalk.cyan(`[→ SENDING] `) +

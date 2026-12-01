@@ -1,0 +1,5 @@
+interface:
+  display_name: "Argon Team"
+  short_description: "Delegate bounded work to Argon automatically"
+policy:
+  allow_implicit_invocation: true

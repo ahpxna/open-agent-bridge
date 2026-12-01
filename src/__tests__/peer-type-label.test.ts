@@ -105,10 +105,13 @@ describe("getPeerTypeLabel", () => {
   it("maps each peerType to its human label", () => {
     const cases: Array<[Partial<RegistryEntry>, string]> = [
       [{ clientInfo: { clientName: "claude-code", clientVersion: "2.0" } }, "Claude Code"],
+      [{ clientInfo: { clientName: "claude-ai", clientVersion: "0.1.0" } }, "Claude Desktop"],
       [{ clientInfo: { clientName: "codex", clientVersion: "app-server-bridge" } }, "Codex bridge"],
       [{ clientInfo: { clientName: "codex-cli", clientVersion: "0.1" } }, "Codex inner"],
       [{ clientInfo: { clientName: "antigravity", clientVersion: "1.0" } }, "Antigravity inner"],
       [{ clientInfo: { clientName: "agy", clientVersion: "1.0" } }, "Antigravity inner"],
+      [{ clientInfo: { clientName: "chatgpt-worker", clientVersion: "chatgpt-worker" } }, "ChatGPT worker"],
+      [{ clientInfo: { clientName: "gemini-worker", clientVersion: "gemini-worker" } }, "Gemini worker"],
       [
         { agentId: "client-dashboard-ui", clientInfo: { clientName: "x", clientVersion: "y" } },
         "Dashboard UI",

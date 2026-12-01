@@ -26,7 +26,7 @@ export function registerRegistryCommand(program: Command): void {
         return;
       }
 
-      const server = new RegistryServer(port);
+      const server = new RegistryServer(port, { control: true, claudeResume: true });
       await server.start();
       console.log(chalk.green("✓") + ` Registry running on http://localhost:${port}`);
       const stop = async () => { await server.stop(); process.exit(0); };

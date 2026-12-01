@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type {
   ChannelAck,
   ChannelConversationListEntry,
@@ -10,16 +10,28 @@ import type {
   ChannelMessage,
 } from "../types/messages.js";
 
-function defaultDbPath(): string {
+export function defaultDbPath(): string {
   // Per-user, NOT process.cwd(): the registry is one shared daemon, and a
   // cwd-relative DB lands inside whatever project it happened to start from —
   // which then gets deleted under it (SQLITE_READONLY_DBMOVED, sends 500).
-  return resolve(homedir(), ".open-agent-bridge", "registry.sqlite");
+  return resolve(homedir(), "AgentBridge", "runtime", "registry", "registry.sqlite");
 }
 
 export class ChannelStore {
   private db: DatabaseSync;
   private readonly dbPath: string;
+  private readonly parsed = new Map<string, { stamp: string; messages: ChannelMessage[]; acknowledgements: ChannelAck[] }>();
+  /** Compiled statements, reused across polls instead of compiling the same SQL on every call. */
+  private readonly statements = new Map<string, StatementSync>();
+
+  private q(sql: string): StatementSync {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
 
   constructor(dbPath = defaultDbPath()) {
     this.dbPath = dbPath;
@@ -67,7 +79,10 @@ export class ChannelStore {
    *  Reopening recreates the file + schema and retries once; the prior history
    *  is already gone with the deleted inode, but the registry keeps serving
    *  instead of 500ing on every send until a manual restart. */
-  private writable<T>(fn: () => T): T {
+  private writable<T>(fn: () => T, conversationIds?: readonly string[]): T {
+    // Forget only what this write touches; without ids, forget everything.
+    if (conversationIds) for (const id of conversationIds) this.parsed.delete(id);
+    else this.parsed.clear();
     try {
       return fn();
     } catch (err) {
@@ -89,13 +104,14 @@ export class ChannelStore {
         // Old handle already unusable.
       }
       this.db = next;
+      this.statements.clear();
       return fn();
     }
   }
 
   /** Look up an existing message by id, regardless of conversation. */
   getMessage(messageId: string): ChannelMessage | undefined {
-    const row = this.db.prepare(`
+    const row = this.q(`
       SELECT payload_json
       FROM channel_messages
       WHERE message_id = ?
@@ -130,7 +146,7 @@ export class ChannelStore {
     };
 
     this.writable(() =>
-      this.db.prepare(`
+      this.q(`
         INSERT INTO channel_messages (message_id, conversation_id, created_at, payload_json)
         VALUES (?, ?, ?, ?)
       `).run(
@@ -139,6 +155,7 @@ export class ChannelStore {
         message.createdAt,
         JSON.stringify(message),
       ),
+      [message.conversationId],
     );
 
     return { message, created: true };
@@ -147,7 +164,7 @@ export class ChannelStore {
   addAck(ack: ChannelAck): ChannelAck {
     const ackId = randomUUID();
     this.writable(() =>
-      this.db.prepare(`
+      this.q(`
         INSERT INTO channel_acks (ack_id, conversation_id, message_id, timestamp, payload_json)
         VALUES (?, ?, ?, ?, ?)
       `).run(
@@ -157,46 +174,72 @@ export class ChannelStore {
         ack.timestamp,
         JSON.stringify(ack),
       ),
+      [ack.conversationId],
     );
     return ack;
   }
 
   getConversation(conversationId: string): ChannelConversationSnapshot | undefined {
     if (this.isConversationSuppressed(conversationId)) return undefined;
-    const messages = this.loadMessages(conversationId);
+    // Same stamp as listConversations, so a conversation polled by id is parsed once per change too.
+    const m = this.q(`
+      SELECT COUNT(*) AS n, MAX(created_at) AS last, MAX(rowid) AS top
+      FROM channel_messages WHERE conversation_id = ?
+    `).get(conversationId) as { n: number; last: number; top: number };
+    if (!m.n) return undefined;
+    const a = this.q(`
+      SELECT COUNT(*) AS n, MAX(rowid) AS top
+      FROM channel_acks WHERE conversation_id = ?
+    `).get(conversationId) as { n: number; top: number };
+    const { messages, acknowledgements } = this.loadParsed(
+      conversationId,
+      `${m.n}:${m.last}:${m.top}|${a.n ? `${a.n}:${a.top}` : ""}`,
+    );
     if (messages.length === 0) return undefined;
 
-    return {
-      conversationId,
-      messages,
-      acknowledgements: this.loadAcks(conversationId),
-    };
+    return { conversationId, messages, acknowledgements };
   }
 
   listConversations(filter?: { pendingOnly?: boolean }): ChannelConversationListEntry[] {
-    const rows = this.db.prepare(`
-      SELECT conversation_id
+    // Every inbox poll lists all conversations. One grouped pass per table (served by the
+    // conversation indexes) gives each conversation a stamp; only a conversation whose stamp
+    // moved (rows added, removed or retried, by us or by another connection) is read and
+    // parsed again. Newest conversation first.
+    const rows = this.q(`
+      SELECT conversation_id AS id, COUNT(*) AS n, MAX(created_at) AS last, MAX(rowid) AS top
       FROM channel_messages
-      ORDER BY created_at DESC
-    `).all() as Array<{ conversation_id: string }>;
+      GROUP BY conversation_id
+      ORDER BY last DESC, top DESC
+    `).all() as Array<{ id: string; n: number; last: number; top: number }>;
+    const ackStamps = new Map(
+      (this.q(`
+        SELECT conversation_id AS id, COUNT(*) AS n, MAX(rowid) AS top
+        FROM channel_acks
+        GROUP BY conversation_id
+      `).all() as Array<{ id: string; n: number; top: number }>).map((a) => [a.id, `${a.n}:${a.top}`]),
+    );
+    const suppressed = new Set(
+      (this.q(`SELECT conversation_id AS id FROM channel_suppressed_conversations`).all() as Array<{ id: string }>)
+        .map((r) => r.id),
+    );
 
-    const seen = new Set<string>();
     const entries: ChannelConversationListEntry[] = [];
-
+    const live = new Set<string>();
     for (const row of rows) {
-      if (seen.has(row.conversation_id)) continue;
-      seen.add(row.conversation_id);
-      if (this.isConversationSuppressed(row.conversation_id)) continue;
+      live.add(row.id);
+      if (suppressed.has(row.id)) continue;
 
-      const messages = this.loadMessages(row.conversation_id);
+      const stamp = `${row.n}:${row.last}:${row.top}|${ackStamps.get(row.id) ?? ""}`;
+      const { messages, acknowledgements } = this.loadParsed(row.id, stamp);
       if (messages.length === 0) continue;
-      const acknowledgements = this.loadAcks(row.conversation_id);
-      const entry = this.summarizeConversation(row.conversation_id, messages, acknowledgements);
+      const entry = this.summarizeConversation(row.id, messages, acknowledgements);
 
       if (filter?.pendingOnly && !entry.pendingReply) continue;
 
       entries.push(entry);
     }
+    // Conversations deleted elsewhere leave the cache too.
+    for (const id of this.parsed.keys()) if (!live.has(id)) this.parsed.delete(id);
 
     return entries;
   }
@@ -211,7 +254,7 @@ export class ChannelStore {
    *  refreshed via every new inbound message, so the cutoff effectively measures
    *  "time since last activity". */
   deleteConversationsOlderThan(cutoff: number): number {
-    const stale = this.db.prepare(`
+    const stale = this.q(`
       SELECT conversation_id, MAX(created_at) AS last_activity
       FROM channel_messages
       GROUP BY conversation_id
@@ -223,15 +266,15 @@ export class ChannelStore {
     // Statements prepared inside the callback so a self-heal reopen re-prepares
     // them against the fresh handle instead of the closed one.
     this.writable(() => {
-      const deleteMessages = this.db.prepare(`DELETE FROM channel_messages WHERE conversation_id = ?`);
-      const deleteAcks = this.db.prepare(`DELETE FROM channel_acks WHERE conversation_id = ?`);
-      const deleteSuppressed = this.db.prepare(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
+      const deleteMessages = this.q(`DELETE FROM channel_messages WHERE conversation_id = ?`);
+      const deleteAcks = this.q(`DELETE FROM channel_acks WHERE conversation_id = ?`);
+      const deleteSuppressed = this.q(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
       for (const row of stale) {
         deleteMessages.run(row.conversation_id);
         deleteAcks.run(row.conversation_id);
         deleteSuppressed.run(row.conversation_id);
       }
-    });
+    }, stale.map((row) => row.conversation_id));
     return stale.length;
   }
 
@@ -252,15 +295,15 @@ export class ChannelStore {
     if (candidates.length === 0) return 0;
 
     this.writable(() => {
-      const deleteMessages = this.db.prepare(`DELETE FROM channel_messages WHERE conversation_id = ?`);
-      const deleteAcks = this.db.prepare(`DELETE FROM channel_acks WHERE conversation_id = ?`);
-      const deleteSuppressed = this.db.prepare(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
+      const deleteMessages = this.q(`DELETE FROM channel_messages WHERE conversation_id = ?`);
+      const deleteAcks = this.q(`DELETE FROM channel_acks WHERE conversation_id = ?`);
+      const deleteSuppressed = this.q(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
       for (const id of candidates) {
         deleteMessages.run(id);
         deleteAcks.run(id);
         deleteSuppressed.run(id);
       }
-    });
+    }, candidates);
     return candidates.length;
   }
 
@@ -273,8 +316,7 @@ export class ChannelStore {
     const entries = this.listConversations();
     for (const entry of entries) {
       if (!entry.expired) continue;
-      const messages = this.loadMessages(entry.conversationId);
-      const acks = this.loadAcks(entry.conversationId);
+      const { messages, acknowledgements: acks } = this.loadParsed(entry.conversationId);
       const latestAckByMessage = new Map<string, ChannelAck>();
       for (const ack of acks) latestAckByMessage.set(ack.messageId, ack);
       for (const msg of messages) {
@@ -289,7 +331,7 @@ export class ChannelStore {
   }
 
   retryMessage(conversationId: string, messageId: string): ChannelMessage | undefined {
-    const row = this.db.prepare(`
+    const row = this.q(`
       SELECT payload_json
       FROM channel_messages
       WHERE conversation_id = ? AND message_id = ?
@@ -305,11 +347,12 @@ export class ChannelStore {
     };
 
     const result = this.writable(() =>
-      this.db.prepare(`
+      this.q(`
         UPDATE channel_messages
         SET created_at = ?, payload_json = ?
         WHERE message_id = ?
       `).run(retried.createdAt, JSON.stringify(retried), messageId),
+      [conversationId],
     );
     // Post-heal the row may be gone (fresh DB): report not-found, not success.
     if (Number(result.changes ?? 0) === 0) return undefined;
@@ -318,7 +361,7 @@ export class ChannelStore {
   }
 
   suppressConversation(conversationId: string): boolean {
-    const exists = this.db.prepare(`
+    const exists = this.q(`
       SELECT 1
       FROM channel_messages
       WHERE conversation_id = ?
@@ -327,26 +370,28 @@ export class ChannelStore {
     if (!exists) return false;
 
     this.writable(() =>
-      this.db.prepare(`
+      this.q(`
         INSERT OR REPLACE INTO channel_suppressed_conversations (conversation_id, suppressed_at)
         VALUES (?, ?)
       `).run(conversationId, Date.now()),
+      [conversationId],
     );
     return true;
   }
 
   reviveConversation(conversationId: string): boolean {
     const result = this.writable(() =>
-      this.db.prepare(`
+      this.q(`
         DELETE FROM channel_suppressed_conversations
         WHERE conversation_id = ?
       `).run(conversationId),
+      [conversationId],
     );
     return Number(result.changes ?? 0) > 0;
   }
 
   isConversationSuppressed(conversationId: string): boolean {
-    const row = this.db.prepare(`
+    const row = this.q(`
       SELECT 1
       FROM channel_suppressed_conversations
       WHERE conversation_id = ?
@@ -355,8 +400,19 @@ export class ChannelStore {
     return Boolean(row);
   }
 
+  /** A conversation's history as listConversations reads it: every worker's inbox poll lists all
+   *  conversations, so each one is parsed once per change instead of once per poll. */
+  private loadParsed(conversationId: string, stamp?: string): { messages: ChannelMessage[]; acknowledgements: ChannelAck[] } {
+    let hit = this.parsed.get(conversationId);
+    if (!hit || (stamp !== undefined && hit.stamp !== stamp)) {
+      hit = { stamp: stamp ?? "", messages: this.loadMessages(conversationId), acknowledgements: this.loadAcks(conversationId) };
+      this.parsed.set(conversationId, hit);
+    }
+    return hit;
+  }
+
   private loadMessages(conversationId: string): ChannelMessage[] {
-    const rows = this.db.prepare(`
+    const rows = this.q(`
       SELECT payload_json
       FROM channel_messages
       WHERE conversation_id = ?
@@ -367,7 +423,7 @@ export class ChannelStore {
   }
 
   private loadAcks(conversationId: string): ChannelAck[] {
-    const rows = this.db.prepare(`
+    const rows = this.q(`
       SELECT payload_json
       FROM channel_acks
       WHERE conversation_id = ?

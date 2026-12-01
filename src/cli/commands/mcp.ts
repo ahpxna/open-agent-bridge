@@ -1,5 +1,8 @@
 // open-agent-bridge mcp — MCP adapter for Claude Code, Codex, Antigravity CLI
 import { resolve } from "node:path";
+import {homedir} from 'node:os';
+import {startGeminiWorker} from '../../mcp/gemini-worker.js';
+import {runArgonCall} from '../../mcp/argon-tools.js';
 import type { Command } from "commander";
 import chalk from "chalk";
 import { McpAgentBridge } from "../../mcp/adapter.js";
@@ -13,6 +16,12 @@ import {
 
 export function registerMcpCommand(program: Command): void {
   const mcp = program.command("mcp").description("MCP adapter — connect open-agent-bridge to Claude Code, Codex, or Antigravity CLI");
+  mcp.command('gemini-worker').description('Worker-only local stdio MCP for the existing Gemini Mac Task chats; no automatic chat wakeup')
+    .option('--state <path>','Existing bridge queue',resolve(homedir(),'AgentBridge/runtime/gemini-web.sqlite'))
+    .action(async o=>startGeminiWorker(resolve(o.state)));
+
+  mcp.command('argon-call',{hidden:true}).description('Internal: run one argon tool call on the current build (for chat bridges started before a rebuild)')
+    .action(async()=>{let raw='';for await(const c of process.stdin)raw+=c;process.stdout.write('\n'+await runArgonCall(raw)+'\n');});
 
   // ── mcp start ─────────────────────────────────────────────────────────────
   mcp

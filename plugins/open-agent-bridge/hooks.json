@@ -1,0 +1,30 @@
+{
+  "open-agent-bridge": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "open-agent-bridge antigravity hook-session-start",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "open-agent-bridge antigravity hook-stop",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file|notebook_edit|delete_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "open-agent-bridge antigravity hook-pre-tool || echo '{\"decision\":\"ask\"}'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

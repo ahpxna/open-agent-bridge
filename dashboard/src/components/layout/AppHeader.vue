@@ -97,9 +97,11 @@ const statusLabel = computed(() => ({
 
 const registryUrl = computed(() => import.meta.env.VITE_REGISTRY_URL ?? "http://localhost:4999");
 const tabs = [
+  { to: "/company", label: "Công ty" },
   { to: "/", label: "agents" },
   { to: "/inbox", label: "inbox" },
   { to: "/plans", label: "plans" },
+  { to: "/control/workers", label: "Điều khiển" },
 ];
 
 const pendingCount = ref(0);

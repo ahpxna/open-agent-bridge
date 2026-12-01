@@ -1,0 +1,15 @@
+{
+  "name": "argon-team-local",
+  "owner": {
+    "name": "Personal Agent Bridge"
+  },
+  "plugins": [
+    {
+      "name": "argon-team",
+      "source": "./plugins/argon-team",
+      "version": "0.2.6",
+      "description": "Existing project chats, Claude objectives, Gemini Task proposals and Codex audit before apply."
+    }
+  ],
+  "description": "Automatic Argon workflow for the persistent local Agent Bridge"
+}

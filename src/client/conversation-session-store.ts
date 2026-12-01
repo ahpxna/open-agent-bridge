@@ -30,11 +30,24 @@ interface StoredConversationSession {
   messageTimers: Map<string, NodeJS.Timeout>;
 }
 
+const ACK_RANK: Record<ChannelDeliveryState, number> = {
+  queued: 0,
+  delivered_to_bridge: 1,
+  displayed_to_client: 2,
+  answered: 3,
+  failed: 3,
+};
+const MESSAGE_ACK_STATES_MAX = 10_000;
+
 export class ConversationSessionStore {
   private readonly recentMessageTtlMs: number;
   private readonly messages = new Map<string, ChannelMessage>();
   private readonly conversations = new Map<string, StoredConversationSession>();
   private readonly deletedConversationIds = new Set<string>();
+  /** Furthest delivery state per message. A conversation's lastAckState belongs to whichever
+   *  message was acked last, e.g. the receipt of the reply itself, so a sender waiting for
+   *  its own message must look here. */
+  private readonly messageAckStates = new Map<string, ChannelDeliveryState>();
 
   constructor(options: ConversationSessionStoreOptions = {}) {
     this.recentMessageTtlMs = options.recentMessageTtlMs ?? 3_600_000;
@@ -100,6 +113,14 @@ export class ConversationSessionStore {
     }
     const session = this.ensureConversation(ack.conversationId);
     session.state.lastAckState = ack.state;
+    const prior = this.messageAckStates.get(ack.messageId);
+    if (!prior || ACK_RANK[ack.state] >= ACK_RANK[prior]) {
+      this.messageAckStates.delete(ack.messageId);
+      this.messageAckStates.set(ack.messageId, ack.state);
+      if (this.messageAckStates.size > MESSAGE_ACK_STATES_MAX) {
+        this.messageAckStates.delete(this.messageAckStates.keys().next().value!);
+      }
+    }
 
     if (ack.state === "answered" || ack.state === "failed") {
       this.removePendingMessageId(session.state, ack.messageId);
@@ -114,6 +135,14 @@ export class ConversationSessionStore {
 
   getMessage(messageId: string): ChannelMessage | undefined {
     return this.messages.get(messageId);
+  }
+
+  /** How far one message got; a reply to it counts as `answered` even before that ack arrives. */
+  getMessageAckState(conversationId: string, messageId: string): ChannelDeliveryState | undefined {
+    const state = this.messageAckStates.get(messageId);
+    if (state === "answered" || state === "failed") return state;
+    if (this.listMessages(conversationId).some((m) => m.replyTo === messageId)) return "answered";
+    return state;
   }
 
   getConversation(conversationId: string): ConversationSessionState | undefined {
