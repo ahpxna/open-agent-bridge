@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { deliverViaClaudeInboxSocket } from "../client/claude-inbox-socket.js";
 import { DefaultClientProfileResolver } from "../client/client-profile-resolver.js";
-import { hostInboxSocketPath, listenHostInbox, parentHostInboxSocket } from "../client/host-inbox-socket.js";
+import { hostInboxSocketPath, listenHostInbox, parentHostInboxSocket, pinHostInboxScope } from "../client/host-inbox-socket.js";
 
 // Sockets live under a temp XDG_RUNTIME_DIR, never the real one.
 let runtime: string;
@@ -72,6 +72,44 @@ describe("host inbox socket", () => {
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(statSync(join(path, "..")).mode & 0o777).toBe(0o700);
     expect(parentHostInboxSocket(env)).toBe(path);
+    const project = join(runtime, "project");
+    const alias = join(runtime, "project-link");
+    const other = join(runtime, "other-project");
+    mkdirSync(project);
+    mkdirSync(other);
+    symlinkSync(project, alias, "dir");
+    const pinned = pinHostInboxScope(alias);
+    const otherScope = pinHostInboxScope(other);
+    expect(pinned).not.toBeNull();
+    expect(otherScope).not.toBeNull();
+    expect(pinned).toBe(pinHostInboxScope(project));
+    expect(otherScope).not.toBe(pinned);
+    const scoped = hostInboxSocketPath(process.ppid, env, pinned!);
+    const otherPath = hostInboxSocketPath(process.ppid, env, otherScope!);
+    expect(scoped).not.toBe(path);
+    expect(parentHostInboxSocket(env, pinned)).toBeNull(); // no unscoped fallback
+    expect(parentHostInboxSocket(env, pinHostInboxScope(join(runtime, "missing")))).toBeNull();
+    expect(pinHostInboxScope("relative")).toBeNull();
+    expect(pinHostInboxScope(path)).toBeNull(); // not a directory
+    const { createServer } = await import("node:net");
+    const a = createServer();
+    const b = createServer();
+    try {
+      await new Promise<void>((resolve, reject) => a.once("error", reject).listen(scoped, resolve));
+      await new Promise<void>((resolve, reject) => b.once("error", reject).listen(otherPath, resolve));
+      expect(parentHostInboxSocket(env, pinned)).toBe(scoped); // late listener discovered
+      rmSync(alias);
+      symlinkSync(other, alias, "dir");
+      expect(pinHostInboxScope(alias)).toBe(otherScope);
+      expect(parentHostInboxSocket(env, pinned)).toBe(scoped); // registration cannot switch to B
+      await new Promise<void>((resolve) => a.close(() => resolve()));
+      expect(parentHostInboxSocket(env, pinned)).toBeNull(); // B and pi remain listening
+      expect(parentHostInboxSocket(env, otherScope)).toBe(otherPath);
+      expect(parentHostInboxSocket(env)).toBe(path);
+    } finally {
+      if (a.listening) a.close();
+      if (b.listening) b.close();
+    }
     close();
     close = null;
     expect(parentHostInboxSocket(env)).toBeNull();
