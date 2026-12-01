@@ -206,16 +206,18 @@ const emit = defineEmits<{
   (e: "chat-agent", payload: ExactEndpoint & { provider: string; chatId: string; prompt: string }): void;
 }>();
 
-// Spacious 3D Isometric Campus Canvas
-const CANVAS_W = 1140;
-const CANVAS_H = 680;
-const COLS = 34;
-const ROWS = 26;
-const ISO_W = 30;
-const ISO_H = 15;
+// Ultra-Spacious 3D Isometric Campus Canvas + Perimeter Garden Promenade
+const CANVAS_W = 1200;
+const CANVAS_H = 720;
+const COLS = 42;
+const ROWS = 34;
+const ISO_W = 34;
+const ISO_H = 17;
+const MIN_ZOOM = 0.95;
+const MAX_ZOOM = 3.2;
 
-// Chair Throne Dais in grid coordinates (c=1..7, r=1..6)
-const CHAIR_GRID = { c1: 1, r1: 1, c2: 7, r2: 6 };
+// Chair Throne Dais in grid coordinates (c=1.5..8, r=1.5..7.5)
+const CHAIR_GRID = { c1: 1.5, r1: 1.5, c2: 8.0, r2: 7.5 };
 
 const FILTERS = [
   { id: "all", label: "Tất cả" },
@@ -250,6 +252,7 @@ interface OfficeChar extends LiveOfficeAgent {
   waitTicks: number;
   screenX: number;
   screenY: number;
+  labelRect?: { x: number; y: number; w: number; h: number };
 }
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
@@ -292,45 +295,63 @@ const canteenBossCount = computed(() => chars.value.filter(c => c.kind === "boss
 const napBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "nap").length);
 const selectedChar = computed(() => chars.value.find(c => c.id === selectedId.value));
 
-// Spacious 4-Zone Floor Plan Slots
+// Spacious 4-Zone Floor Plan Slots (wide gaps so characters & labels never clump)
 // 1. Top Executive Wing (12 prime desks for Gemini & active projects)
 const BOSS_SLOTS: TilePt[] = [
-  { c: 10, r: 2.5 }, { c: 14, r: 2.5 }, { c: 18, r: 2.5 }, { c: 22, r: 2.5 }, { c: 26, r: 2.5 }, { c: 30, r: 2.5 },
-  { c: 10, r: 6 }, { c: 14, r: 6 }, { c: 18, r: 6 }, { c: 22, r: 6 }, { c: 26, r: 6 }, { c: 30, r: 6 },
+  { c: 11.5, r: 3.2 }, { c: 16.5, r: 3.2 }, { c: 21.5, r: 3.2 }, { c: 26.5, r: 3.2 }, { c: 31.5, r: 3.2 }, { c: 36.5, r: 3.2 },
+  { c: 11.5, r: 7.8 }, { c: 16.5, r: 7.8 }, { c: 21.5, r: 7.8 }, { c: 26.5, r: 7.8 }, { c: 31.5, r: 7.8 }, { c: 36.5, r: 7.8 },
 ];
 // 2. Middle Staff & Batch Wing (14 workstations)
 const STAFF_SLOTS: TilePt[] = [
-  { c: 4, r: 11 }, { c: 8.5, r: 11 }, { c: 13, r: 11 }, { c: 17.5, r: 11 }, { c: 22, r: 11 }, { c: 26.5, r: 11 }, { c: 31, r: 11 },
-  { c: 4, r: 14.5 }, { c: 8.5, r: 14.5 }, { c: 13, r: 14.5 }, { c: 17.5, r: 14.5 }, { c: 22, r: 14.5 }, { c: 26.5, r: 14.5 }, { c: 31, r: 14.5 },
+  { c: 4.5, r: 13.0 }, { c: 10.0, r: 13.0 }, { c: 15.5, r: 13.0 }, { c: 21.0, r: 13.0 }, { c: 26.5, r: 13.0 }, { c: 32.0, r: 13.0 }, { c: 37.5, r: 13.0 },
+  { c: 4.5, r: 17.5 }, { c: 10.0, r: 17.5 }, { c: 15.5, r: 17.5 }, { c: 21.0, r: 17.5 }, { c: 26.5, r: 17.5 }, { c: 32.0, r: 17.5 }, { c: 37.5, r: 17.5 },
 ];
-// 3. Bottom-Left Canteen & Coffee Lounge (9 spacious dining seats)
+// 3. Bottom-Left Canteen & Coffee Lounge (12 spacious dining seats)
 const CANTEEN_TABLES: Array<{ c: number; r: number }> = [
-  { c: 5.5, r: 19 }, { c: 9.5, r: 19 }, { c: 13.5, r: 19 },
-  { c: 5.5, r: 22.5 }, { c: 9.5, r: 22.5 }, { c: 13.5, r: 22.5 },
+  { c: 7.0, r: 22.8 }, { c: 12.0, r: 22.8 }, { c: 17.0, r: 22.8 },
+  { c: 7.0, r: 26.8 }, { c: 12.0, r: 26.8 }, { c: 17.0, r: 26.8 },
+  { c: 7.0, r: 30.8 }, { c: 12.0, r: 30.8 }, { c: 17.0, r: 30.8 },
 ];
 const CANTEEN_SLOTS: TilePt[] = [
-  { c: 5.5, r: 20.1 }, { c: 9.5, r: 20.1 }, { c: 13.5, r: 20.1 },
-  { c: 5.5, r: 23.6 }, { c: 9.5, r: 23.6 }, { c: 13.5, r: 23.6 },
-  { c: 3.2, r: 20.1 }, { c: 3.2, r: 22.5 }, { c: 3.2, r: 24.4 },
-  { c: 7.5, r: 24.8 }, { c: 11.5, r: 24.8 }, { c: 15.2, r: 24.8 },
+  { c: 7.0, r: 24.0 }, { c: 12.0, r: 24.0 }, { c: 17.0, r: 24.0 },
+  { c: 7.0, r: 28.0 }, { c: 12.0, r: 28.0 }, { c: 17.0, r: 28.0 },
+  { c: 7.0, r: 32.0 }, { c: 12.0, r: 32.0 }, { c: 17.0, r: 32.0 },
+  { c: 3.5, r: 24.5 }, { c: 3.5, r: 28.2 }, { c: 3.5, r: 31.8 },
 ];
-// 4. Bottom-Right Nap Room (16 cozy 3D beds — plenty of room for Claude, Codex & old projects)
+// 4. Bottom-Right Nap Room (16 wide 3D beds — generous spacing between every sleeper)
 const NAP_BEDS: TilePt[] = [
-  { c: 19.5, r: 18.8 }, { c: 23, r: 18.8 }, { c: 26.5, r: 18.8 }, { c: 30, r: 18.8 },
-  { c: 19.5, r: 20.8 }, { c: 23, r: 20.8 }, { c: 26.5, r: 20.8 }, { c: 30, r: 20.8 },
-  { c: 19.5, r: 22.8 }, { c: 23, r: 22.8 }, { c: 26.5, r: 22.8 }, { c: 30, r: 22.8 },
-  { c: 19.5, r: 24.6 }, { c: 23, r: 24.6 }, { c: 26.5, r: 24.6 }, { c: 30, r: 24.6 },
+  { c: 24.0, r: 22.4 }, { c: 28.6, r: 22.4 }, { c: 33.2, r: 22.4 }, { c: 37.8, r: 22.4 },
+  { c: 24.0, r: 25.6 }, { c: 28.6, r: 25.6 }, { c: 33.2, r: 25.6 }, { c: 37.8, r: 25.6 },
+  { c: 24.0, r: 28.8 }, { c: 28.6, r: 28.8 }, { c: 33.2, r: 28.8 }, { c: 37.8, r: 28.8 },
+  { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
+];
+// Outer courtyard garden stroll waypoints for resting/canteen bosses
+const GARDEN_WALK_POINTS: TilePt[] = [
+  { c: -1.8, r: 10 }, { c: -1.8, r: 22 }, { c: -1.8, r: 32 },
+  { c: 10, r: 35.8 }, { c: 24, r: 35.8 }, { c: 38, r: 35.8 },
+  { c: 43.8, r: 28 }, { c: 43.8, r: 16 }, { c: 43.8, r: 5 },
 ];
 const PLANTS: TilePt[] = [
-  { c: 1.2, r: 1.2 }, { c: 32.8, r: 1.2 }, { c: 1.2, r: 15.6 }, { c: 32.8, r: 15.6 },
-  { c: 1.2, r: 24.8 }, { c: 16.2, r: 24.8 }, { c: 32.8, r: 24.8 },
+  { c: 1.2, r: 1.2 }, { c: 40.5, r: 1.2 }, { c: 1.2, r: 19.2 }, { c: 40.5, r: 19.2 },
+  { c: 1.2, r: 32.8 }, { c: 20.5, r: 32.8 }, { c: 40.5, r: 32.8 },
+  { c: -2.2, r: 4 }, { c: -2.2, r: 17 }, { c: -2.2, r: 30 },
+  { c: 44.2, r: 10 }, { c: 44.2, r: 24 }, { c: 20, r: 36.2 },
 ];
 
 // Projection helpers: Grid (c, r, z) <-> Canvas Screen (x, y)
 function isoOrigin() {
   return {
-    ox: CANVAS_W * 0.44 + camPan.value.x,
-    oy: 78 + camPan.value.y,
+    ox: CANVAS_W * 0.45 + camPan.value.x,
+    oy: 42 + camPan.value.y,
+  };
+}
+
+function clampPan(px: number, py: number, z = camZoom.value): { x: number; y: number } {
+  const maxX = Math.round(520 * z);
+  const maxY = Math.round(420 * z);
+  return {
+    x: Math.max(-maxX, Math.min(maxX, px)),
+    y: Math.max(-maxY, Math.min(maxY, py)),
   };
 }
 
@@ -352,7 +373,8 @@ function screenToGrid(mx: number, my: number): TilePt {
 }
 
 function adjustZoom(delta: number) {
-  camZoom.value = Math.max(0.62, Math.min(1.85, Number((camZoom.value + delta).toFixed(2))));
+  camZoom.value = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((camZoom.value + delta).toFixed(2))));
+  camPan.value = clampPan(camPan.value.x, camPan.value.y, camZoom.value);
 }
 
 function resetCamera() {
@@ -660,12 +682,21 @@ function canvasCoords(ev: MouseEvent): { mx: number; my: number } | null {
 function hitTestChar(ev: MouseEvent): OfficeChar | null {
   const pt = canvasCoords(ev);
   if (!pt) return null;
+  // 1. Check clickable deconflicted name tags first (front-most / selected priority)
+  const sortedByDepth = [...visibleChars.value].sort((a, b) => (b.c + b.r) - (a.c + a.r));
+  for (const c of sortedByDepth) {
+    const lr = c.labelRect;
+    if (lr && pt.mx >= lr.x && pt.mx <= lr.x + lr.w && pt.my >= lr.y && pt.my <= lr.y + lr.h) {
+      return c;
+    }
+  }
+  // 2. Check character bodies in reverse render order (front-most wins)
   let best: OfficeChar | null = null;
-  let bestDist = 28 * Math.max(0.8, camZoom.value);
-  for (const c of visibleChars.value) {
+  let bestDist = 26 * Math.max(0.85, Math.sqrt(camZoom.value));
+  for (const c of sortedByDepth) {
     const d = Math.min(
       Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 12 * camZoom.value)),
-      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 26 * camZoom.value)),
+      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 24 * camZoom.value)),
     );
     if (d < bestDist) {
       bestDist = d;
@@ -694,7 +725,7 @@ function onCanvasDown(ev: MouseEvent) {
     }
     return;
   }
-  // Dragging empty canvas pans the 3D camera
+  // Dragging empty canvas pans the 3D camera (clamped to campus bounds)
   isPanning.value = true;
   panStart.value = { x: pt.mx, y: pt.my, panX: camPan.value.x, panY: camPan.value.y };
 }
@@ -703,10 +734,10 @@ function onCanvasMove(ev: MouseEvent) {
   const pt = canvasCoords(ev);
   if (!pt) return;
   if (isPanning.value) {
-    camPan.value = {
-      x: panStart.value.panX + (pt.mx - panStart.value.x),
-      y: panStart.value.panY + (pt.my - panStart.value.y),
-    };
+    camPan.value = clampPan(
+      panStart.value.panX + (pt.mx - panStart.value.x),
+      panStart.value.panY + (pt.my - panStart.value.y),
+    );
     return;
   }
   if (dragCandidate.value) {
@@ -744,7 +775,7 @@ function onCanvasUp(ev: MouseEvent) {
 }
 
 function onCanvasWheel(ev: WheelEvent) {
-  adjustZoom(ev.deltaY < 0 ? 0.08 : -0.08);
+  adjustZoom(ev.deltaY < 0 ? 0.14 : -0.14);
 }
 
 function onStageLeave() {
@@ -840,6 +871,13 @@ function stepAnimation() {
         c.path = [{ c: c.home.c, r: c.home.r }];
         c.state = "walk";
       }
+    } else if (c.kind === "boss" && (c.zone === "canteen" || c.zone === "nap") && !c.resting && simTick % 160 === (c.animFrame % 160) && Math.random() < 0.18) {
+      // Occasional peaceful stroll around the outer garden promenade & back
+      const wp = GARDEN_WALK_POINTS[(simTick + c.animFrame) % GARDEN_WALK_POINTS.length]!;
+      c.path = [wp];
+      c.state = "walk";
+      c.pendingMode = "return";
+      c.waitTicks = 90;
     }
   }
 }
@@ -929,19 +967,19 @@ function draw3DNapBed(ctx: CanvasRenderingContext2D, c: number, r: number) {
 }
 
 function draw3DCoffeeBar(ctx: CanvasRenderingContext2D) {
-  // Espresso counter (c=1.6..4.2, r=17.4..18.5)
-  drawIsoBox(ctx, 1.6, 17.4, 2.6, 1.0, 12, 0, "#b45309", "#78350f", "#5c2708");
+  // Espresso counter in Canteen (c=1.8..4.8, r=21.2..22.3)
+  drawIsoBox(ctx, 1.8, 21.2, 3.0, 1.1, 12, 0, "#b45309", "#78350f", "#5c2708");
   // Espresso machine
-  drawIsoBox(ctx, 2.0, 17.55, 0.85, 0.65, 8, 12, "#475569", "#1e293b", "#334155");
+  drawIsoBox(ctx, 2.2, 21.35, 0.9, 0.7, 8, 12, "#475569", "#1e293b", "#334155");
   // Steam puffs
   const st = (simTick >> 3) % 3;
-  const sp = toIso(2.4, 17.8, 22 + st * 3);
+  const sp = toIso(2.65, 21.65, 22 + st * 3);
   ctx.fillStyle = "rgba(226, 232, 240, 0.6)";
   ctx.beginPath();
   ctx.arc(sp.x, sp.y, 2.5 * camZoom.value, 0, Math.PI * 2);
   ctx.fill();
   // Water cooler
-  drawIsoBox(ctx, 3.3, 17.6, 0.55, 0.55, 9, 12, "#38bdf8", "#0284c7", "#0369a1");
+  drawIsoBox(ctx, 3.8, 21.4, 0.6, 0.6, 9, 12, "#38bdf8", "#0284c7", "#0369a1");
 }
 
 function draw3DPlant(ctx: CanvasRenderingContext2D, p: TilePt) {
@@ -1031,22 +1069,98 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
     ctx.fillText("Zzz", px + 8 * s, py - (20 + drift * 14) * s);
   }
 
-  // Compact Floating Tag
-  const tag = c.kind === "owner" ? c.name : `${agentName(c)} ${c.projectName}`;
-  const fontSize = Math.max(8, Math.round(8.5 * s));
+}
+
+function compactTagText(c: OfficeChar): string {
+  if (c.kind === "owner") return c.name;
+  const proj = c.projectName.replace(/^\//, "");
+  if (camZoom.value >= 1.5 || c.id === selectedId.value || hoveredChar.value?.id === c.id) {
+    return `${agentName(c)} · ${proj}`.slice(0, 26);
+  }
+  const roleShort = c.provider === "gemini" ? "Gem"
+    : c.provider === "claude" ? "Cla"
+    : c.provider === "codex" ? (canonicalRole(c) === "codex-cli" ? "CLI" : "Cdx")
+    : "GPT";
+  return `${roleShort}·${proj.slice(0, 11)}`;
+}
+
+function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[]) {
+  const s = camZoom.value;
+  const fontSize = Math.max(8, Math.min(12, Math.round(8.5 * Math.sqrt(s))));
   ctx.font = `bold ${fontSize}px monospace`;
-  const shortTag = tag.slice(0, 22);
-  const tw = Math.max(40, ctx.measureText(shortTag).width + 8);
-  const th = fontSize + 4;
-  ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
-  ctx.fillRect(px - tw / 2, py - 38 * s - th / 2, tw, th);
-  ctx.strokeStyle = c.provider === "gemini" ? "rgba(59,130,246,0.65)" : c.provider === "claude" ? "rgba(16,185,129,0.65)" : c.crown ? "rgba(251,191,36,0.8)" : "rgba(148,163,184,0.3)";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(px - tw / 2, py - 38 * s - th / 2, tw, th);
-  ctx.fillStyle = c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : "#f1f5f9";
-  ctx.textAlign = "center";
-  ctx.fillText(shortTag, px, py - 38 * s + fontSize / 2 - 1);
-  ctx.textAlign = "left";
+  const pad = 4;
+  const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const overlaps = (a: { x: number; y: number; w: number; h: number }) =>
+    placed.some(b => !(a.x + a.w + pad < b.x || b.x + b.w + pad < a.x || a.y + a.h + pad < b.y || b.y + b.h + pad < a.y));
+
+  // Stable priority (selected first, then zone & fixed ID — never reshuffle on hover to prevent jitter)
+  const priority = (c: OfficeChar) =>
+    c.id === selectedId.value ? 0
+    : c.kind === "owner" ? 1
+    : c.zone === "office" ? 2
+    : c.zone === "canteen" ? 3 : 4;
+
+  const ordered = [...list].sort((a, b) => priority(a) - priority(b) || a.id.localeCompare(b.id));
+  const drawQueue: Array<{ c: OfficeChar; text: string; rect: { x: number; y: number; w: number; h: number }; nudged: boolean; ax: number; ay: number }> = [];
+
+  for (const c of ordered) {
+    const text = compactTagText(c);
+    const tw = Math.max(36, ctx.measureText(text).width + 8);
+    const th = fontSize + 5;
+    const anchorX = c.screenX;
+    const anchorY = c.screenY - 34 * s;
+    const clampX = (v: number) => Math.max(6, Math.min(CANVAS_W - tw - 6, v));
+    const clampY = (v: number) => Math.max(6, Math.min(CANVAS_H - th - 6, v));
+    let bx = clampX(anchorX - tw / 2);
+    let by = clampY(anchorY - th / 2);
+    let nudged = false;
+
+    if (overlaps({ x: bx, y: by, w: tw, h: th })) {
+      const offsets = [
+        [0, -(th + 5)], [0, -(th + 5) * 2], [tw * 0.6, -(th + 4)], [-tw * 0.6, -(th + 4)],
+        [0, -(th + 5) * 3], [tw * 0.8, 0], [-tw * 0.8, 0], [0, th + 18],
+      ];
+      for (const [ox, oy] of offsets) {
+        const cand = { x: clampX(bx + ox!), y: clampY(by + oy!), w: tw, h: th };
+        if (!overlaps(cand)) { bx = cand.x; by = cand.y; nudged = true; break; }
+      }
+    }
+    const rect = { x: bx, y: by, w: tw, h: th };
+    c.labelRect = rect;
+    placed.push(rect);
+    drawQueue.push({ c, text, rect, nudged, ax: anchorX, ay: anchorY });
+  }
+
+  // Draw hovered/selected last so focus tags always sit visually on top
+  drawQueue.sort((a, b) => {
+    const fa = (a.c.id === selectedId.value ? 2 : 0) + (a.c.id === hoveredChar.value?.id ? 1 : 0);
+    const fb = (b.c.id === selectedId.value ? 2 : 0) + (b.c.id === hoveredChar.value?.id ? 1 : 0);
+    return fa - fb;
+  });
+
+  for (const { c, text, rect, nudged, ax, ay } of drawQueue) {
+    if (nudged) {
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rect.x + rect.w / 2, rect.y + rect.h);
+      ctx.lineTo(ax, ay + 6 * s);
+      ctx.stroke();
+    }
+    const isFocus = c.id === selectedId.value || hoveredChar.value?.id === c.id;
+    ctx.fillStyle = isFocus ? "rgba(15, 23, 42, 0.96)" : "rgba(15, 23, 42, 0.85)";
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.strokeStyle = isFocus ? "#fbbf24"
+      : c.provider === "gemini" ? "rgba(59,130,246,0.75)"
+      : c.provider === "claude" ? "rgba(16,185,129,0.75)"
+      : c.crown ? "rgba(251,191,36,0.8)" : "rgba(148,163,184,0.35)";
+    ctx.lineWidth = isFocus ? 1.5 : 1;
+    ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.fillStyle = c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : "#f1f5f9";
+    ctx.textAlign = "center";
+    ctx.fillText(text, rect.x + rect.w / 2, rect.y + rect.h - 3.5);
+    ctx.textAlign = "left";
+  }
 }
 
 function drawBubble(ctx: CanvasRenderingContext2D, c: OfficeChar) {
@@ -1073,50 +1187,54 @@ function renderOffice() {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
-  // Deep space / studio backdrop
+  // Deep studio backdrop
   const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
-  grad.addColorStop(0, "#0b1120");
-  grad.addColorStop(1, "#0f172a");
+  grad.addColorStop(0, "#0b1220");
+  grad.addColorStop(1, "#0f1b2d");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
-  // 3D Base Slab thickness (gives floating 3D architectural diorama look)
+  // Outer Courtyard Garden Promenade (walking path around the campus for resting bosses)
+  drawIsoBox(ctx, -3.5, -2.5, COLS + 8.5, ROWS + 7.0, 6, -14, "#132a24", "#0a1a16", "#0e221d");
+  drawIsoQuad(ctx, -2.6, -1.6, COLS + 4.0, ROWS + 3.6, -7.8, "#1c2e2c", "rgba(52,211,153,0.18)");
+
+  // Main Building 3D Base Slab
   drawIsoBox(ctx, 0, 0, COLS, ROWS, 8, -8, "#1e293b", "#0f172a", "#172033");
 
-  // 4 Distinct Zone Floors
+  // 4 Distinct Spacious Zone Floors
   // 1. Executive Active Wing
-  drawIsoQuad(ctx, 0.3, 0.3, 33.7, 8.6, 0, "#1e293b", "rgba(148,163,184,0.18)");
+  drawIsoQuad(ctx, 0.4, 0.4, COLS - 0.4, 10.2, 0, "#1e293b", "rgba(148,163,184,0.18)");
   // 2. Staff & Parallel Batch Wing
-  drawIsoQuad(ctx, 0.3, 9.2, 33.7, 16.0, 0, "#162033", "rgba(56,189,248,0.16)");
+  drawIsoQuad(ctx, 0.4, 10.8, COLS - 0.4, 19.6, 0, "#162033", "rgba(56,189,248,0.16)");
   // 3. Canteen & Coffee Lounge (Bottom-Left)
-  drawIsoQuad(ctx, 0.3, 16.6, 16.8, 25.6, 0, "#261f2f", "rgba(251,191,36,0.22)");
+  drawIsoQuad(ctx, 0.4, 20.2, 20.8, ROWS - 0.4, 0, "#261f2f", "rgba(251,191,36,0.22)");
   // 4. Nap Room (Bottom-Right)
-  drawIsoQuad(ctx, 17.4, 16.6, 33.7, 25.6, 0, "#1a1b38", "rgba(147,197,253,0.22)");
+  drawIsoQuad(ctx, 21.4, 20.2, COLS - 0.4, ROWS - 0.4, 0, "#1a1b38", "rgba(147,197,253,0.22)");
 
   // Subtle isometric floor grid lines
   ctx.strokeStyle = "rgba(148,163,184,0.055)";
   ctx.lineWidth = 1;
-  for (let c = 1; c < COLS; c += 2) {
+  for (let c = 2; c < COLS; c += 2) {
     const a = toIso(c, 0, 0), b = toIso(c, ROWS, 0);
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
   }
-  for (let r = 1; r < ROWS; r += 2) {
+  for (let r = 2; r < ROWS; r += 2) {
     const a = toIso(0, r, 0), b = toIso(COLS, r, 0);
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
   }
 
-  // Back 3D Architectural Walls (top-left & top-right perimeter)
-  drawIsoBox(ctx, 0, 0, COLS, 0.4, 22, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 0, 0, 0.4, ROWS, 22, 0, "#475569", "#334155", "#1e293b");
+  // Back 3D Architectural Walls
+  drawIsoBox(ctx, 0, 0, COLS, 0.45, 22, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 0, 0, 0.45, ROWS, 22, 0, "#475569", "#334155", "#1e293b");
 
   // Low glass/slate interior 3D room dividers with wide doorways
-  drawIsoBox(ctx, 0.4, 8.7, 12, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 16.5, 8.7, 17.1, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 0.4, 16.1, 12, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 16.5, 16.1, 17.1, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 0.5, 10.3, 15, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 20.0, 10.3, 21.5, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 0.5, 19.7, 15, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 20.0, 19.7, 21.5, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
   // Divider between Canteen and Nap Room
-  drawIsoBox(ctx, 16.9, 16.5, 0.35, 3.6, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 16.9, 22.3, 0.35, 3.3, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 20.9, 20.2, 0.35, 4.5, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 20.9, 28.0, 0.35, 5.5, 10, 0, "#475569", "#334155", "#1e293b");
 
   // 👑 Golden 3D Chair Throne Dais (drag-and-drop target)
   const glowFill = dragChar.value
@@ -1126,20 +1244,20 @@ function renderOffice() {
     ? (overChairZone.value ? "#fbbf24" : "rgba(251, 191, 36, 0.85)")
     : "rgba(251, 191, 36, 0.4)";
   drawIsoQuad(ctx, CHAIR_GRID.c1, CHAIR_GRID.r1, CHAIR_GRID.c2, CHAIR_GRID.r2, 1, glowFill, glowStroke, dragChar.value ? 2.5 : 1.2);
-  draw3DDesk(ctx, 4, 2.7, 2.4, "#fbbf24");
+  draw3DDesk(ctx, 4.6, 3.3, 2.6, "#fbbf24");
 
   // Zone 3D Floor Labels
   const labelAt = (c: number, r: number, text: string, color: string) => {
     const p = toIso(c, r, 2);
-    ctx.font = `bold ${Math.max(9, Math.round(10 * camZoom.value))}px monospace`;
+    ctx.font = `bold ${Math.max(9, Math.round(10 * Math.sqrt(camZoom.value)))}px monospace`;
     ctx.fillStyle = color;
     ctx.fillText(text, p.x, p.y);
   };
-  labelAt(1.3, 5.7, dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR THRONE", "#fbbf24");
-  labelAt(10.5, 1.1, "🏢 BAN LANH DAO ACTIVE (GEMINI / CHAIR / ACTIVE)", "rgba(251, 191, 36, 0.88)");
-  labelAt(2.0, 9.9, "⚡ SAN NHAN VIEN & BATCH (CHATGPT / GEMINI CHAT)", "rgba(125, 211, 252, 0.85)");
-  labelAt(1.5, 17.3, "☕ CAN TIN & CA PHE (DU AN IT DUNG)", "rgba(252, 211, 77, 0.9)");
-  labelAt(18.5, 17.3, "💤 PHONG NGU TRUA (CLAUDE / CODEX / SEP NGHI)", "rgba(147, 197, 253, 0.9)");
+  labelAt(1.8, 7.1, dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR THRONE", "#fbbf24");
+  labelAt(11.5, 1.3, "🏢 BAN LANH DAO ACTIVE (GEMINI / CHAIR / ACTIVE)", "rgba(251, 191, 36, 0.88)");
+  labelAt(2.2, 11.7, "⚡ SAN NHAN VIEN & BATCH (CHATGPT / GEMINI CHAT)", "rgba(125, 211, 252, 0.85)");
+  labelAt(1.8, 21.0, "☕ CAN TIN & CA PHE (DU AN IT DUNG)", "rgba(252, 211, 77, 0.9)");
+  labelAt(22.5, 21.0, "💤 PHONG NGU TRUA (CLAUDE / CODEX / SEP NGHI)", "rgba(147, 197, 253, 0.9)");
 
   // Draw 3D Furniture sorted by isometric depth (c + r)
   type Drawable = { depth: number; draw: () => void };
@@ -1180,6 +1298,7 @@ function renderOffice() {
 
   scene.sort((a, b) => a.depth - b.depth);
   for (const item of scene) item.draw();
+  drawDeconflictedLabels(ctx, visibleChars.value);
   for (const ch of visibleChars.value) drawBubble(ctx, ch);
 
   // Floating dragged Boss under cursor
