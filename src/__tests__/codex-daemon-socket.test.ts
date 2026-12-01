@@ -200,7 +200,7 @@ describe("deliverViaCodexDaemon", () => {
 
   it("gives up when the project has no live Codex thread", async () => {
     daemon = await fakeDaemon(dir, [{ id: OTHER, cwd: "/elsewhere", status: "idle" }]);
-    await expect(deliverViaCodexDaemon("x", { cwd: "/proj", socketPath: daemon.socketPath })).resolves.toBe(false);
+    await expect(deliverViaCodexDaemon("x", { cwd: "/proj", codexHome })).resolves.toBe(false);
     expect(daemon.turnStarts).toHaveLength(0);
   });
 
