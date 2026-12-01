@@ -99,6 +99,7 @@ export type RegistrationBossClassification =
       reason:
         | 'missing_session'
         | 'unsupported_provider'
+        | 'invalid_codex_twin'
         | 'unknown_codex_home'
         | 'twin_home_mismatch'
         | 'codex_home_collision'

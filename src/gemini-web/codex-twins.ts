@@ -9,6 +9,7 @@ import {codexCliHome, codexDesktopHome} from './codex-quota.js';
 export const CODEX_TWIN_SHARED=['AGENTS.md','config.toml','hooks.json','skills','plugins','memories','memories_1.sqlite','rules','prompts'];
 export type CodexTwin='desktop'|'cli';
 export type CodexTwinProvider='codex'|'codex-cli';
+export const isCodexTwin=(v:unknown):v is CodexTwin=>v==='desktop'||v==='cli';
 export const twinProvider=(t:CodexTwin):CodexTwinProvider=>t==='cli'?'codex-cli':'codex';
 export const twinHome=(t:CodexTwin,env:NodeJS.ProcessEnv=process.env)=>t==='cli'?codexCliHome(env):codexDesktopHome(env);
 export const twinTitle=(t:CodexTwin)=>t==='cli'?'Codex CLI':'Codex desktop';
@@ -35,17 +36,23 @@ export function codexTwinForHome(home:string,env:NodeJS.ProcessEnv=process.env):
 }
 export type CodexTwinHomeValidation =
   | {ok:true;twin?:CodexTwin;home?:string}
-  | {ok:false;reason:'unknown_codex_home'|'twin_home_mismatch'|'codex_home_collision';detail:string};
-/** Validates optional codexTwin/codexHome metadata against the two configured homes. */
+  | {ok:false;reason:'invalid_codex_twin'|'unknown_codex_home'|'twin_home_mismatch'|'codex_home_collision';detail:string};
+/** Validates optional codexTwin/codexHome metadata against the two configured homes (runtime-safe, no default-to-Desktop). */
 export function validateCodexTwinHome(
-  twin:CodexTwin|undefined,
-  home:string|undefined,
+  twin:unknown,
+  home:unknown,
   env:NodeJS.ProcessEnv=process.env,
 ):CodexTwinHomeValidation{
+  if(twin!==undefined&&!isCodexTwin(twin)){
+    return {ok:false,reason:'invalid_codex_twin',detail:`Invalid codexTwin "${String(twin)}": expected "desktop" or "cli"`};
+  }
+  if(home!==undefined&&(typeof home!=='string'||!home.trim())){
+    return {ok:false,reason:'unknown_codex_home',detail:`Invalid codexHome: expected a non-empty configured path`};
+  }
   let homes:{desktop:string;cli:string};
   try{homes=configuredCodexHomes(env);}
   catch(error){return {ok:false,reason:'codex_home_collision',detail:error instanceof Error?error.message:String(error)};}
-  if(home!==undefined){
+  if(typeof home==='string'){
     const canonical=canonicalCodexHome(home);
     const matched:CodexTwin|undefined=canonical===homes.desktop?'desktop':canonical===homes.cli?'cli':undefined;
     if(!matched)return {ok:false,reason:'unknown_codex_home',detail:`Codex home "${canonical}" is not one of the configured homes`};

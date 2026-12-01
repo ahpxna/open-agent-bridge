@@ -10,6 +10,9 @@ import {resolveLegacyBossBinding} from '../gemini-web/company-roster.js';
 import {classifyRegistrationBossRole, resolveCodexThreadOrigin, sessionContext} from '../gemini-web/session-router.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
+import {buildStableClientAgentId} from '../mcp/adapter.js';
+import {buildDiscoveredClientAgentId} from '../registry/chat-discovery.js';
+import {ClientDirectory} from '../registry/client-directory.js';
 import {AgentStore} from '../registry/store.js';
 import type {AgentRegistration} from '../types/messages.js';
 
@@ -140,15 +143,61 @@ describe('Codex desktop and CLI twins', () => {
     expect(resolveLegacyBossBinding('codex', bothId, {env})).toMatchObject({status: 'ambiguous'});
     expect(resolveLegacyBossBinding('codex', missingId, {env})).toMatchObject({status: 'unresolved'});
 
+    // R3: runtime enum & home type validation (no silent default-to-Desktop).
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: 'clii' as any}}, {env})).toMatchObject({ok: false, reason: 'invalid_codex_twin'});
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: '' as any}}, {env})).toMatchObject({ok: false, reason: 'invalid_codex_twin'});
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: cliId, codexHome: ''}}, {env})).toMatchObject({ok: false, reason: 'unknown_codex_home'});
+
+    // R1: real generated IDs keep Desktop legacy-compatible and give CLI a distinct ID domain.
+    const realDesktopId = buildStableClientAgentId('codex-mcp-client', h.root, 'global', bothId, 'desktop');
+    const realLegacyId = buildStableClientAgentId('codex-mcp-client', h.root, 'global', bothId);
+    const realCliId = buildStableClientAgentId('codex-mcp-client', h.root, 'global', bothId, 'cli');
+    expect(realDesktopId).toBe(realLegacyId);
+    expect(realCliId).not.toBe(realDesktopId);
+    expect(buildDiscoveredClientAgentId('codex-mcp-client', h.root, 'global', bothId, 'cli')).toBe(realCliId);
+
     const store = new AgentStore();
     const base: AgentRegistration = {
       agentId: 'a', name: 'proj', url: '', wsUrl: '', port: 0, projectPath: h.root, projectName: 'proj', projectType: 'node',
       registeredAt: 1, entryType: 'client', identity: 'global', clientInfo: {clientName: 'codex-mcp-client', clientVersion: '1'},
       card: {name: 'proj', description: '', url: '', version: '1', protocolVersion: '0.3.0', defaultInputModes: ['text'], defaultOutputModes: ['text'], capabilities: {streaming: false, pushNotifications: false, stateTransitionHistory: false}, skills: []},
     };
-    store.register({...base, agentId: 'codex-d', sessionContext: {provider: 'codex', sessionId: bothId, codexTwin: 'desktop', codexHome: h.desktop}});
-    store.register({...base, agentId: 'codex-c', sessionContext: {provider: 'codex', sessionId: bothId, codexTwin: 'cli', codexHome: h.cli}});
-    expect(store.list().map(a => a.agentId).sort()).toEqual(['codex-c', 'codex-d']);
-    expect(() => store.register({...base, agentId: 'bad', sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: 'desktop', codexHome: h.cli}})).toThrow(/twin_home_mismatch/);
+    const desktopEntry = store.register({...base, agentId: realDesktopId, sessionContext: {provider: 'codex', sessionId: bothId, codexTwin: 'desktop', codexHome: h.desktop}});
+    const cliEntry = store.register({...base, agentId: realCliId, sessionContext: {provider: 'codex', sessionId: bothId, codexTwin: 'cli', codexHome: h.cli}});
+    expect(store.list().map(a => a.agentId).sort()).toEqual([realCliId, realDesktopId].sort());
+    // R1: conflicting re-use of an existing agentId is rejected BEFORE mutation (including legacy vs explicit).
+    expect(() => store.register({...base, agentId: realDesktopId, sessionContext: {provider: 'codex', sessionId: bothId, codexTwin: 'cli', codexHome: h.cli}})).toThrow(/Conflicting registration/);
+    expect(() => store.register({...base, agentId: realDesktopId, sessionContext: {provider: 'codex', sessionId: bothId}})).toThrow(/Conflicting registration/);
+    expect(() => store.register({...base, agentId: 'bad-enum', sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: 'clii' as any}})).toThrow(/invalid_codex_twin/);
+    expect(() => store.register({...base, agentId: 'bad-mismatch', sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: 'desktop', codexHome: h.cli}})).toThrow(/twin_home_mismatch/);
+    // R2: findBySession fails closed on ambiguity and succeeds with explicit twin scope.
+    expect(store.findBySession('codex', bothId, 'global')).toBeUndefined();
+    expect(store.findBySession('codex', bothId, 'global', {codexTwin: 'cli'})?.agentId).toBe(realCliId);
+    expect(store.findBySession('codex', bothId, 'global', {codexTwin: 'desktop'})?.agentId).toBe(realDesktopId);
+    // R1: deregistering Desktop never removes CLI.
+    expect(store.deregister(realDesktopId)).toBe(true);
+    expect(store.get(realCliId)?.agentId).toBe(realCliId);
+
+    // R2: ClientDirectory keeps both twins & identities distinct and never lets Desktop steal CLI offline messages.
+    const dir = new ClientDirectory(join(h.root, 'dir.sqlite'), {discovery: false});
+    try {
+      dir.record(desktopEntry, 1);
+      dir.record(cliEntry, 2);
+      const off = dir.offline(new Set());
+      expect(off.map(c => c.agentId).sort()).toEqual([realCliId, realDesktopId].sort());
+      expect(dir.findOfflineById(realDesktopId)?.agentId).toBe(realDesktopId);
+      dir.enqueueOfflineMessage({messageId: 'm-cli-only', conversationId: 'conv-1', toAgentId: realCliId, sessionKey: `codex:${bothId}`, createdAt: 10});
+      expect(dir.claimOfflineMessages({agentId: realDesktopId, provider: 'codex', sessionId: bothId, codexTwin: 'desktop', cwd: h.root, identity: 'global'})).toEqual([]);
+      expect(dir.claimOfflineMessages({agentId: realCliId, provider: 'codex', sessionId: bothId, codexTwin: 'cli', cwd: h.root, identity: 'global'}).map(r => r.messageId)).toEqual(['m-cli-only']);
+      // Same twin/UUID under two different identities must not evict each other.
+      const idA = buildStableClientAgentId('codex-mcp-client', h.root, 'project-a', desktopId, 'desktop');
+      const idB = buildStableClientAgentId('codex-mcp-client', h.root, 'project-b', desktopId, 'desktop');
+      dir.record({...desktopEntry, agentId: idA, identity: 'project-a', sessionContext: {provider: 'codex', sessionId: desktopId, codexTwin: 'desktop', codexHome: h.desktop}}, 3);
+      dir.record({...desktopEntry, agentId: idB, identity: 'project-b', sessionContext: {provider: 'codex', sessionId: desktopId, codexTwin: 'desktop', codexHome: h.desktop}}, 4);
+      expect(dir.offline(new Set(), 'project-a').map(c => c.agentId)).toEqual([idA]);
+      expect(dir.offline(new Set(), 'project-b').map(c => c.agentId)).toEqual([idB]);
+    } finally {
+      dir.close();
+    }
   });
 });

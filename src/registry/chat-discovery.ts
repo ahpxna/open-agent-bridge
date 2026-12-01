@@ -71,9 +71,11 @@ export function buildDiscoveredClientAgentId(
   projectPath: string,
   identity = "global",
   sessionId?: string,
+  codexTwin?: CodexTwin,
 ): string {
+  const twinSuffix = codexTwin === "cli" ? "\ncli" : "";
   const digest = createHash("sha1")
-    .update(`${clientName}\n${projectPath}\n${identity}${sessionId ? `\n${sessionId}` : ""}`)
+    .update(`${clientName}\n${projectPath}\n${identity}${sessionId ? `\n${sessionId}` : ""}${twinSuffix}`)
     .digest("hex")
     .slice(0, 12);
   return `client-${clientName}-${digest}`;
@@ -199,7 +201,7 @@ export class ChatDiscovery {
     const agentId =
       identity === "global"
         ? chat.agentId
-        : buildDiscoveredClientAgentId(clientName, chat.cwd, identity, chat.sessionId);
+        : buildDiscoveredClientAgentId(clientName, chat.cwd, identity, chat.sessionId, chat.codexTwin);
     const projectName = basename(chat.cwd) || chat.cwd;
     return {
       agentId,
@@ -506,7 +508,7 @@ export class ChatDiscovery {
         ...(twin ? { codexTwin: twin } : {}),
         ...(home ? { codexHome: home } : {}),
         lastActivity,
-        agentId: buildDiscoveredClientAgentId("codex-mcp-client", meta.cwd, "global", meta.sessionId),
+        agentId: buildDiscoveredClientAgentId("codex-mcp-client", meta.cwd, "global", meta.sessionId, twin),
       });
     }
     return result;

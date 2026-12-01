@@ -118,9 +118,12 @@ export function buildStableClientAgentId(
   projectPath: string,
   identity = "global",
   sessionId?: string,
+  codexTwin?: "desktop" | "cli",
 ): string {
+  // Preserve existing Desktop/legacy agentIds; scope verified CLI twin into its own ID domain.
+  const twinSuffix = codexTwin === "cli" ? "\ncli" : "";
   const digest = createHash("sha1")
-    .update(`${clientName}\n${projectPath}\n${identity}${sessionId ? `\n${sessionId}` : ""}`)
+    .update(`${clientName}\n${projectPath}\n${identity}${sessionId ? `\n${sessionId}` : ""}${twinSuffix}`)
     .digest("hex")
     .slice(0, 12);
   return `client-${clientName}-${digest}`;
@@ -557,9 +560,9 @@ export class McpAgentBridge {
       // ~/.codex-cli) is unknown to the daemon asked here: fall back to its rollout.
       const thread=await localThreads(process.env.OAB_CODEX_BINARY??'codex').read(id).catch((error)=>{const found=codexRolloutThread(id);if(!found)throw error;return found;});
       if(thread.id!==id)throw Error('Codex returned a different thread');
-      const agentId=buildStableClientAgentId(old.clientInfo!.clientName,thread.cwd,old.identity,id);
       const origin=resolveCodexThreadOrigin(id);
       const twinMeta=origin.status==='resolved'?{codexTwin:origin.twin,codexHome:origin.home}:{};
+      const agentId=buildStableClientAgentId(old.clientInfo!.clientName,thread.cwd,old.identity,id,origin.status==='resolved'?origin.twin:undefined);
       const updated={...old,agentId,projectPath:thread.cwd,projectName:basename(thread.cwd),originPath:worktreeOrigin(thread.cwd),sessionContext:{provider:'codex' as const,sessionId:id,...twinMeta}};
       await this.channelRuntime.deactivateClient();
       this.clientAgentId=agentId;this.resolvedProjectPath=thread.cwd;this.clientRegistration=updated;
@@ -1345,8 +1348,14 @@ export class McpAgentBridge {
     projectPath: string,
     identity?: string,
   ): string {
-    return buildStableClientAgentId(clientName, projectPath, identity,
-      sessionContext(process.env,this.clientProfile.id==='claude'?'claude':'codex')?.sessionId ?? process.env.CLAUDE_CODE_MESSAGING_SOCKET ?? `unbound-process-${process.pid}`);
+    const ctx = sessionContext(process.env, this.clientProfile.id === 'claude' ? 'claude' : 'codex');
+    return buildStableClientAgentId(
+      clientName,
+      projectPath,
+      identity,
+      ctx?.sessionId ?? process.env.CLAUDE_CODE_MESSAGING_SOCKET ?? `unbound-process-${process.pid}`,
+      ctx?.codexTwin,
+    );
   }
 
   private async autoCreateChannels(registration: AgentRegistration): Promise<void> {

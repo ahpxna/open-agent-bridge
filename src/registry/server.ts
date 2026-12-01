@@ -131,6 +131,8 @@ export class RegistryServer {
           agentId: entry.agentId,
           provider: entry.sessionContext?.provider,
           sessionId: entry.sessionContext?.sessionId,
+          codexTwin: entry.sessionContext?.codexTwin,
+          codexHome: entry.sessionContext?.codexHome,
           cwd: entry.projectPath,
           identity: entry.identity,
           trigger: "agent.registered",
@@ -148,11 +150,11 @@ export class RegistryServer {
   private liveSets(): { liveIds: Set<string>; liveSessions: Set<string> } {
     const entries = this.store.list();
     const liveIds = new Set(entries.map((e) => e.agentId));
-    const liveSessions = new Set(
-      entries
-        .map((e) => (e.sessionContext ? `${e.sessionContext.provider}:${e.sessionContext.sessionId}` : null))
-        .filter((k): k is string => Boolean(k)),
-    );
+    const liveSessions = new Set<string>();
+    for (const e of entries) {
+      const key = ClientDirectory.scopedSessionKey(e.sessionContext);
+      if (key) liveSessions.add(`${e.identity ?? "global"}\0${key}`);
+    }
     return { liveIds, liveSessions };
   }
 
@@ -162,6 +164,8 @@ export class RegistryServer {
     agentId?: string;
     provider?: "claude" | "codex";
     sessionId?: string;
+    codexTwin?: "desktop" | "cli";
+    codexHome?: string;
     cwd?: string;
     identity?: string;
     trigger: string;
@@ -175,6 +179,8 @@ export class RegistryServer {
       agentId: params.agentId,
       provider: params.provider,
       sessionId: params.sessionId,
+      codexTwin: params.codexTwin,
+      codexHome: params.codexHome,
       cwd: params.cwd,
       identity: params.identity,
     });
@@ -183,7 +189,10 @@ export class RegistryServer {
     const liveMatch =
       (params.agentId ? this.store.get(params.agentId) : undefined) ??
       (params.provider && params.sessionId
-        ? this.store.findBySession(params.provider, params.sessionId, params.identity ?? "global")
+        ? this.store.findBySession(params.provider, params.sessionId, params.identity ?? "global", {
+            codexTwin: params.codexTwin,
+            codexHome: params.codexHome,
+          })
         : undefined);
     const resolvedAgentId = liveMatch?.agentId ?? params.agentId;
 
@@ -785,7 +794,16 @@ export class RegistryServer {
           typeof message.meta?.targetSessionId === "string"
             ? message.meta.targetSessionId
             : offlineTarget?.sessionContext?.sessionId;
-        const sessionKey = metaProvider && metaSessionId ? `${metaProvider}:${metaSessionId}` : null;
+        const metaCodexTwin =
+          offlineTarget?.sessionContext?.codexTwin ??
+          (message.meta?.targetCodexTwin === "desktop" || message.meta?.targetCodexTwin === "cli"
+            ? message.meta.targetCodexTwin
+            : undefined);
+        const sessionKey = ClientDirectory.scopedSessionKey({
+          provider: metaProvider,
+          sessionId: metaSessionId,
+          codexTwin: metaCodexTwin,
+        });
         const isOfflineQueued =
           !isLiveTarget && Boolean(offlineTarget || message.meta?.queuedOffline || (metaProvider && metaSessionId));
 
@@ -1164,6 +1182,8 @@ export class RegistryServer {
               agentId: msg.agentId,
               provider: entry?.sessionContext?.provider,
               sessionId: entry?.sessionContext?.sessionId,
+              codexTwin: entry?.sessionContext?.codexTwin,
+              codexHome: entry?.sessionContext?.codexHome,
               cwd: entry?.projectPath,
               identity: entry?.identity,
               trigger: "ws.identify",

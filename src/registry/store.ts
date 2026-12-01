@@ -32,6 +32,25 @@ export class AgentStore {
 
   register(rawRegistration: AgentRegistration): RegistryEntry {
     const registration = normalizeRegistration(rawRegistration);
+    // R1: Reject conflicting re-use of an existing agentId BEFORE any deletion/mutation,
+    // including legacy-versus-explicit conflicts that cannot be proved the same runtime.
+    const existingSameId = this.agents.get(registration.agentId);
+    if (existingSameId && existingSameId.entryType === "client" && registration.entryType === "client") {
+      const prevCtx = existingSameId.sessionContext;
+      const nextCtx = registration.sessionContext;
+      const sameIdentity = (existingSameId.identity ?? "global") === (registration.identity ?? "global");
+      const conflictingIdentity = !sameIdentity;
+      const conflictingProvider = Boolean(prevCtx?.provider && nextCtx?.provider && prevCtx.provider !== nextCtx.provider);
+      const conflictingSession = Boolean(prevCtx?.sessionId && nextCtx?.sessionId && prevCtx.sessionId !== nextCtx.sessionId);
+      const conflictingCodexTwin =
+        prevCtx?.provider === "codex" &&
+        nextCtx?.provider === "codex" &&
+        ((prevCtx.codexTwin ?? "") !== (nextCtx.codexTwin ?? "") ||
+          (prevCtx.codexHome ?? "") !== (nextCtx.codexHome ?? ""));
+      if (conflictingIdentity || conflictingProvider || conflictingSession || conflictingCodexTwin) {
+        throw new Error(`Conflicting registration for existing agentId "${registration.agentId}"`);
+      }
+    }
     // Replace stale entries for the same logical runtime.
     // This keeps the dashboard stable when Claude reconnects for the same project.
     // A session of a different Codex twin/home must never overwrite or delete an existing registration on UUID collision.
@@ -119,7 +138,13 @@ export class AgentStore {
     return this.agents.get(agentId);
   }
 
-  findBySession(provider: "claude" | "codex", sessionId: string, identity = "global"): RegistryEntry | undefined {
+  findBySession(
+    provider: "claude" | "codex",
+    sessionId: string,
+    identity = "global",
+    scope?: { codexTwin?: "desktop" | "cli"; codexHome?: string },
+  ): RegistryEntry | undefined {
+    const matches: RegistryEntry[] = [];
     for (const entry of this.agents.values()) {
       if (
         entry.entryType === "client" &&
@@ -127,10 +152,13 @@ export class AgentStore {
         entry.sessionContext?.provider === provider &&
         entry.sessionContext?.sessionId === sessionId
       ) {
-        return entry;
+        if (scope?.codexTwin && entry.sessionContext.codexTwin !== scope.codexTwin) continue;
+        if (scope?.codexHome && entry.sessionContext.codexHome !== scope.codexHome) continue;
+        matches.push(entry);
       }
     }
-    return undefined;
+    // Fail closed on ambiguity when both Desktop and CLI share a UUID without explicit twin/home scope.
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
   list(filter?: AgentListFilter): RegistryEntry[] {

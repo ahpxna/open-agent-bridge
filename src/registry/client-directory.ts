@@ -115,24 +115,37 @@ export class ClientDirectory {
     return !["app-server-bridge", "acp-bridge", "opencode-plugin-bridge"].includes(version) && (entry.card?.skills?.length ?? 0) === 0;
   }
 
+  static scopedSessionKey(ctx?: { provider?: string; sessionId?: string; codexTwin?: string }): string | null {
+    if (!ctx?.provider || !ctx?.sessionId) return null;
+    if (ctx.provider === "codex" && (ctx.codexTwin === "desktop" || ctx.codexTwin === "cli")) {
+      return `codex:${ctx.codexTwin}:${ctx.sessionId}`;
+    }
+    return `${ctx.provider}:${ctx.sessionId}`;
+  }
+
   /** Remember a registered chat. A chat that comes back under another id (its folder changed)
-   *  replaces its older row, so it is listed once. */
+   *  replaces only its own older row (same identity + provider + sessionId + twin + home). */
   record(entry: RegistryEntry, at = Date.now()): void {
     if (!ClientDirectory.isChat(entry)) return;
-    const sessionKey = entry.sessionContext ? `${entry.sessionContext.provider}:${entry.sessionContext.sessionId}` : null;
-    if (sessionKey) {
-      // Only replace older rows of the same twin/home so a colliding UUID in the other twin is never evicted.
-      const existing = this.db.prepare("SELECT agent_id, payload_json FROM known_clients WHERE session_key = ? AND agent_id != ?")
-        .all(sessionKey, entry.agentId) as Array<{ agent_id: string; payload_json: string }>;
+    const sessionKey = ClientDirectory.scopedSessionKey(entry.sessionContext);
+    if (entry.sessionContext?.sessionId) {
+      const entryIdentity = entry.identity ?? "global";
+      const entryTwin = entry.sessionContext.codexTwin ?? "";
+      const entryHome = entry.sessionContext.codexHome ?? "";
+      const bareKey = `${entry.sessionContext.provider}:${entry.sessionContext.sessionId}`;
+      const existing = this.db
+        .prepare("SELECT agent_id, payload_json FROM known_clients WHERE (session_key = ? OR session_key = ?) AND agent_id != ?")
+        .all(sessionKey, bareKey, entry.agentId) as Array<{ agent_id: string; payload_json: string }>;
       for (const row of existing) {
-        let prevTwin = "";
         try {
-          const parsed = JSON.parse(row.payload_json) as { sessionContext?: { codexTwin?: string } };
-          prevTwin = parsed.sessionContext?.codexTwin ?? "";
-        } catch { /* ignore */ }
-        if (entry.sessionContext?.provider !== "codex" || prevTwin === (entry.sessionContext.codexTwin ?? "")) {
+          const parsed = JSON.parse(row.payload_json) as Omit<RegistryEntry, "lastHeartbeat" | "healthy">;
+          const prevIdentity = parsed.identity ?? "global";
+          const prevTwin = parsed.sessionContext?.codexTwin ?? "";
+          const prevHome = parsed.sessionContext?.codexHome ?? "";
+          if (prevIdentity !== entryIdentity) continue;
+          if (entry.sessionContext.provider === "codex" && (prevTwin !== entryTwin || prevHome !== entryHome)) continue;
           this.db.prepare("DELETE FROM known_clients WHERE agent_id = ?").run(row.agent_id);
-        }
+        } catch { /* keep unparseable row untouched */ }
       }
     }
     const { lastHeartbeat: _heartbeat, healthy: _healthy, ...registration } = entry;
@@ -167,39 +180,42 @@ export class ClientDirectory {
       this.discovery && (identity === undefined || identity === "global")
         ? this.discovery.discoverOfflineClients(identity ?? "global")
         : [];
-    const discoveredBySession = new Map<string, OfflineClient>();
+    const discoveredByScoped = new Map<string, OfflineClient>();
     const discoveredByAgentId = new Map<string, OfflineClient>();
     for (const d of discoveredList) {
       discoveredByAgentId.set(d.agentId, d);
-      if (d.sessionContext) {
-        discoveredBySession.set(`${d.sessionContext.provider}:${d.sessionContext.sessionId}`, d);
+      const dKey = ClientDirectory.scopedSessionKey(d.sessionContext);
+      if (dKey) {
+        discoveredByScoped.set(`${d.identity ?? "global"}\0${dKey}`, d);
       }
     }
 
     const seenAgentIds = new Set<string>(liveAgentIds);
-    const seenSessionKeys = new Set<string>(liveSessions);
+    const seenScopedKeys = new Set<string>();
+    const isLiveSession = (rowIdentity: string, scopedKey: string | null): boolean => {
+      if (!scopedKey) return false;
+      return liveSessions.has(`${rowIdentity}\0${scopedKey}`) || liveSessions.has(scopedKey);
+    };
     const result: OfflineClient[] = [];
 
     for (const row of rows) {
       const registration = JSON.parse(row.payload_json) as Omit<RegistryEntry, "lastHeartbeat" | "healthy">;
-      const sessionKey =
-        row.session_key ??
-        (registration.sessionContext
-          ? `${registration.sessionContext.provider}:${registration.sessionContext.sessionId}`
-          : null);
+      const rowIdentity = registration.identity ?? "global";
+      const scopedKey = ClientDirectory.scopedSessionKey(registration.sessionContext) ?? row.session_key;
+      const dedupeKey = scopedKey ? `${rowIdentity}\0${scopedKey}` : null;
 
-      if (liveAgentIds.has(registration.agentId) || (sessionKey && seenSessionKeys.has(sessionKey))) {
+      if (liveAgentIds.has(registration.agentId) || isLiveSession(rowIdentity, scopedKey) || (dedupeKey && seenScopedKeys.has(dedupeKey))) {
         seenAgentIds.add(registration.agentId);
-        if (sessionKey) seenSessionKeys.add(sessionKey);
+        if (dedupeKey) seenScopedKeys.add(dedupeKey);
         continue;
       }
 
       seenAgentIds.add(registration.agentId);
-      if (sessionKey) seenSessionKeys.add(sessionKey);
+      if (dedupeKey) seenScopedKeys.add(dedupeKey);
 
-      if (identity !== undefined && (registration.identity ?? "global") !== identity) continue;
+      if (identity !== undefined && rowIdentity !== identity) continue;
 
-      const disc = (sessionKey ? discoveredBySession.get(sessionKey) : undefined) ?? discoveredByAgentId.get(registration.agentId);
+      const disc = (dedupeKey ? discoveredByScoped.get(dedupeKey) : undefined) ?? discoveredByAgentId.get(registration.agentId);
       const mergedSessionContext = registration.sessionContext
         ? {
             ...registration.sessionContext,
@@ -224,13 +240,13 @@ export class ClientDirectory {
     }
 
     for (const disc of discoveredList) {
-      const sessionKey = disc.sessionContext
-        ? `${disc.sessionContext.provider}:${disc.sessionContext.sessionId}`
-        : null;
+      const discIdentity = disc.identity ?? "global";
+      const scopedKey = ClientDirectory.scopedSessionKey(disc.sessionContext);
+      const dedupeKey = scopedKey ? `${discIdentity}\0${scopedKey}` : null;
       if (seenAgentIds.has(disc.agentId)) continue;
-      if (sessionKey && seenSessionKeys.has(sessionKey)) continue;
+      if (isLiveSession(discIdentity, scopedKey) || (dedupeKey && seenScopedKeys.has(dedupeKey))) continue;
       seenAgentIds.add(disc.agentId);
-      if (sessionKey) seenSessionKeys.add(sessionKey);
+      if (dedupeKey) seenScopedKeys.add(dedupeKey);
       result.push(disc);
     }
 
@@ -340,35 +356,83 @@ export class ClientDirectory {
     agentId?: string;
     provider?: "claude" | "codex";
     sessionId?: string;
+    codexTwin?: "desktop" | "cli";
+    codexHome?: string;
     cwd?: string;
     identity?: string;
     now?: number;
   }): QueuedOfflineMessageRow[] {
-    const sessionKey =
-      params.provider && params.sessionId ? `${params.provider}:${params.sessionId}` : null;
+    const identity = params.identity ?? "global";
+    let callerTwin = params.codexTwin;
+    if (!callerTwin && params.agentId) {
+      const selfRow = this.db.prepare("SELECT payload_json FROM known_clients WHERE agent_id = ?").get(params.agentId) as { payload_json: string } | undefined;
+      if (selfRow) {
+        try {
+          const parsed = JSON.parse(selfRow.payload_json) as { sessionContext?: { codexTwin?: "desktop" | "cli" } };
+          callerTwin = parsed.sessionContext?.codexTwin;
+        } catch { /* ignore */ }
+      }
+    }
+    const scopedKey = ClientDirectory.scopedSessionKey({
+      provider: params.provider,
+      sessionId: params.sessionId,
+      codexTwin: callerTwin,
+    });
+    const bareKey = params.provider && params.sessionId ? `${params.provider}:${params.sessionId}` : null;
+
+    const foreignAgentIds = new Set<string>();
     const candidateAgentIds = new Set<string>();
     if (params.agentId) candidateAgentIds.add(params.agentId);
     if (params.provider && params.sessionId && params.cwd) {
       const clientName = params.provider === "claude" ? "claude-code" : "codex-mcp-client";
       candidateAgentIds.add(
-        buildDiscoveredClientAgentId(clientName, params.cwd, params.identity ?? "global", params.sessionId),
+        buildDiscoveredClientAgentId(clientName, params.cwd, identity, params.sessionId, callerTwin),
       );
     }
-    if (sessionKey) {
-      const known = this.db
-        .prepare("SELECT agent_id FROM known_clients WHERE session_key = ?")
-        .all(sessionKey) as Array<{ agent_id: string }>;
-      for (const r of known) candidateAgentIds.add(r.agent_id);
+    const matchingTwinsForBare = new Set<string>();
+    if (bareKey) {
+      const allKnown = this.db
+        .prepare("SELECT agent_id, session_key, payload_json FROM known_clients WHERE session_key = ? OR session_key = ? OR session_key LIKE ?")
+        .all(scopedKey, bareKey, params.provider === "codex" ? `codex:%:${params.sessionId}` : bareKey) as Array<{
+        agent_id: string;
+        session_key: string | null;
+        payload_json: string;
+      }>;
+      for (const r of allKnown) {
+        try {
+          const parsed = JSON.parse(r.payload_json) as Omit<RegistryEntry, "lastHeartbeat" | "healthy">;
+          const rowIdentity = parsed.identity ?? "global";
+          const rowTwin = parsed.sessionContext?.codexTwin ?? "";
+          if (rowIdentity !== identity) {
+            foreignAgentIds.add(r.agent_id);
+            continue;
+          }
+          matchingTwinsForBare.add(rowTwin || "legacy");
+          if (params.provider === "codex" && callerTwin && rowTwin && rowTwin !== callerTwin) {
+            foreignAgentIds.add(r.agent_id);
+            continue;
+          }
+          if (params.provider === "codex" && !callerTwin && rowTwin) continue;
+          candidateAgentIds.add(r.agent_id);
+        } catch { /* ignore */ }
+      }
       if (this.discovery) {
         for (const d of this.discovery.discover()) {
-          if (`${d.provider}:${d.sessionId}` === sessionKey) {
-            candidateAgentIds.add(d.agentId);
+          if (d.provider !== params.provider || d.sessionId !== params.sessionId) continue;
+          const dTwin = d.codexTwin ?? "";
+          matchingTwinsForBare.add(dTwin || "legacy");
+          if (params.provider === "codex" && callerTwin && dTwin && dTwin !== callerTwin) {
+            foreignAgentIds.add(d.agentId);
+            continue;
           }
+          if (params.provider === "codex" && !callerTwin && dTwin) continue;
+          candidateAgentIds.add(d.agentId);
         }
       }
     }
+    const bareAmbiguous = params.provider === "codex" && matchingTwinsForBare.size > 1;
 
-    if (!sessionKey && candidateAgentIds.size === 0) return [];
+    if (!scopedKey && candidateAgentIds.size === 0) return [];
 
     const now = params.now ?? Date.now();
     this.db.exec("BEGIN IMMEDIATE");
@@ -388,11 +452,16 @@ export class ClientDirectory {
         created_at: number;
       }>;
 
-      const matched = rows.filter(
-        (r) =>
-          (sessionKey !== null && r.session_key === sessionKey) ||
-          candidateAgentIds.has(r.to_agent_id),
-      );
+      const matched = rows.filter((r) => {
+        // Explicit target belonging to another twin/identity must NEVER be claimed via session_key OR.
+        if (r.to_agent_id && foreignAgentIds.has(r.to_agent_id)) return false;
+        if (candidateAgentIds.has(r.to_agent_id)) return true;
+        if (scopedKey && r.session_key === scopedKey) return true;
+        if (bareKey && r.session_key === bareKey && !bareAmbiguous) {
+          return !r.to_agent_id || candidateAgentIds.has(r.to_agent_id);
+        }
+        return false;
+      });
 
       if (matched.length > 0) {
         const markStmt = this.db.prepare(`
@@ -401,7 +470,7 @@ export class ClientDirectory {
           WHERE message_id = ? AND delivered_at IS NULL
         `);
         for (const row of matched) {
-          markStmt.run(now, params.agentId ?? sessionKey ?? row.to_agent_id, row.message_id);
+          markStmt.run(now, params.agentId ?? scopedKey ?? row.to_agent_id, row.message_id);
         }
       }
       this.db.exec("COMMIT");
