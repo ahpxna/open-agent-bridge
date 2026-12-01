@@ -8,7 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentRegistration } from '../types/messages.js';
 import { codexDaemonSocketPath } from '../client/codex-daemon-socket.js';
-import { findRollout, firstLine } from './codex-handoff.js';
+import { findExactRollout, firstLine } from './codex-handoff.js';
 import { codexCliHome, codexDesktopHome } from './codex-quota.js';
 import { canonicalCodexHome, codexTwinForHome, configuredCodexHomes, validateCodexTwinHome, type CodexTwin } from './codex-twins.js';
 import { codexTwinToBossRole, type BossRole } from './boss-roles.js';
@@ -19,30 +19,22 @@ export type CodexThreadOrigin =
   | { status: 'not_found'; reason: string }
   | { status: 'mismatch'; reason: string };
 
-const threadMetaCache = new Map<string, { id: string; cwd: string } | 'mismatch'>();
-
 function readRolloutMetaInHome(thread: string, canonicalHome: string): { id: string; cwd: string } | 'mismatch' | undefined {
-  const key = `${canonicalHome}\0${thread}`;
-  if (threadMetaCache.has(key)) return threadMetaCache.get(key);
-  const path = findRollout(thread, canonicalHome);
-  if (!path) return undefined;
   try {
-    const meta = JSON.parse(firstLine(path))?.payload;
-    if (typeof meta?.id !== 'string' || typeof meta?.cwd !== 'string') return 'mismatch';
-    if (meta.id.toLowerCase() !== thread.toLowerCase()) {
-      threadMetaCache.set(key, 'mismatch');
-      return 'mismatch';
-    }
-    const hit = { id: meta.id as string, cwd: meta.cwd as string };
-    threadMetaCache.set(key, hit);
-    return hit;
+    const path = findExactRollout(thread, canonicalHome);
+    if (!path) return undefined;
+    const record = JSON.parse(firstLine(path));
+    const meta = record?.payload;
+    if (record?.type !== 'session_meta' || typeof meta?.id !== 'string' || typeof meta?.cwd !== 'string' ||
+        meta.id.toLowerCase() !== thread.toLowerCase()) return 'mismatch';
+    return { id: meta.id, cwd: meta.cwd };
   } catch {
     return 'mismatch';
   }
 }
 
 /** Explicit, fail-closed rollout origin lookup across both configured Codex homes.
- *  Never prefers Desktop on collision; verifies payload.id === thread and caches by canonical home + sessionId. */
+ *  Never prefers Desktop on collision; verifies payload.id against an exact historical lookup in both homes. */
 export function resolveCodexThreadOrigin(
   thread: string,
   opts: { env?: NodeJS.ProcessEnv; desktopHome?: string; cliHome?: string } = {},
@@ -66,7 +58,7 @@ export function resolveCodexThreadOrigin(
   const dMeta = readRolloutMetaInHome(thread, desktop);
   const cMeta = readRolloutMetaInHome(thread, cli);
   if (dMeta === 'mismatch' || cMeta === 'mismatch') {
-    return { status: 'mismatch', reason: `Rollout payload.id does not match requested thread ${thread}` };
+    return { status: 'mismatch', reason: `Rollout provenance is invalid, ambiguous or unreadable for thread ${thread}` };
   }
   if (dMeta && cMeta) {
     return { status: 'ambiguous', homes: [desktop, cli], reason: `Thread ${thread} exists in both Desktop and CLI Codex homes` };

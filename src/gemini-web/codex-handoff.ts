@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync} from 'node:fs';
+import {chmodSync, closeSync, existsSync, mkdirSync, openSync, opendirSync, lstatSync, readdirSync, readFileSync, readSync, statSync, writeFileSync} from 'node:fs';
 import {join, relative} from 'node:path';
 import {codexHome} from './codex-quota.js';
 
@@ -39,6 +39,39 @@ export function firstLine(path:string,max=8<<20):string{
 export function findRollout(thread:string,home=codexHome()):string|null{
   const hits=rollouts(home).filter(f=>f.endsWith(`-${thread}.jsonl`));
   return hits.sort((a,b)=>statSync(b).mtimeMs-statSync(a).mtimeMs)[0]??null;
+}
+/** Provenance lookup, separate from the recent handoff fast path. Inspect only
+ * the standard sessions/YYYY/MM/DD layout, never follow directory/file symlinks,
+ * and fail closed on duplicate IDs, unreadable history or a bounded scan. */
+export function findExactRollout(thread:string,home:string):string|null{
+  const root=join(home,'sessions');
+  try{
+    const st=lstatSync(root);
+    if(!st.isDirectory()||st.isSymbolicLink())throw Error('Invalid sessions directory');
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')return null;
+    throw error;
+  }
+  let remaining=100_000,hit:string|null=null;
+  const walk=(dir:string,depth:number)=>{
+    const entries=opendirSync(dir);
+    try{
+      for(let entry=entries.readSync();entry;entry=entries.readSync()){
+        if(--remaining<0)throw Error('Exact rollout lookup exceeded entry budget');
+        const path=join(dir,entry.name);
+        if(depth<3){
+          if(!(depth===0?/^\d{4}$/:/^\d{2}$/).test(entry.name))continue;
+          if(!entry.isDirectory()||entry.isSymbolicLink())throw Error('Invalid rollout date directory');
+          walk(path,depth+1);
+        }else if(entry.name.startsWith('rollout-')&&entry.name.endsWith(`-${thread}.jsonl`)){
+          if(!entry.isFile()||entry.isSymbolicLink()||hit)throw Error('Ambiguous exact rollout');
+          hit=path;
+        }
+      }
+    }finally{entries.closeSync();}
+  };
+  walk(root,0);
+  return hit;
 }
 /** The newest rollout written since `since` for a run in folder `cwd` (a fresh `codex exec` names no thread). */
 export function findRolloutSince(cwd:string,since:number,home=codexHome()):string|null{
