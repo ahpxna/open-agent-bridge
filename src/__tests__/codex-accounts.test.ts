@@ -103,6 +103,15 @@ it('puts the previous login back when Codex does not accept the saved one',async
   expect(await switchCodexAccount(f.bin,'acct-x',f.home,{writerProof:safeWriterProof})).toMatchObject({switched:false,reason:expect.stringContaining('previous login is back')});
   expect(f.live()).toBe(f.saved('acct-a'));
 });
+it('defers the prompt quota probe while a Codex home writer lease is held',async()=>{
+  const f=fixture(login('acct-a',{allowed:false,primary:100})),queue=new CodexResumeQueue(f.statePath);
+  const token=queue.acquireHomeRun(f.home);expect(token).toBeTruthy();
+  const promptUi=ui([]);
+  try{
+    const result=await promptCodexSwitch(f.bin,f.home,promptUi.u,{writerProof:safeWriterProof});
+    expect(result).toContain('busy:');expect(promptUi.calls.dialogs).toEqual([]);expect(savedCodexAccounts(f.home)).toEqual([]);
+  }finally{queue.releaseHomeRun(f.home,token!);queue.close();}
+});
 it('rejects a busy shared home lease before reading or saving auth',async()=>{
   const f=fixture(login('acct-a',{allowed:false,primary:100})),queue=new CodexResumeQueue(f.statePath);
   const token=queue.acquireHomeRun(f.home);expect(token).toBeTruthy();

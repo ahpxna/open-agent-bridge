@@ -308,7 +308,11 @@ export async function promptCodexSwitch(binary:string,home=codexHome(),ui:CodexP
     return 'switched';
   };
   try{
-    const live=await codexLiveRateLimits(binary,20_000,{home:selected});
+    const statusLease=acquireHomeRun(selected);
+    if(!statusLease){const reason='busy: this Codex home already has an active bridge writer; the quota check was deferred';await ui.notify('Codex account switch deferred',reason);return reason;}
+    let live:CodexLiveReading|null;
+    try{live=await codexLiveRateLimits(binary,20_000,{home:selected});}
+    finally{releaseHomeRun(statusLease);}
     if(live?.allowed===true)return 'Codex has quota; nothing to do';
     const accounts=savedCodexAccounts(selected);
     if(!accounts.length){
