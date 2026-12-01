@@ -5,12 +5,21 @@ import type {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {z} from 'zod';
 import {askChatGPT, buildPrompt, CHATGPT_MAX_PROMPT, waitChatGPT} from '../client/chatgpt-ask.js';
 import {callTargetNames, dispatchBatchCall, dispatchCall, gptResult, type CallContext} from '../gemini-web/company-call.js';
-import {COMPANY_DESK, companyRuntime} from '../gemini-web/company-roster.js';
+import {BOSS_ROLE_ALIASES, COMPANY_DESK, companyRuntime, normalizeBossRole} from '../gemini-web/company-roster.js';
 import {enrichPromptWithAutoTool} from '../gemini-web/company-router.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {appendLog} from '../gemini-web/meeting-file.js';
 import {meetingRoom, projectRoot} from '../gemini-web/meeting-watch.js';
 import {CompanyRouter} from '../gemini-web/company-router.js';
+
+// The dispatch table supplies employee/legacy destinations; shared boss aliases also
+// advertise both twins while the twin-aware dispatch table is being integrated.
+const destinationNames: [string, ...string[]] = [
+  callTargetNames[0],
+  ...new Set([...callTargetNames.slice(1), ...BOSS_ROLE_ALIASES].filter(name => name !== callTargetNames[0])),
+];
+const destinationDescription = `Destination: ${destinationNames.join(', ')}. codex (alias codex-desktop) selects Desktop; codex-cli selects CLI.`;
+const destinationSchema = z.enum(destinationNames).describe(destinationDescription);
 
 function inferMeetingFromHints(manifestFile?: string, sampleText?: string): string | undefined {
   const home = homedir();
@@ -164,23 +173,23 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     }
   });
   server.registerTool('bridge_call', {
-    description: 'Call a company chat; bosses log to a TASK or the standing company desk, GPT returns quickly with conversationId & messageId.',
-    inputSchema: {to: z.enum(callTargetNames), prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
+    description: 'Call a company chat; bosses log to a TASK or the standing company desk, GPT returns quickly with conversationId & messageId. ' + destinationDescription,
+    inputSchema: {to: destinationSchema, prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
       task: z.string().min(1).max(200).optional(), thread: z.string().min(1).max(80).optional(),
       chatUrl: z.string().max(256).optional(), file: z.string().min(1).max(1024).optional(), chat: z.string().max(64).optional(),
       waitSec: z.number().min(0).max(15).optional()},
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
   }, async ({to, chat, ...input}, extra) => {
     try {
-      const result = await dispatchCall(to, input, await context(input.file, chat, extra._meta));
+      const result = await dispatchCall(normalizeBossRole(to) ?? to, input, await context(input.file, chat, extra._meta));
       return {content: [{type: 'text' as const, text: result.text}], ...(result.isError ? {isError: true} : {})};
     } catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
   });
   server.registerTool('bridge_batch', {
-    description: 'Fan out multiple tasks in one call (pass inline items OR manifestFile path to a JSON array of {thread, prompt, to?, chatUrl?}); works from ANY project without touching ~/AgentBridge or network.',
+    description: 'Fan out multiple tasks in one call (pass inline items OR manifestFile path to a JSON array of {thread, prompt, to?, chatUrl?}); works from ANY project without touching ~/AgentBridge or network. ' + destinationDescription,
     inputSchema: {
       items: z.array(z.object({
-        to: z.enum(callTargetNames).optional(),
+        to: destinationSchema.optional(),
         thread: z.string().min(1).max(80),
         prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
         chatUrl: z.string().max(256).optional(),
@@ -200,7 +209,12 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       }
       if (!list || list.length === 0) throw new Error('Provide non-empty items array or manifestFile');
       const resolvedFile = file ?? inferMeetingFromHints(manifestFile, `${list[0]?.thread ?? ''} ${list[0]?.prompt ?? ''}`);
-      const result = await dispatchBatchCall(list, {task, file: resolvedFile}, await context(resolvedFile, chat, extra._meta));
+      // Inline items and JSON manifests share boss alias normalization.
+      // Leave employee targets and the dispatcher's per-item error handling intact.
+      const destinations = list.map(item => typeof item.to === 'string'
+        ? {...item, to: normalizeBossRole(item.to) ?? item.to}
+        : item);
+      const result = await dispatchBatchCall(destinations, {task, file: resolvedFile}, await context(resolvedFile, chat, extra._meta));
       return {content: [{type: 'text' as const, text: JSON.stringify(result.dispatched)}]};
     } catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
   });
