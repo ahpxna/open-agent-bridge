@@ -11,6 +11,7 @@ import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
 import {SessionRouter, sourcePath} from '../gemini-web/session-router.js';
 import {ArgonJobs} from '../gemini-web/jobs.js';
+import {GeminiWebWake, requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {CONTROL_HEADER, publicValue} from '../registry/control-security.js';
 import {SERVICE_NAMES} from '../registry/control-services.js';
 import type {AgentRegistration, ChannelMessage} from '../types/messages.js';
@@ -282,7 +283,7 @@ describe('native workflow and real stores', () => {
     const meeting = join(f.project, 'gemini.md'), before = '## TASK company-desk · status: open\n### Log\n';
     writeFileSync(meeting, before);
     const input = {provider: 'gemini', bossRole: 'gemini', sessionId: selected, chatId: selected, identity: 'global', projectPath: f.project, prompt: 'Inspect @Codex without notifying another chat'};
-    for (const bad of [{sessionId: other, chatId: other}, {identity: 'other'}, {projectPath: f.runtime}, {chatId: other}, {sessionId: undefined}, {agentId: f.codex.agentId}]) {
+    for (const bad of [{sessionId: other, chatId: other}, {identity: 'other'}, {projectPath: f.runtime}, {chatId: other}, {sessionId: undefined}, {agentId: f.codex.agentId}, {bossRole: 'claude'}, {projectPath: 'project'}]) {
       expect((await f.request('/company/chat-agent', {...input, ...bad})).body.ok).not.toBe(true);
       expect(existsSync(queue)).toBe(false);
       expect(readFileSync(meeting, 'utf8')).toBe(before);
@@ -298,6 +299,13 @@ describe('native workflow and real stores', () => {
     expect(requests[0]).toMatchObject({chat: selected.slice(2), project: f.project, direct: {chat: selected.slice(2), prompt: input.prompt}});
     expect(requests[1].direct.prompt).toBe('Second direct prompt');
     expect(requests[0].direct.id).not.toBe(requests[1].direct.id);
+    // Existing project wake still resolves its chair; direct messages persist separately.
+    expect(requestGeminiWake(f.runtime, f.project).chat).toBe(other.slice(2));
+    await new GeminiWebWake(f.runtime, () => 0).flush(); // no browser profile in this fixture
+    const due = JSON.parse(readFileSync(join(f.runtime, 'gemini-web-wake.json'), 'utf8')).due;
+    expect(Object.keys(due)).toHaveLength(3);
+    expect(due[other.slice(2)].direct).toBeUndefined();
+    for (const request of requests) expect(due['direct:' + request.direct.id].direct).toEqual(request.direct);
     expect(readFileSync(meeting, 'utf8')).toBe(before);
     expect(f.post).not.toHaveBeenCalled();
   });

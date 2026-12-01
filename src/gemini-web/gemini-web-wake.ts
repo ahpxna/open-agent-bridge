@@ -1,12 +1,12 @@
 import {execFile} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
+import {appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {type Locator, type Page} from 'playwright-core';
 import {GeminiBrowser, profileInUse} from './gemini-browser.js';
 import {writeEvent} from '../shared/events.js';
 import {macDialog} from './codex-accounts.js';
-import {companyBoss, readCompany, setCompanyBoss} from './company-roster.js';
+import {companyBoss, normalizeBossId, readCompany, setCompanyBoss} from './company-roster.js';
 import {CompanyRouter} from './company-router.js';
 import {nonGeminiContent} from './gemini-file-watch.js';
 import {readRegularMeetingFile} from './meeting-file.js';
@@ -224,7 +224,7 @@ async function lastBubbleHasWakeUp(page: Page, directMessage?: string): Promise<
 }
 
 async function sendOnce(chat: string, browser: GeminiBrowser, prompt?: string): Promise<WakeSendResult> {
-  const directMessage = prompt === undefined ? undefined : `wake up\n\n${prompt}`;
+  const directMessage = prompt;
   try {
     return await browser.withPage(TOTAL_TIMEOUT_MS, async (page): Promise<WakeSendResult> => {
       const expectedPath = `/app/${chat}`;
@@ -291,6 +291,7 @@ async function sendOnce(chat: string, browser: GeminiBrowser, prompt?: string): 
       } else if (draft === '@AgentBridge wake up') await box.fill('wake up');
       else if (!draft) await page.keyboard.type('wake up');
       await page.waitForTimeout(300);
+      if (new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
       await page.keyboard.press('Enter');
       const sendStart = Date.now();
       let retriedEnter = false;
@@ -303,6 +304,7 @@ async function sendOnce(chat: string, browser: GeminiBrowser, prompt?: string): 
         }
         if (!retriedEnter && (await queries.count()) === before && Date.now() - sendStart >= 1_200) {
           retriedEnter = true;
+          if (new URL(page.url()).pathname !== expectedPath) return 'chat_not_found';
           await page.keyboard.press('Enter').catch(() => undefined);
         }
         await page.waitForTimeout(400);
@@ -355,11 +357,12 @@ export function requestGeminiWake(
 function verifyDirectGeminiTarget(stateDir: string, projectDir: string, sessionId: string): string {
   if (!/^c_[0-9a-f]{16}$/.test(sessionId) || !isAbsolute(projectDir)) throw Error('Invalid Gemini session or project');
   const project = realpathSync(projectDir);
+  if (!statSync(project).isDirectory()) throw Error('Gemini project is not a directory');
   const bindings = Object.entries(readCompany(stateDir).projects).flatMap(([path, roles]) => {
     if (!roles.gemini || !isAbsolute(path)) return [];
     let canonical: string;
     try { canonical = realpathSync(path); } catch { canonical = resolve(path); }
-    return [{project: canonical, id: roles.gemini.replace(/^(?:c_)?([0-9a-f]{16})$/i, (_, id: string) => 'c_' + id.toLowerCase())}];
+    return [{project: canonical, id: normalizeBossId('gemini', roles.gemini)}];
   });
   if (!bindings.some(b => b.project === project && b.id === sessionId) ||
       bindings.some(b => (b.id === sessionId && b.project !== project) || (b.project === project && b.id !== sessionId))) {

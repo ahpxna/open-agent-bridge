@@ -1,6 +1,6 @@
 import express, {type Express, type Request, type Response} from 'express';
 import {homedir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {isAbsolute, join, resolve} from 'node:path';
 import {existsSync, readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -673,6 +673,16 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     }).parse(req.body ?? {});
     const projDir = input.projectPath?.trim() ? resolve(input.projectPath.trim()) : join(home, 'AgentBridge');
     const normalizedRole = normalizeBossRole(input.bossRole ?? input.provider);
+    if (input.provider === 'gemini') {
+      if (!input.projectPath?.trim() || !isAbsolute(input.projectPath.trim()) || normalizedRole !== 'gemini' ||
+          input.identity !== 'global' || input.agentId !== undefined ||
+          input.codexTwin !== undefined || input.codexHome !== undefined ||
+          !input.sessionId || (input.chatId !== undefined && input.chatId !== input.sessionId)) {
+        return {ok: false, error: 'Gemini direct send requires an exact project, global identity and session ID.'};
+      }
+      const queued = requestDirectGeminiWake(runtime, projDir, input.sessionId, input.prompt);
+      return {ok: true, detail: `Đã xếp hàng gửi trực tiếp tới Gemini (c_${queued.chat}).`};
+    }
     if (normalizedRole === 'claude' || normalizedRole === 'codex' || normalizedRole === 'codex-cli') {
       const all = await clients();
       const cid = (input.sessionId ?? input.chatId ?? '').trim();
@@ -710,15 +720,6 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       };
       await post(message);
       return {ok: true, detail: `Đã gửi trực tiếp tới ${normalizedRole.toUpperCase()} (${cid || target.agentId}).`};
-    }
-    if (input.provider === 'gemini') {
-      if (!input.projectPath?.trim() || input.identity !== 'global' || input.agentId !== undefined ||
-          input.codexTwin !== undefined || input.codexHome !== undefined ||
-          !input.sessionId || (input.chatId !== undefined && input.chatId !== input.sessionId)) {
-        return {ok: false, error: 'Gemini direct send requires an exact project, global identity and session ID.'};
-      }
-      const queued = requestDirectGeminiWake(runtime, projDir, input.sessionId, input.prompt);
-      return {ok: true, detail: `Đã xếp hàng gửi trực tiếp tới Gemini (c_${queued.chat}).`};
     }
     if (input.provider === 'chatgpt') {
       const raw = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
