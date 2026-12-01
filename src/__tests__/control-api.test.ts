@@ -273,6 +273,21 @@ describe('native workflow and real stores', () => {
     expect((await f.request('/chats/route', {...f.native.routes()[0], account: 'other@example.com', confirm: true})).status).toBe(400);
     expect((await f.request('/chats/route', {...f.native.routes()[0], title: 'Fresh chat', confirm: true})).status).toBe(200);
   });
+  it('rejects Gemini direct messages before role fallback without writing or waking', async () => {
+    const f = await fixture(), selected = 'c_0123456789abcdef';
+    const meeting = join(f.project, 'gemini.md'), before = '## TASK company-desk · status: open\n### Log\n';
+    writeFileSync(meeting, before);
+    const input = {provider: 'gemini', bossRole: 'gemini', sessionId: selected, identity: 'global', projectPath: f.project, prompt: 'Private @Codex prompt'};
+    const unavailable = {ok: false, error: 'Gemini direct send unavailable: use a regular TASK with the exact Gemini chat.'};
+    for (const target of [input, {provider: 'gemini', prompt: input.prompt},
+      {...input, bossRole: 'claude', agentId: f.claude.agentId, sessionId: f.claude.sessionContext!.sessionId}]) {
+      expect((await f.request('/company/chat-agent', target)).body).toEqual(unavailable);
+    }
+    expect(readFileSync(meeting, 'utf8')).toBe(before);
+    expect(existsSync(join(f.runtime, 'gemini-wake-requests.jsonl'))).toBe(false);
+    expect(existsSync(join(f.runtime, 'gemini-web-wake.json'))).toBe(false);
+    expect(f.post).not.toHaveBeenCalled();
+  });
   it('pairs an existing thread only in the exact folder, restores conversations, and refuses undo once a job pins the pair', async () => {
     const f = await fixture(), threadId = '33333333-3333-4333-8333-333333333333';
     await f.router.route(f.claude, 'pair-conversation');

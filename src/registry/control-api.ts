@@ -15,8 +15,7 @@ import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../ge
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
-import {COMPANY_DESK, readCompany} from '../gemini-web/company-roster.js';
-import {appendLog} from '../gemini-web/meeting-file.js';
+import {readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
@@ -672,6 +671,9 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       projectPath: z.string().max(1024).optional(),
       prompt: text,
     }).parse(req.body ?? {});
+    if (input.provider === 'gemini') {
+      return {ok: false, error: 'Gemini direct send unavailable: use a regular TASK with the exact Gemini chat.'};
+    }
     const projDir = input.projectPath?.trim() ? resolve(input.projectPath.trim()) : join(home, 'AgentBridge');
     const normalizedRole = normalizeBossRole(input.bossRole ?? input.provider);
     if (normalizedRole === 'claude' || normalizedRole === 'codex' || normalizedRole === 'codex-cli') {
@@ -711,12 +713,6 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       };
       await post(message);
       return {ok: true, detail: `Đã gửi trực tiếp tới ${normalizedRole.toUpperCase()} (${cid || target.agentId}).`};
-    }
-    if (input.provider === 'gemini') {
-      const mFile = join(projDir, 'gemini.md');
-      appendLog(mFile, COMPANY_DESK, 'Owner (Dashboard)', `@Gemini ${input.prompt}`, undefined, {createStanding: true});
-      const queued = requestGeminiWake(runtime, projDir, COMPANY_DESK);
-      return {ok: true, detail: `Đã ghi vào ${projDir}/gemini.md và gửi "@AgentBridge " đánh thức Gemini (${queued.chat}).`};
     }
     if (input.provider === 'chatgpt') {
       const raw = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();

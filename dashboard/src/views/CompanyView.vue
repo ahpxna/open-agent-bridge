@@ -152,6 +152,7 @@
             </select>
           </label>
         </div>
+        <span v-if="selectedDirectAgent?.provider === 'gemini'" class="muted">Gemini Task không hỗ trợ gửi riêng; hãy dùng TASK thông thường với đúng Gemini Chat ID.</span>
         <div class="direct-chat-row">
           <label class="field direct-chat-field">
             <span>Tin nhắn riêng</span>
