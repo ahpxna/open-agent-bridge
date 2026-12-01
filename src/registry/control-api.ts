@@ -361,17 +361,100 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       if (cls.ok) onlineRoles.add(cls.role);
     }
     const homes = safeCodexHomes();
+    const nowMs = Date.now();
+    // Kick off non-blocking realtime quota refresh when cache is absent or older than 90s
+    // (skip when options.quota is injected in unit tests so tests stay fast and isolated).
+    if (!options.quota) {
+      const binary = process.env.OAB_CODEX_BINARY ?? 'codex';
+      for (const h of [homes.desktop, homes.cli]) {
+        const cached = cachedCodexLiveRateLimits(h);
+        if (!cached || nowMs - cached.at > 90_000) {
+          void codexLiveRateLimits(binary, 15_000, {home: h}).catch(() => null);
+        }
+      }
+      const agyCache = readAgyUsageCache(join(runtime, 'antigravity-usage.json'));
+      if (!agyCache || nowMs - (agyCache.at ?? 0) > 300_000) {
+        const agy = findAgyBinary();
+        if (agy) void fetchAgyUsage(agy, runtime).catch(() => null);
+      }
+    }
+    const desktopLive = cachedCodexLiveRateLimits(homes.desktop);
+    const desktopReading = desktopLive ?? latestCodexRateReading(0, homes.desktop);
+    const cliLive = cachedCodexLiveRateLimits(homes.cli);
+    const cliReading = cliLive ?? latestCodexRateReading(0, homes.cli);
+    const agyUsage = readAgyUsageCache(join(runtime, 'antigravity-usage.json'));
+    const geminiGroup = agyUsage?.groups?.find(g => g.group === 'gemini' || /gemini/i.test(g.name));
+    const gemini5h = geminiGroup?.buckets?.find(b => b.window === '5h');
+    const gemini7d = geminiGroup?.buckets?.find(b => b.window === 'weekly');
+    const claudeOutages = native.userAvailability().filter(({body}) => body.provider === 'claude');
+    const claudeStatus = native.availabilityStatus().claude;
     const codexHomes = {
       desktop: {
         home: homes.desktop,
         accounts: savedCodexAccounts(homes.desktop).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt})),
-        reading: cachedCodexLiveRateLimits(homes.desktop) ?? latestCodexRateReading(0, homes.desktop),
+        reading: desktopReading,
       },
       cli: {
         home: homes.cli,
         accounts: savedCodexAccounts(homes.cli).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt})),
-        reading: cachedCodexLiveRateLimits(homes.cli) ?? latestCodexRateReading(0, homes.cli),
+        reading: cliReading,
       },
+    };
+    const buildBossQuota = (role: BossRole) => {
+      if (role === 'codex' || role === 'codex-cli') {
+        const live = role === 'codex' ? desktopLive : cliLive;
+        const r = role === 'codex' ? desktopReading : cliReading;
+        if (!r) return {source: 'none', stale: true, statusText: 'Chưa đọc được quota (đang làm mới…)'};
+        const ageMs = Math.max(0, nowMs - r.at);
+        return {
+          source: live ? 'live' : 'rollout',
+          stale: !live && ageMs > 10 * 60_000,
+          at: r.at,
+          primaryUsed: r.primary,
+          secondaryUsed: r.secondary,
+          primaryResetsAt: r.primaryResetsAt,
+          secondaryResetsAt: r.secondaryResetsAt,
+          reached: r.reached,
+        };
+      }
+      if (role === 'gemini') {
+        if (geminiGroup && (gemini5h || gemini7d)) {
+          return {
+            source: 'agy',
+            stale: agyUsage?.at ? nowMs - agyUsage.at > 15 * 60_000 : false,
+            at: agyUsage?.at ?? null,
+            primaryRemaining: gemini5h ? Math.round(gemini5h.remaining * 100) : null,
+            secondaryRemaining: gemini7d ? Math.round(gemini7d.remaining * 100) : null,
+            primaryResetsAt: gemini5h?.resetAt ?? null,
+            secondaryResetsAt: gemini7d?.resetAt ?? null,
+            reached: (gemini5h?.remaining ?? 1) <= 0 || (gemini7d?.remaining ?? 1) <= 0,
+          };
+        }
+        return {source: 'availability', stale: false, statusText: 'Gemini Task sẵn sàng (web)'};
+      }
+      // Claude
+      if (claudeOutages.length > 0) {
+        const o = claudeOutages[0]!.body;
+        return {
+          source: 'availability',
+          stale: false,
+          at: o.reportedAt,
+          primaryResetsAt: o.expiresAt,
+          reached: o.reason === 'quota',
+          statusText: `${o.reason === 'quota' ? 'Hết quota' : o.reason}${o.evidence ? ': ' + o.evidence.slice(0, 60) : ''}`,
+        };
+      }
+      return {
+        source: 'availability',
+        stale: false,
+        reached: claudeStatus?.reason === 'quota',
+        ...(claudeStatus?.expiresAt ? {primaryResetsAt: claudeStatus.expiresAt} : {}),
+        statusText: claudeStatus
+          ? `${claudeStatus.reason === 'quota' ? 'Hết quota' : claudeStatus.reason}${claudeStatus.evidence ? ': ' + claudeStatus.evidence.slice(0, 60) : ''}`
+          : state.resting.includes('claude')
+            ? 'Đang nghỉ (resting) · Quota OK'
+            : 'Quota OK · Sẵn sàng',
+      };
     };
     const projects = [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])];
     const debug = company.recentDebug(20);
@@ -390,6 +473,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
         codexTwin: bossRoleToCodexTwin(b.role),
         codexHome: b.role === 'codex' ? homes.desktop : b.role === 'codex-cli' ? homes.cli : undefined,
         quotaReading: b.role === 'codex' ? codexHomes.desktop.reading : b.role === 'codex-cli' ? codexHomes.cli.reading : undefined,
+        quotaInfo: buildBossQuota(b.role),
         accountsCount: b.role === 'codex' ? codexHomes.desktop.accounts.length : b.role === 'codex-cli' ? codexHomes.cli.accounts.length : undefined,
         online: b.role === 'gemini' ? true : onlineRoles.has(b.role),
         resting: state.resting.includes(b.role),

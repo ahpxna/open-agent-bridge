@@ -312,6 +312,7 @@ const CANTEEN_SLOTS: TilePt[] = [
   { c: 5.5, r: 20.1 }, { c: 9.5, r: 20.1 }, { c: 13.5, r: 20.1 },
   { c: 5.5, r: 23.6 }, { c: 9.5, r: 23.6 }, { c: 13.5, r: 23.6 },
   { c: 3.2, r: 20.1 }, { c: 3.2, r: 22.5 }, { c: 3.2, r: 24.4 },
+  { c: 7.5, r: 24.8 }, { c: 11.5, r: 24.8 }, { c: 15.2, r: 24.8 },
 ];
 // 4. Bottom-Right Nap Room (16 cozy 3D beds — plenty of room for Claude, Codex & old projects)
 const NAP_BEDS: TilePt[] = [
@@ -460,35 +461,36 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
       return diff !== 0 ? diff : a.id.localeCompare(b.id);
     });
 
-  // Trim Codex clutter by default: hide unresolved ghosts, deduplicate per (projectPath, role),
-  // and cap offline Codex sleepers to 4 so the 3D office stays airy and balanced.
-  let skippedCodex = 0;
-  let offlineCodexShown = 0;
-  const seenCodexSlot = new Set<string>();
+  // Exact 3-bosses-per-project rule (1 Codex + 1 Gemini + 1 Claude per project = max 3 * projects):
+  // Always pick the single highest-context / most-active representative per (projectPath, provider),
+  // even if the only Codex for a project is unresolved, unless "Hiện +N bản phụ" is toggled on.
+  const contextScore = (a: LiveOfficeAgent): number => {
+    let score = 0;
+    if (a.busy) score += 10_000;
+    if (a.roleLabel === "CHAIR") score += 5_000;
+    if (a.online) score += 2_000;
+    if (canonicalRole(a)) score += 1_000;
+    if (!a.resting) score += 200;
+    score += Math.min(180, (a.currentTask?.length ?? 0));
+    return score;
+  };
+  const bestPerProjectProvider = new Map<string, LiveOfficeAgent>();
+  for (const a of allBosses) {
+    const key = `${a.projectPath}::${a.provider}`;
+    const cur = bestPerProjectProvider.get(key);
+    if (!cur || contextScore(a) > contextScore(cur)) {
+      bestPerProjectProvider.set(key, a);
+    }
+  }
+  const winners = new Set([...bestPerProjectProvider.values()].map(a => a.id));
+  let skippedExtra = 0;
   const bosses = allBosses.filter(a => {
-    if (a.provider !== "codex") return true;
-    const role = canonicalRole(a);
-    const isLiveOrChair = a.online || a.busy || a.roleLabel === "CHAIR";
-    if (!role) {
-      if (showAllCodex.value) return true;
-      skippedCodex += 1;
-      return false;
-    }
-    const slotKey = `${a.projectPath}::${role}`;
-    if (isLiveOrChair) {
-      seenCodexSlot.add(slotKey);
-      return true;
-    }
-    if (seenCodexSlot.has(slotKey) || offlineCodexShown >= 4) {
-      if (showAllCodex.value) return true;
-      skippedCodex += 1;
-      return false;
-    }
-    seenCodexSlot.add(slotKey);
-    offlineCodexShown += 1;
-    return true;
+    if (winners.has(a.id)) return true;
+    if (showAllCodex.value) return true;
+    skippedExtra += 1;
+    return false;
   });
-  hiddenCodexCount.value = skippedCodex;
+  hiddenCodexCount.value = skippedExtra;
 
   const staff = uniqueList.filter(a => a.kind === "staff").sort((a, b) => a.id.localeCompare(b.id));
 

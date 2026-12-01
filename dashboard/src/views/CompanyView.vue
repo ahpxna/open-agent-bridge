@@ -3,87 +3,26 @@
     <div v-if="error" class="banner banner--error">{{ error }}</div>
     <div v-if="notice" class="banner banner--ok">{{ notice }}</div>
 
-    <!-- TIER 1: OWNER (CHỦ TỊCH) -->
-    <section class="owner-card">
-      <div class="owner-avatar" aria-label="Ông chủ đang ngồi cười">
-        <svg viewBox="0 0 120 120" width="96" height="96" role="img">
-          <defs>
-            <linearGradient id="chairGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#475569" />
-              <stop offset="100%" stop-color="#1e293b" />
-            </linearGradient>
-            <linearGradient id="suitGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#334155" />
-              <stop offset="100%" stop-color="#0f172a" />
-            </linearGradient>
-          </defs>
-          <!-- Executive chair back -->
-          <rect x="20" y="18" width="80" height="84" rx="18" fill="url(#chairGrad)" stroke="#f59e0b" stroke-width="2.5" />
-          <!-- Chubby torso / suit -->
-          <ellipse cx="60" cy="96" rx="38" ry="26" fill="url(#suitGrad)" />
-          <!-- Shirt V & gold tie -->
-          <polygon points="48,74 72,74 60,96" fill="#f8fafc" />
-          <polygon points="57,76 63,76 65,94 60,101 55,94" fill="#f59e0b" />
-          <!-- Round chubby head -->
-          <circle cx="60" cy="52" r="24" fill="#fed7aa" />
-          <!-- Hair -->
-          <path d="M37,48 C37,30 83,30 83,48 C78,38 42,38 37,48 Z" fill="#1e293b" />
-          <!-- Ears -->
-          <circle cx="36" cy="54" r="4.5" fill="#fdba74" />
-          <circle cx="84" cy="54" r="4.5" fill="#fdba74" />
-          <!-- Happy squinting smiling eyes -->
-          <path d="M47,50 Q51,45 55,50" fill="none" stroke="#1e293b" stroke-width="2.6" stroke-linecap="round" />
-          <path d="M65,50 Q69,45 73,50" fill="none" stroke="#1e293b" stroke-width="2.6" stroke-linecap="round" />
-          <!-- Rosy chubby cheeks -->
-          <ellipse cx="44" cy="57" rx="4.5" ry="2.8" fill="#fb7185" opacity="0.55" />
-          <ellipse cx="76" cy="57" rx="4.5" ry="2.8" fill="#fb7185" opacity="0.55" />
-          <!-- Big happy laugh -->
-          <path d="M49,59 Q60,71 71,59 Z" fill="#991b1b" />
-          <path d="M51,60 Q60,64 69,60" fill="#ffffff" />
-          <!-- Crown pin -->
-          <polygon points="52,25 56,19 60,24 64,19 68,25" fill="#fbbf24" />
-        </svg>
-      </div>
-      <div class="owner-info">
-        <div class="owner-eyebrow">OWNER · CHỦ CÔNG TY</div>
-        <h1>Chủ tịch (User)</h1>
-        <p class="owner-sub">
-          Ra quyết định tối cao · Các Sếp dùng bridge như <strong>hộp đen (black-box)</strong>, tự khớp đúng chat ID nhân viên &amp; tự gắn tool phù hợp.
-        </p>
-        <div class="owner-stats">
-          <span class="pill pill--gold">Chair hiện tại: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
-          <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
-            ChatGPT Peer: <strong>{{ data?.chatgptOnline ? "Online" : "Offline" }}</strong>
-          </span>
-          <span class="pill">Nhân viên có context: <strong>{{ data?.state.staff.length ?? 0 }} / {{ data?.state.poolSize ?? 100 }}</strong></span>
-        </div>
-      </div>
-      <div class="owner-actions">
-        <button class="btn" @click="showOffice2D = !showOffice2D">{{ showOffice2D ? "Ẩn Office 2D" : "Hiện Office 2D" }}</button>
-        <button class="btn" :disabled="loading" @click="load">{{ loading ? "Đang tải…" : "Tải lại" }}</button>
-      </div>
-    </section>
-
-    <!-- LIVE 2D PIXEL OFFICE (REAL MULTI-PROJECT BRIDGE MONITOR) -->
-    <section v-if="showOffice2D" class="section panel">
-      <CompanyOffice2D
-        :live-agents="data?.liveAgents ?? []"
-        :live-activity="data?.liveActivity ?? []"
-        :active-projects="data?.activeProjects ?? []"
-        :chat-sending="chatSending"
-        :chat-feedback="chatFeedback"
-        :chair-sending="busy"
-        :chair-feedback="chairFeedback"
-        @set-chair="onOfficeSetChair"
-        @chat-agent="onOfficeChatAgent"
-      />
-    </section>
-
-    <!-- TIER 2: 4 BOSSES (BAN GIÁM ĐỐC) -->
+    <!-- TIER 1 (TOP): 4 BOSSES (BAN GIÁM ĐỐC) -->
     <section class="section">
       <div class="section-head">
-        <h2>Ban Giám Đốc ({{ data?.bosses?.length ?? 4 }} Sếp) — Đổi Chair trong 1 giây</h2>
-        <span class="muted">1 nguồn chân lý duy nhất (<code>runtime/company-state.json</code>) · Tách độc lập Codex Desktop &amp; Codex CLI</span>
+        <div class="top-head-left">
+          <h2>Ban Giám Đốc ({{ data?.bosses?.length ?? 4 }} Sếp) — Đổi Chair trong 1 giây</h2>
+          <div class="owner-stats">
+            <span class="pill pill--gold">Chair: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
+            <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
+              ChatGPT: <strong>{{ data?.chatgptOnline ? "Online" : "Offline" }}</strong>
+            </span>
+            <span class="pill">Staff: <strong>{{ data?.state.staff.length ?? 0 }} / {{ data?.state.poolSize ?? 100 }}</strong></span>
+          </div>
+        </div>
+        <div class="owner-actions">
+          <button class="btn btn--sm" :disabled="quotaRefreshing" @click="refreshQuotaNow">
+            {{ quotaRefreshing ? "Đang đọc Quota…" : "🔄 Quota Realtime" }}
+          </button>
+          <button class="btn btn--sm" @click="showOffice2D = !showOffice2D">{{ showOffice2D ? "Ẩn Office 3D" : "Hiện Office 3D" }}</button>
+          <button class="btn btn--sm" :disabled="loading" @click="load">{{ loading ? "Đang tải…" : "Tải lại" }}</button>
+        </div>
       </div>
       <div class="boss-grid">
         <article
@@ -106,16 +45,31 @@
             </div>
           </div>
           <p class="boss-duties">{{ boss.duties }}</p>
-          <div v-if="boss.codexHome" class="muted mono-sm">
-            Home: <code>{{ shortPath(boss.codexHome) }}</code>
-            <span v-if="boss.quotaReading"> · 5h: {{ Math.round(boss.quotaReading.primary ?? 0) }}% / 7d: {{ Math.round(boss.quotaReading.secondary ?? 0) }}%</span>
-            <span v-else> · Quota: chưa có dữ liệu</span>
+          <div class="quota-box mono-sm" :class="{ 'quota-box--warn': boss.quotaInfo?.reached, 'quota-box--stale': boss.quotaInfo?.stale }">
+            <div class="quota-row">
+              <span class="quota-tag">{{ quotaBadge(boss.quotaInfo) }}</span>
+              <span class="quota-text">{{ formatQuotaLine(boss) }}</span>
+              <button
+                class="quota-spin-btn"
+                :class="{ 'quota-spin-btn--spinning': quotaRefreshing }"
+                :disabled="quotaRefreshing"
+                :title="`Tải lại usage realtime cho ${boss.name}`"
+                @click="refreshQuotaNow"
+              >
+                ↻
+              </button>
+            </div>
+            <div v-if="boss.codexHome || boss.quotaInfo?.at || boss.quotaInfo?.primaryResetsAt" class="quota-meta">
+              <span v-if="boss.codexHome"><code>{{ shortPath(boss.codexHome) }}</code></span>
+              <span v-if="boss.quotaInfo?.at"> · cập nhật {{ formatAge(boss.quotaInfo.at) }}</span>
+              <span v-if="boss.quotaInfo?.primaryResetsAt"> · reset {{ formatReset(boss.quotaInfo.primaryResetsAt) }}</span>
+            </div>
           </div>
           <div class="boss-controls">
             <button
               class="btn btn--primary"
-              :disabled="busy || boss.isDefaultChair || !bestBossTarget(boss.role)"
-              :title="bestBossTarget(boss.role) ? `Đặt ${boss.name} làm Chair` : 'Cần phiên đã xác minh trong Office 2D'"
+              :disabled="busy || boss.isDefaultChair"
+              :title="`Đặt ${boss.name} làm Chair`"
               @click="setChair(boss.role)"
             >
               {{ boss.isDefaultChair ? "Đang làm Chair" : "Đặt làm Chair" }}
@@ -144,6 +98,21 @@
           </div>
         </article>
       </div>
+    </section>
+
+    <!-- LIVE 3D ISOMETRIC OFFICE (REAL MULTI-PROJECT BRIDGE MONITOR) -->
+    <section v-if="showOffice2D" class="section panel">
+      <CompanyOffice2D
+        :live-agents="data?.liveAgents ?? []"
+        :live-activity="data?.liveActivity ?? []"
+        :active-projects="data?.activeProjects ?? []"
+        :chat-sending="chatSending"
+        :chat-feedback="chatFeedback"
+        :chair-sending="busy"
+        :chair-feedback="chairFeedback"
+        @set-chair="onOfficeSetChair"
+        @chat-agent="onOfficeChatAgent"
+      />
     </section>
 
     <!-- TIER 2.5: DIRECT PRIVATE CHAT WITH ANY SPECIFIC BOSS OR STAFF -->
@@ -316,6 +285,7 @@ import CompanyOffice2D from "@/components/company/CompanyOffice2D.vue";
 const control = useControlStore();
 const showOffice2D = ref(true);
 const loading = ref(false);
+const quotaRefreshing = ref(false);
 const busy = ref(false);
 const error = ref("");
 const notice = ref("");
@@ -353,22 +323,81 @@ function shortPath(p: string) {
   return p.replace(/^\/Users\/[^/]+\//, "~/");
 }
 
-function bestBossTarget(role: string): { id: string; codexTwin?: string; codexHome?: string; projectPath?: string } | undefined {
+function quotaBadge(q: any): string {
+  if (!q) return "QUOTA";
+  if (q.reached) return "HẾT QUOTA";
+  if (q.source === "live" || q.source === "agy") return q.stale ? "CŨ" : "LIVE";
+  if (q.source === "rollout") return q.stale ? "STALE" : "RECENT";
+  return "STATUS";
+}
+
+function formatQuotaLine(boss: any): string {
+  const q = boss.quotaInfo;
+  if (!q) return "Chưa có dữ liệu quota";
+  if (typeof q.primaryUsed === "number" || typeof q.secondaryUsed === "number") {
+    const p = typeof q.primaryUsed === "number" ? `${Math.max(0, Math.round(100 - q.primaryUsed))}% còn` : "—";
+    const s = typeof q.secondaryUsed === "number" ? `${Math.max(0, Math.round(100 - q.secondaryUsed))}% còn` : "—";
+    return `5h: ${p} · 7d: ${s}`;
+  }
+  if (typeof q.primaryRemaining === "number" || typeof q.secondaryRemaining === "number") {
+    const p = typeof q.primaryRemaining === "number" ? `${q.primaryRemaining}% còn` : "—";
+    const s = typeof q.secondaryRemaining === "number" ? `${q.secondaryRemaining}% còn` : "—";
+    return `5h: ${p} · 7d: ${s}`;
+  }
+  return q.statusText || "Sẵn sàng";
+}
+
+function formatAge(ts: number): string {
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return `${sec}s trước`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}p trước`;
+  const hr = Math.floor(min / 60);
+  return `${hr}g trước`;
+}
+
+function formatReset(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+async function refreshQuotaNow() {
+  quotaRefreshing.value = true;
+  error.value = "";
+  try {
+    await control.request("/workers/quota", {});
+    await load();
+    notice.value = "Đã cập nhật quota realtime cho các Sếp.";
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    quotaRefreshing.value = false;
+  }
+}
+
+function bestBossTarget(role: string): { id: string; codexTwin?: string; codexHome?: string; projectPath?: string } {
   const agents = (data.value?.liveAgents ?? []) as Array<any>;
-  const exact = agents.filter(a => a.kind === "boss" && a.bossRole === role && a.sessionId && a.online);
-  if (exact.length === 1) return { id: exact[0].sessionId, codexTwin: exact[0].codexTwin, codexHome: exact[0].codexHome, projectPath: exact[0].projectPath };
-  const byProj = exact.filter(a => a.projectPath === form.project);
-  if (byProj.length === 1) return { id: byProj[0].sessionId, codexTwin: byProj[0].codexTwin, codexHome: byProj[0].codexHome, projectPath: byProj[0].projectPath };
+  const onlineExact = agents.filter(a => a.kind === "boss" && a.bossRole === role && a.sessionId && a.online);
+  const onlineProj = onlineExact.filter(a => a.projectPath === form.project);
+  if (onlineProj.length >= 1) return { id: onlineProj[0].sessionId, codexTwin: onlineProj[0].codexTwin, codexHome: onlineProj[0].codexHome, projectPath: onlineProj[0].projectPath };
+  if (onlineExact.length >= 1) return { id: onlineExact[0].sessionId, codexTwin: onlineExact[0].codexTwin, codexHome: onlineExact[0].codexHome, projectPath: onlineExact[0].projectPath };
   const rosterProj = data.value?.roster?.projects?.[form.project]?.[role];
   if (rosterProj) return { id: rosterProj, projectPath: form.project };
   const rosterDefault = data.value?.roster?.default?.[role];
   if (rosterDefault) return { id: rosterDefault };
+  const offlineExact = agents.filter(a => a.kind === "boss" && a.bossRole === role && a.sessionId);
+  const offlineProj = offlineExact.filter(a => a.projectPath === form.project);
+  if (offlineProj.length >= 1) return { id: offlineProj[0].sessionId, codexTwin: offlineProj[0].codexTwin, codexHome: offlineProj[0].codexHome, projectPath: offlineProj[0].projectPath };
+  if (offlineExact.length >= 1) return { id: offlineExact[0].sessionId, codexTwin: offlineExact[0].codexTwin, codexHome: offlineExact[0].codexHome, projectPath: offlineExact[0].projectPath };
   const chair = data.value?.state?.projectChairs?.[form.project];
   if (chair && chair.role === role && chair.id) return { id: chair.id, projectPath: form.project };
   if (data.value?.state?.defaultChair?.role === role && data.value?.state?.defaultChair?.id) {
     return { id: data.value.state.defaultChair.id };
   }
-  return undefined;
+  return { id: "", ...(role === "codex-cli" ? { codexTwin: "cli" } : role === "codex" ? { codexTwin: "desktop" } : {}) };
 }
 
 async function sendDirectChat() {
@@ -418,10 +447,6 @@ async function load() {
 
 async function setChair(role: string) {
   const target = bestBossTarget(role);
-  if (!target?.id) {
-    error.value = `Cần chọn phiên cụ thể cho ${role.toUpperCase()} trên Office 2D trước khi đặt làm Chair.`;
-    return;
-  }
   busy.value = true;
   error.value = "";
   notice.value = "";
@@ -431,13 +456,12 @@ async function setChair(role: string) {
       action: "set",
       role,
       bossRole: role,
-      id: target.id,
-      sessionId: target.id,
+      ...(target.id ? { id: target.id, sessionId: target.id } : {}),
       ...(target.codexTwin ? { codexTwin: target.codexTwin } : {}),
       ...(target.codexHome ? { codexHome: target.codexHome } : {}),
       project: "all",
     });
-    notice.value = `Đã đổi Chair sang ${role.toUpperCase()} (${target.id}) cho toàn công ty.`;
+    notice.value = `Đã đổi Chair sang ${role.toUpperCase()}${target.id ? ` (${target.id})` : ""} cho toàn công ty.`;
     await load();
   } catch (e: any) {
     error.value = e?.message ?? String(e);
@@ -595,17 +619,27 @@ onBeforeUnmount(() => {
 .banner { padding: 10px 14px; border-radius: 8px; font-size: 0.9rem; font-weight: 600; }
 .banner--error { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; }
 .banner--ok { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.4); color: #6ee7b7; }
-.owner-card { display: flex; align-items: center; gap: 18px; padding: 18px 22px; border-radius: 14px; background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(30, 41, 59, 0.7)); border: 1px solid rgba(245, 158, 11, 0.4); }
-.owner-avatar { flex-shrink: 0; border-radius: 14px; overflow: hidden; background: rgba(15, 23, 42, 0.6); padding: 4px; }
-.owner-info { flex: 1; }
-.owner-eyebrow { font-size: 0.72rem; letter-spacing: 0.08em; color: #fbbf24; font-weight: 700; }
-.owner-info h1 { margin: 2px 0 4px; font-size: 1.45rem; }
-.owner-sub { margin: 0 0 10px; font-size: 0.9rem; opacity: 0.88; }
-.owner-stats { display: flex; flex-wrap: wrap; gap: 8px; }
-.pill { padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; background: rgba(148, 163, 184, 0.15); border: 1px solid rgba(148, 163, 184, 0.28); }
+.top-head-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.owner-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.owner-stats { display: flex; flex-wrap: wrap; gap: 6px; }
+.pill { padding: 3px 9px; border-radius: 999px; font-size: 0.74rem; background: rgba(148, 163, 184, 0.15); border: 1px solid rgba(148, 163, 184, 0.28); }
 .pill--gold { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
 .pill--ok { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.4); color: #6ee7b7; }
 .pill--warn { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+.quota-box { padding: 7px 9px; border-radius: 8px; background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(56, 189, 248, 0.25); display: flex; flex-direction: column; gap: 3px; }
+.quota-box--warn { border-color: rgba(239, 68, 68, 0.55); background: rgba(127, 29, 29, 0.25); }
+.quota-box--stale { border-color: rgba(245, 158, 11, 0.45); }
+.quota-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.quota-text { flex: 1; }
+.quota-spin-btn { margin-left: auto; width: 22px; height: 22px; border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.35); background: rgba(30, 41, 59, 0.85); color: #93c5fd; font-size: 0.85rem; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
+.quota-spin-btn:hover:not(:disabled) { border-color: #60a5fa; color: #f8fafc; }
+.quota-spin-btn:disabled { opacity: 0.6; cursor: wait; }
+.quota-spin-btn--spinning { animation: pa-spin 0.85s linear infinite; color: #fbbf24; border-color: #fbbf24; }
+@keyframes pa-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.quota-tag { font-size: 0.64rem; font-weight: 800; padding: 1px 5px; border-radius: 4px; background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+.quota-box--warn .quota-tag { background: rgba(239, 68, 68, 0.28); color: #fca5a5; }
+.quota-box--stale .quota-tag { background: rgba(245, 158, 11, 0.25); color: #fde68a; }
+.quota-meta { font-size: 0.7rem; opacity: 0.72; }
 .section { display: flex; flex-direction: column; gap: 10px; }
 .section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .section-head h2 { margin: 0; font-size: 1.05rem; }
