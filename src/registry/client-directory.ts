@@ -1,13 +1,37 @@
-import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ChannelMessage, OfflineClient, RegistryEntry } from "../types/messages.js";
 import { defaultDbPath } from "./channel-store.js";
-import { ChatDiscovery, type ChatDiscoveryOptions, buildDiscoveredClientAgentId } from "./chat-discovery.js";
+import { ChatDiscovery, type ChatDiscoveryOptions } from "./chat-discovery.js";
+import { canonicalCodexHome, isCodexTwin } from "../gemini-web/codex-twins.js";
+import { worktreeOrigin } from "../gemini-web/session-router.js";
 import { ChatWakeManager, type ChatWakeOptions, type WakeDecision, type WakeRunRecord } from "./chat-wake.js";
 
 // Heartbeats arrive every 30 s per session; the last-seen time only needs to be this exact.
 const TOUCH_INTERVAL_MS = 10 * 60_000;
+
+function homeKey(home: unknown): string | undefined {
+  return typeof home === "string" && home.trim() ? canonicalCodexHome(home) : undefined;
+}
+
+/** Canonical project identity. A worktree is equivalent to its origin only when Git
+ *  verifies that relationship; an arbitrary folder move is a different project. */
+function canonicalProjectKey(entry: { projectPath?: unknown; originPath?: unknown }): string | undefined {
+  if (typeof entry.projectPath !== "string" || !entry.projectPath.trim()) return undefined;
+  const canonicalPath = (path: string): string => {
+    const resolved = resolve(path);
+    try { return existsSync(resolved) ? realpathSync(resolved) : resolved; }
+    catch { return resolved; }
+  };
+  const project = canonicalPath(entry.projectPath);
+  const verifiedOrigin = worktreeOrigin(project);
+  if (!verifiedOrigin) return project;
+  const origin = canonicalPath(verifiedOrigin);
+  if (typeof entry.originPath === "string" && entry.originPath.trim() &&
+    canonicalPath(entry.originPath) !== origin) return project;
+  return origin;
+}
 
 export interface ClientDirectoryOptions extends ChatDiscoveryOptions {
   discovery?: ChatDiscovery | ChatDiscoveryOptions | false;
@@ -124,7 +148,8 @@ export class ClientDirectory {
   }
 
   /** Remember a registered chat. A chat that comes back under another id (its folder changed)
-   *  replaces only its own older row (same identity + provider + sessionId + twin + home). */
+   *  replaces only its own older row (same identity + provider + sessionId + twin + home),
+   *  retaining any old binding that is still referenced by an undelivered message. */
   record(entry: RegistryEntry, at = Date.now()): void {
     if (!ClientDirectory.isChat(entry)) return;
     const sessionKey = ClientDirectory.scopedSessionKey(entry.sessionContext);
@@ -132,6 +157,7 @@ export class ClientDirectory {
       const entryIdentity = entry.identity ?? "global";
       const entryTwin = entry.sessionContext.codexTwin ?? "";
       const entryHome = entry.sessionContext.codexHome ?? "";
+      const entryProject = canonicalProjectKey(entry);
       const bareKey = `${entry.sessionContext.provider}:${entry.sessionContext.sessionId}`;
       const existing = this.db
         .prepare("SELECT agent_id, payload_json FROM known_clients WHERE (session_key = ? OR session_key = ?) AND agent_id != ?")
@@ -142,9 +168,13 @@ export class ClientDirectory {
           const prevIdentity = parsed.identity ?? "global";
           const prevTwin = parsed.sessionContext?.codexTwin ?? "";
           const prevHome = parsed.sessionContext?.codexHome ?? "";
+          const prevProject = canonicalProjectKey(parsed);
           if (prevIdentity !== entryIdentity) continue;
-          if (entry.sessionContext.provider === "codex" && (prevTwin !== entryTwin || prevHome !== entryHome)) continue;
-          this.db.prepare("DELETE FROM known_clients WHERE agent_id = ?").run(row.agent_id);
+          if (entry.sessionContext.provider === "codex" &&
+            (prevTwin !== entryTwin || prevHome !== entryHome || !entryProject || prevProject !== entryProject)) continue;
+          this.db.prepare(`DELETE FROM known_clients WHERE agent_id = ?
+            AND NOT EXISTS (SELECT 1 FROM offline_messages WHERE to_agent_id = ? AND delivered_at IS NULL)`)
+            .run(row.agent_id, row.agent_id);
         } catch { /* keep unparseable row untouched */ }
       }
     }
@@ -362,76 +392,100 @@ export class ClientDirectory {
     identity?: string;
     now?: number;
   }): QueuedOfflineMessageRow[] {
-    const identity = params.identity ?? "global";
-    let callerTwin = params.codexTwin;
-    if (!callerTwin && params.agentId) {
-      const selfRow = this.db.prepare("SELECT payload_json FROM known_clients WHERE agent_id = ?").get(params.agentId) as { payload_json: string } | undefined;
-      if (selfRow) {
-        try {
-          const parsed = JSON.parse(selfRow.payload_json) as { sessionContext?: { codexTwin?: "desktop" | "cli" } };
-          callerTwin = parsed.sessionContext?.codexTwin;
-        } catch { /* ignore */ }
+    let self: Omit<RegistryEntry, "lastHeartbeat" | "healthy"> | undefined;
+    if (params.agentId) {
+      const row = this.db.prepare("SELECT payload_json FROM known_clients WHERE agent_id = ?")
+        .get(params.agentId) as { payload_json: string } | undefined;
+      if (row) {
+        try { self = JSON.parse(row.payload_json); }
+        catch { return []; }
       }
     }
-    const scopedKey = ClientDirectory.scopedSessionKey({
-      provider: params.provider,
-      sessionId: params.sessionId,
-      codexTwin: callerTwin,
-    });
-    const bareKey = params.provider && params.sessionId ? `${params.provider}:${params.sessionId}` : null;
+    const ctx = self?.sessionContext;
+    const identity = params.identity ?? self?.identity ?? "global";
+    const provider = params.provider ?? ctx?.provider;
+    const sessionId = params.sessionId ?? ctx?.sessionId;
+    const callerTwin = params.codexTwin ?? ctx?.codexTwin;
+    const callerHome = homeKey(params.codexHome ?? ctx?.codexHome);
+    const callerProject = canonicalProjectKey(self ?? { projectPath: params.cwd });
+    if (self && ((self.identity ?? "global") !== identity ||
+      (ctx?.provider && ctx.provider !== provider) ||
+      (ctx?.sessionId && ctx.sessionId !== sessionId))) return [];
 
-    const foreignAgentIds = new Set<string>();
+    // A legacy Desktop ID is also the generated ID of a twin-less caller. An ID
+    // alone cannot resolve that collision or supply missing Codex home metadata.
+    if (provider === "codex") {
+      if (!isCodexTwin(callerTwin) || !callerHome) return [];
+      if (self && (ctx?.provider !== "codex" || !ctx.sessionId ||
+        ctx.codexTwin !== callerTwin || homeKey(ctx.codexHome) !== callerHome)) return [];
+    }
+
+    const scopedKey = ClientDirectory.scopedSessionKey({ provider, sessionId, codexTwin: callerTwin });
+    const bareKey = provider && sessionId ? `${provider}:${sessionId}` : null;
     const candidateAgentIds = new Set<string>();
     if (params.agentId) candidateAgentIds.add(params.agentId);
-    if (params.provider && params.sessionId && params.cwd) {
-      const clientName = params.provider === "claude" ? "claude-code" : "codex-mcp-client";
-      candidateAgentIds.add(
-        buildDiscoveredClientAgentId(clientName, params.cwd, identity, params.sessionId, callerTwin),
-      );
-    }
-    const matchingTwinsForBare = new Set<string>();
+    const knownAgentIds = new Set<string>();
+    const foreignAgentIds = new Set<string>();
+    const bindings = new Set<string>();
+    const bindingKey = (rowIdentity: string, twin: unknown, home: unknown, project: string | undefined) =>
+      JSON.stringify([rowIdentity, twin ?? null, homeKey(home) ?? null, project ?? null]);
+    const callerBinding = bindingKey(identity, callerTwin, callerHome, callerProject);
+    const matchesBinding = (rowIdentity: string, twin: unknown, home: unknown, project: string | undefined) => {
+      if (provider === "codex") {
+        const key = bindingKey(rowIdentity, twin, home, project);
+        bindings.add(key);
+        return Boolean(callerProject && project && key === callerBinding);
+      }
+      return rowIdentity === identity;
+    };
+
     if (bareKey) {
       const allKnown = this.db
-        .prepare("SELECT agent_id, session_key, payload_json FROM known_clients WHERE session_key = ? OR session_key = ? OR session_key LIKE ?")
-        .all(scopedKey, bareKey, params.provider === "codex" ? `codex:%:${params.sessionId}` : bareKey) as Array<{
-        agent_id: string;
-        session_key: string | null;
-        payload_json: string;
-      }>;
-      for (const r of allKnown) {
+        .prepare("SELECT agent_id, payload_json FROM known_clients WHERE session_key = ? OR session_key = ? OR session_key LIKE ?")
+        .all(scopedKey, bareKey, provider === "codex" ? `codex:%:${sessionId}` : bareKey) as Array<{
+          agent_id: string;
+          payload_json: string;
+        }>;
+      for (const row of allKnown) {
+        knownAgentIds.add(row.agent_id);
         try {
-          const parsed = JSON.parse(r.payload_json) as Omit<RegistryEntry, "lastHeartbeat" | "healthy">;
-          const rowIdentity = parsed.identity ?? "global";
-          const rowTwin = parsed.sessionContext?.codexTwin ?? "";
-          if (rowIdentity !== identity) {
-            foreignAgentIds.add(r.agent_id);
-            continue;
+          const parsed = JSON.parse(row.payload_json) as Omit<RegistryEntry, "lastHeartbeat" | "healthy">;
+          const target = parsed.sessionContext;
+          if (target && target.provider === provider && target.sessionId === sessionId &&
+            matchesBinding(parsed.identity ?? "global", target.codexTwin, target.codexHome, canonicalProjectKey(parsed))) {
+            candidateAgentIds.add(row.agent_id);
+          } else {
+            foreignAgentIds.add(row.agent_id);
           }
-          matchingTwinsForBare.add(rowTwin || "legacy");
-          if (params.provider === "codex" && callerTwin && rowTwin && rowTwin !== callerTwin) {
-            foreignAgentIds.add(r.agent_id);
-            continue;
-          }
-          if (params.provider === "codex" && !callerTwin && rowTwin) continue;
-          candidateAgentIds.add(r.agent_id);
-        } catch { /* ignore */ }
+        } catch { foreignAgentIds.add(row.agent_id); }
       }
       if (this.discovery) {
+        const knownById = this.db.prepare("SELECT 1 FROM known_clients WHERE agent_id = ?");
         for (const d of this.discovery.discover()) {
-          if (d.provider !== params.provider || d.sessionId !== params.sessionId) continue;
-          const dTwin = d.codexTwin ?? "";
-          matchingTwinsForBare.add(dTwin || "legacy");
-          if (params.provider === "codex" && callerTwin && dTwin && dTwin !== callerTwin) {
-            foreignAgentIds.add(d.agentId);
-            continue;
-          }
-          if (params.provider === "codex" && !callerTwin && dTwin) continue;
-          candidateAgentIds.add(d.agentId);
+          if (d.provider !== provider || d.sessionId !== sessionId) continue;
+          // Discovery exposes global bindings only. Never override a recorded binding.
+          const equivalent = matchesBinding(
+            "global",
+            d.codexTwin,
+            d.codexHome,
+            canonicalProjectKey({ projectPath: d.cwd, originPath: d.originProject }),
+          );
+          if (knownAgentIds.has(d.agentId) || knownById.get(d.agentId)) continue;
+          if (equivalent) candidateAgentIds.add(d.agentId);
+          else foreignAgentIds.add(d.agentId);
         }
       }
     }
-    const bareAmbiguous = params.provider === "codex" && matchingTwinsForBare.size > 1;
-
+    const bareAmbiguous = provider === "codex" &&
+      (!callerProject || bindings.size !== 1 || !bindings.has(callerBinding));
+    // A registered agentId is an exact destination: its persisted, validated twin/home
+    // binding can disambiguate a hook that omits those optional fields. Bare legacy callers
+    // without a registered self-binding remain held when the session UUID is ambiguous.
+    const verifiedSelfBinding = Boolean(
+      provider === "codex" && self && params.agentId && ctx?.provider === "codex" &&
+      ctx.sessionId === sessionId && isCodexTwin(ctx.codexTwin) && callerHome && callerProject,
+    );
+    if (provider === "codex" && !params.codexTwin && bareAmbiguous && !verifiedSelfBinding) return [];
     if (!scopedKey && candidateAgentIds.size === 0) return [];
 
     const now = params.now ?? Date.now();
@@ -453,14 +507,12 @@ export class ClientDirectory {
       }>;
 
       const matched = rows.filter((r) => {
-        // Explicit target belonging to another twin/identity must NEVER be claimed via session_key OR.
-        if (r.to_agent_id && foreignAgentIds.has(r.to_agent_id)) return false;
-        if (candidateAgentIds.has(r.to_agent_id)) return true;
-        if (scopedKey && r.session_key === scopedKey) return true;
-        if (bareKey && r.session_key === bareKey && !bareAmbiguous) {
-          return !r.to_agent_id || candidateAgentIds.has(r.to_agent_id);
+        // An explicit destination is authoritative; session keys cannot prove equivalence.
+        if (r.to_agent_id) {
+          return candidateAgentIds.has(r.to_agent_id) && !foreignAgentIds.has(r.to_agent_id);
         }
-        return false;
+        if (bareKey && r.session_key === bareKey) return !bareAmbiguous;
+        return Boolean(scopedKey && r.session_key === scopedKey);
       });
 
       if (matched.length > 0) {
@@ -491,9 +543,42 @@ export class ClientDirectory {
    *  resume them, e.g. one per `codex exec` run) not seen since `sessionlessBefore`.
    *  Returns how many were removed. */
   prune(before: number, sessionlessBefore = before): number {
-    const removed = this.db.prepare(
-      "DELETE FROM known_clients WHERE last_seen < ? OR (session_key IS NULL AND last_seen < ?)",
-    ).run(before, sessionlessBefore);
+    // Retire queued references only when their channel message is known to have expired:
+    // either its explicit expiry passed or its entire conversation reached retention age.
+    // Missing channel rows are not proof of expiry, so their bindings remain protected.
+    const hasChannelMessages = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'channel_messages'")
+      .get();
+    if (hasChannelMessages) {
+      const queued = this.db.prepare(`
+        SELECT om.message_id, cm.payload_json,
+          (SELECT MAX(activity.created_at)
+           FROM channel_messages activity
+           WHERE activity.conversation_id = om.conversation_id) AS last_activity
+        FROM offline_messages om
+        JOIN channel_messages cm ON cm.message_id = om.message_id
+      `).all() as Array<{ message_id: string; payload_json: string; last_activity: number | null }>;
+      const removeQueueRow = this.db.prepare("DELETE FROM offline_messages WHERE message_id = ?");
+      const now = Date.now();
+      for (const row of queued) {
+        let message: ChannelMessage;
+        try { message = JSON.parse(row.payload_json) as ChannelMessage; }
+        catch { continue; }
+        const explicitlyExpired =
+          typeof message.expiresAt === "number" && Number.isFinite(message.expiresAt) && message.expiresAt <= now;
+        const conversationExpired = typeof row.last_activity === "number" && row.last_activity < before;
+        if (explicitlyExpired || conversationExpired) removeQueueRow.run(row.message_id);
+      }
+    }
+
+    const removed = this.db.prepare(`
+      DELETE FROM known_clients
+      WHERE (last_seen < ? OR (session_key IS NULL AND last_seen < ?))
+        AND NOT EXISTS (
+          SELECT 1 FROM offline_messages
+          WHERE to_agent_id = known_clients.agent_id AND delivered_at IS NULL
+        )
+    `).run(before, sessionlessBefore);
     return Number(removed.changes);
   }
 
