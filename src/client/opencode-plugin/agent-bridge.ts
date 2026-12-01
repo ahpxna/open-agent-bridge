@@ -17,10 +17,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 const MCP_ENTRY = {
   type: "local",
@@ -28,19 +28,24 @@ const MCP_ENTRY = {
   ...(process.env.AGENT_BRIDGE_IDENTITY ? { environment: { AGENT_BRIDGE_IDENTITY: process.env.AGENT_BRIDGE_IDENTITY } } : {}),
 };
 
-// Keep this directory normalization identical in the standalone OpenCode plugin and adapter.
-function canonicalHostInboxDirectory(directory: string): string {
+// Keep this scope calculation identical in the standalone OpenCode plugin and adapter.
+// Resolve once at registration/listen time, never again during delivery.
+function pinHostInboxScope(directory: string | undefined): string | null {
+  if (!directory || !isAbsolute(directory)) return null;
   try {
-    return realpathSync(directory);
+    const canonical = realpathSync(directory);
+    if (!statSync(canonical).isDirectory()) return null;
+    return createHash("sha256").update(canonical).digest("hex").slice(0, 12);
   } catch {
-    return resolve(directory);
+    return null;
   }
 }
 
 // Keep in sync with src/client/host-inbox-socket.ts (this file is installed standalone).
 // One OpenCode server can host several projects, so the socket is scoped by directory.
-function listenHostInbox(directory: string, onMessage: (content: string) => void): Promise<() => void> {
-  const scope = createHash("sha256").update(canonicalHostInboxDirectory(directory)).digest("hex").slice(0, 12);
+function listenHostInbox(directory: string | undefined, onMessage: (content: string) => void): Promise<() => void> {
+  const scope = pinHostInboxScope(directory);
+  if (scope === null) return Promise.reject(new Error("OpenCode host inbox requires an existing absolute project directory"));
   const path = join(process.env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${process.pid}-${scope}.sock`);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   rmSync(path, { force: true });
@@ -154,7 +159,7 @@ async function setup(ctx: any): Promise<() => void> {
 // biome-ignore lint/suspicious/noExplicitAny: OpenCode's plugin input is not a dependency here
 async function server(ctx: any) {
   let active: string | undefined;
-  await listenHostInbox(ctx.directory ?? process.cwd(), async (text) => {
+  await listenHostInbox(ctx.directory, async (text) => {
     let id = active;
     if (!id) {
       const sessions = await ctx.client.session.list().catch(() => []);

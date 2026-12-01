@@ -24,6 +24,7 @@ import { canonicalize } from '../gemini-web/codex-policy.js';
 import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { registerArgonTools } from './argon-tools.js';
 import {registerCompanyTools} from './company-tools.js';
@@ -43,7 +44,7 @@ import {
   deliverViaClaudeInboxSocket,
 } from "../client/claude-inbox-socket.js";
 import { codexDaemonSocketPath, codexHeadlessParent, deliverViaCodexDaemon } from "../client/codex-daemon-socket.js";
-import { parentHostInboxSocket } from "../client/host-inbox-socket.js";
+import { parentHostInboxSocket, pinHostInboxScope } from "../client/host-inbox-socket.js";
 import { readAgyConversation, sendUserCascadeMessage } from "../client/antigravity-ls-client.js";
 
 /** Clients whose in-process component (plugin / extension) opens a host inbox socket. */
@@ -576,6 +577,14 @@ export class McpAgentBridge {
    *  the MCP roots protocol resolves the real path. Used to look up sibling
    *  bridges without mutating `this.options.projectPath`. */
   private resolvedProjectPath: string = process.cwd();
+  /** OpenCode's immutable socket scope for this registration; never re-resolve an alias on delivery. */
+  private openCodeHostInboxScope: string | null = null;
+
+  private currentHostInboxSocket(): string | null {
+    if (this.clientProfile.id === "opencode") return parentHostInboxSocket(process.env, this.openCodeHostInboxScope);
+    if (this.clientProfile.id === "pi") return parentHostInboxSocket();
+    return null;
+  }
   /** Periodic sync as defense-in-depth: every 5 min the adapter pulls the
    *  registry's snapshot to recover any messages that slipped through the live
    *  WS path (e.g. half-open socket the runtime hasn't yet detected). */
@@ -871,7 +880,7 @@ export class McpAgentBridge {
     // as Claude Code; these agents ignore MCP notifications, so a miss stays
     // pending for the next registry sync.
     const hostInbox =
-      HOST_INBOX_CLIENTS.has(this.clientProfile.id) && !ownedBySiblingBridge ? parentHostInboxSocket(process.env, this.resolvedProjectPath) : null;
+      !ownedBySiblingBridge ? this.currentHostInboxSocket() : null;
     if (hostInbox) {
       injectTurn(
         (prompt) => deliverViaClaudeInboxSocket(prompt, { socketPath: hostInbox, id: channelMessage.messageId }),
@@ -883,7 +892,7 @@ export class McpAgentBridge {
 
     // agy before its agent ran `attach`: agy ignores MCP notifications, and an
     // ack here would hide the message from the Stop hook. Leave it pending.
-    if (this.clientProfile.id === "antigravity" && !ownedBySiblingBridge) return;
+    if ((this.clientProfile.id === "antigravity" || this.clientProfile.id === "opencode") && !ownedBySiblingBridge) return;
 
     this.pushNotificationAndAck(notification, channelMessage, isPassiveInnerClientMirror);
   }
@@ -1239,8 +1248,11 @@ export class McpAgentBridge {
         // Resolve real project path from client's workspace roots (MCP roots protocol)
         let realProjectPath = this.options.projectPath;
         let realProjectName = basename(this.options.projectPath);
+        let hostInboxProjectPath: string | undefined = realProjectPath;
         const capabilities = innerServer.getClientCapabilities?.();
         if (capabilities?.roots) {
+          // A failed, ambiguous or non-local roots response must not select a different native inbox.
+          hostInboxProjectPath = undefined;
           try {
             const rootsResult = await innerServer.listRoots();
             if (rootsResult.roots?.length > 0) {
@@ -1248,6 +1260,9 @@ export class McpAgentBridge {
               if (firstRoot.uri.startsWith("file://")) {
                 realProjectPath = decodeURIComponent(new URL(firstRoot.uri).pathname);
                 realProjectName = firstRoot.name || basename(realProjectPath);
+                if (this.clientProfile.id === "opencode" && rootsResult.roots.length === 1) {
+                  hostInboxProjectPath = fileURLToPath(firstRoot.uri);
+                }
               }
             }
           } catch {
@@ -1255,6 +1270,9 @@ export class McpAgentBridge {
           }
         }
 
+        if (this.clientProfile.id === "opencode") {
+          this.openCodeHostInboxScope = pinHostInboxScope(hostInboxProjectPath);
+        }
         this.clientAgentId = this.buildStableClientAgentId(
           clientName,
           realProjectPath,
@@ -2189,9 +2207,8 @@ export class McpAgentBridge {
       //   waiting for "answered".
       const isPushClient =
         this.clientProfile.id === "claude" ||
-        this.clientProfile.id === "opencode" ||
         (this.clientProfile.id === "codex" && !headlessCodex && codexDaemonSocketPath() !== null) ||
-        (HOST_INBOX_CLIENTS.has(this.clientProfile.id) && parentHostInboxSocket(process.env, this.resolvedProjectPath) !== null) ||
+        (HOST_INBOX_CLIENTS.has(this.clientProfile.id) && this.currentHostInboxSocket() !== null) ||
         (this.clientProfile.id === "antigravity" && !headlessAgy && readAgyConversation(process.ppid) !== undefined);
 
       // Phase 1 – always wait briefly for any delivery confirmation
