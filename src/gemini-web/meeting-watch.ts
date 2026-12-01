@@ -69,7 +69,6 @@ interface ParsedFromSegment {
   session?:string;
   worktree?:string;
   declaresChair:boolean;
-  resting:boolean;
   geminiSession?:string;
 }
 function parseFromSegment(segment:string):ParsedFromSegment|undefined{
@@ -79,37 +78,32 @@ function parseFromSegment(segment:string):ParsedFromSegment|undefined{
   return {
     label,title:match[2],session:sessionIn(tail),
     worktree:/\bworktree\s+(\/[^\s,;)]+)/i.exec(tail)?.[1],
-    declaresChair:label.provider!=='gemini'&&/\bchair\b/i.test(tail),
-    resting:/\bresting\b/i.test(tail),
+    declaresChair:/\b(?:acting\s+)?chair\b/i.test(tail),
     geminiSession:label.provider==='gemini'?/\bc_([0-9a-f]{16})\b/i.exec(segment)?.[1]?.toLowerCase():undefined,
   };
 }
 
-/** Resolve only one explicit non-Gemini chair declaration. A multi-hop handoff needs its exact session. */
+/** A Gemini participant is metadata; only the unique explicit chair declaration owns wake authority. */
 function parseMeetingFrom(line:string):Partial<MeetingTask>{
   const split=splitTopLevelHandoffs(line);
-  const actors=split.segments.map(parseFromSegment).filter((v):v is ParsedFromSegment=>!!v);
-  const gemini=actors.filter(a=>a.label.provider==='gemini');
-  const geminiSessions=[...new Set(gemini.map(a=>a.geminiSession).filter((v):v is string=>!!v))];
-  const base:Partial<MeetingTask>=gemini.length?{
-    geminiChair:true,
-    ...(geminiSessions.length===1?{geminiSession:geminiSessions[0]}:{}),
-    ...(gemini.length===1?{bossRole:'gemini' as const}:{}),
-  }:{};
-  if(!split.balanced)return base;
+  const segments=split.segments[0]?.toLowerCase()==='user'?split.segments.slice(1):split.segments;
+  const parsed=segments.map(parseFromSegment);
+  const actors=parsed.filter((v):v is ParsedFromSegment=>!!v);
+  const geminiSessions=[...new Set(actors.map(a=>a.geminiSession).filter((v):v is string=>!!v))];
+  const participant:Partial<MeetingTask>=geminiSessions.length===1?{geminiSession:geminiSessions[0]}:{};
 
+  // Every handoff segment must be a valid actor. Broken chains carry no chair authority.
+  if(!split.balanced||!segments.length||actors.length!==segments.length)return participant;
   const declarations=actors.filter(a=>a.declaresChair);
-  if(declarations.length>1)return base;
-  let selected=declarations[0];
-  // Backward compatibility for the old one-chat From form. "Claude resting" is not a chair.
-  if(!selected&&actors.length===1){
-    const only=actors[0];
-    if((only.label.provider==='claude'||only.label.provider==='codex')&&!only.resting&&(only.session||only.title))selected=only;
-  }
-  if(!selected||!(selected.label.provider==='claude'||selected.label.provider==='codex'))return base;
-  if((actors.length>1&&!selected.session)||(!selected.session&&!selected.title))return base;
+  if(declarations.length!==1)return participant;
+
+  const selected=declarations[0];
+  if(selected.label.provider==='gemini')return {...participant,geminiChair:true,bossRole:'gemini'};
+  if(selected.label.provider!=='claude'&&selected.label.provider!=='codex')return participant;
+  // Every multi-hop chair must be bound to its exact session, never inferred by title or transcript.
+  if((actors.length>1&&!selected.session)||(!selected.session&&!selected.title))return participant;
   return {
-    ...base,provider:selected.label.provider,bossRole:selected.label.bossRole,codexTwin:selected.label.codexTwin,
+    ...participant,provider:selected.label.provider,bossRole:selected.label.bossRole,codexTwin:selected.label.codexTwin,
     chair:selected.title,session:selected.session,worktree:selected.worktree,
   };
 }
@@ -144,8 +138,7 @@ export function parseMeetingFile(text:string):MeetingTask[]{
       if(fromSeen){
         // More than one From declaration is malformed authority: keep no routable chair.
         task.provider=undefined;task.bossRole=undefined;task.codexTwin=undefined;
-        task.chair=undefined;task.session=undefined;task.worktree=undefined;
-        task.geminiChair=task.geminiChair||parsed.geminiChair;
+        task.chair=undefined;task.session=undefined;task.worktree=undefined;task.geminiChair=undefined;
         if(task.geminiSession!==parsed.geminiSession)task.geminiSession=undefined;
       }else Object.assign(task,parsed);
       fromSeen=true;continue;
