@@ -74,7 +74,7 @@ describe('oab codex run', () => {
       q.close();q=new CodexResumeQueue(f.statePath);
       try {
         await q.tick(saved.due-1);expect(q.list()[0].state).toBe('pending');
-        // A real detached fixture process proves persisted launch/stdin/account behavior without a model call.
+        // No start override: exercise the queue's real progress/inbox continuation prompt in a detached fixture process.
         const otherHome=join(f.root,'other-account'),firstThread='queued:02a15bb4-3b98-70f3-87f2-90680fd71911',secondThread='queued:03a15bb4-3b98-70f3-87f2-90680fd71911';
         const fixtureId=q.enqueue({...saved,home:otherHome,codexTwin:'cli',thread:firstThread,due:f.now,binary:process.execPath,args:['-e',`const fs=require('node:fs');let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>{if(!fs.existsSync(process.argv[1])){fs.writeFileSync(process.argv[1],'attempted');console.log('ERROR: thread already has an active writer');return;}console.log(JSON.stringify({type:'turn.completed',home:process.env.CODEX_HOME,prompt:s,text:'usage limit reached was discussed'}));});`,join(f.root,'attempt')]});
         const secondId=q.enqueue({...saved,home:otherHome,codexTwin:'cli',thread:secondThread,due:f.now-1,binary:process.execPath,args:['-e',`console.log('{"type":"turn.completed"}')`],start:{prompt:'second queued task'}});
