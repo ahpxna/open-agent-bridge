@@ -18,6 +18,15 @@
           </button>
         </div>
         <div class="pa-zoom-group">
+          <button
+            v-if="hiddenCodexCount > 0"
+            class="pa-pill-btn"
+            :class="{ 'pa-pill-btn--on': showAllCodex }"
+            title="Bật/tắt các phiên Codex offline/trùng lặp cũ"
+            @click="toggleShowAllCodex"
+          >
+            {{ showAllCodex ? 'Gọn Codex' : `Hiện +${hiddenCodexCount} Codex cũ` }}
+          </button>
           <button class="pa-btn-sm" title="Thu nhỏ" @click="adjustZoom(-0.15)">−</button>
           <span class="pa-zoom-val">{{ Math.round(camZoom * 100) }}%</span>
           <button class="pa-btn-sm" title="Phóng to" @click="adjustZoom(0.15)">+</button>
@@ -251,6 +260,8 @@ const hoverPos = ref({ x: 0, y: 0 });
 const copiedId = ref("");
 const chatPrompt = ref("");
 const activeFilter = ref<FilterId>("all");
+const showAllCodex = ref(false);
+const hiddenCodexCount = ref(0);
 
 // Interactive 3D Camera (pan + zoom)
 const camZoom = ref(1.0);
@@ -348,6 +359,11 @@ function resetCamera() {
   camPan.value = { x: 0, y: 0 };
 }
 
+function toggleShowAllCodex() {
+  showAllCodex.value = !showAllCodex.value;
+  syncRealAgents(props.liveAgents);
+}
+
 function canonicalRole(a: LiveOfficeAgent): BossRole | undefined {
   if (a.kind !== "boss") return undefined;
   const role = a.bossRole === "codex-desktop" ? "codex" : a.bossRole;
@@ -437,12 +453,43 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   const uniqueList = list.filter(a => validEndpointPart(a.id) && counts.get(a.id) === 1);
 
   const owners = uniqueList.filter(a => a.kind === "owner");
-  const bosses = uniqueList
+  const allBosses = uniqueList
     .filter(a => a.kind === "boss")
     .sort((a, b) => {
       const diff = bossPlacementPriority(a, projectRecency) - bossPlacementPriority(b, projectRecency);
       return diff !== 0 ? diff : a.id.localeCompare(b.id);
     });
+
+  // Trim Codex clutter by default: hide unresolved ghosts, deduplicate per (projectPath, role),
+  // and cap offline Codex sleepers to 4 so the 3D office stays airy and balanced.
+  let skippedCodex = 0;
+  let offlineCodexShown = 0;
+  const seenCodexSlot = new Set<string>();
+  const bosses = allBosses.filter(a => {
+    if (a.provider !== "codex") return true;
+    const role = canonicalRole(a);
+    const isLiveOrChair = a.online || a.busy || a.roleLabel === "CHAIR";
+    if (!role) {
+      if (showAllCodex.value) return true;
+      skippedCodex += 1;
+      return false;
+    }
+    const slotKey = `${a.projectPath}::${role}`;
+    if (isLiveOrChair) {
+      seenCodexSlot.add(slotKey);
+      return true;
+    }
+    if (seenCodexSlot.has(slotKey) || offlineCodexShown >= 4) {
+      if (showAllCodex.value) return true;
+      skippedCodex += 1;
+      return false;
+    }
+    seenCodexSlot.add(slotKey);
+    offlineCodexShown += 1;
+    return true;
+  });
+  hiddenCodexCount.value = skippedCodex;
+
   const staff = uniqueList.filter(a => a.kind === "staff").sort((a, b) => a.id.localeCompare(b.id));
 
   let bossIdx = 0;
