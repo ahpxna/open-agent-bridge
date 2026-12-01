@@ -428,7 +428,7 @@ export class ClientDirectory {
         try {
           const parsed = JSON.parse(row.payload_json) as Omit<RegistryEntry, "lastHeartbeat" | "healthy">;
           const target = parsed.sessionContext;
-          if (target?.provider === provider && target.sessionId === sessionId &&
+          if (target && target.provider === provider && target.sessionId === sessionId &&
             matchesBinding(parsed.identity ?? "global", target.codexTwin, target.codexHome)) {
             candidateAgentIds.add(row.agent_id);
           } else {
