@@ -466,7 +466,8 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
           codexTwin: b.codexTwin, codexHome: b.codexHome, identity: b.identity, agentId: a.agentId,
           sessionId: b.sessionId, chatId: b.sessionId, status: b.status, online: b.online,
           roleLabel: state.resting.includes(b.bossRole) ? 'Nghỉ' : isChair ? 'CHAIR' : 'Boss',
-          resting: state.resting.includes(b.bossRole), busy: null, currentTask: a.sessionContext?.title ?? agent.currentTask};
+          resting: state.resting.includes(b.bossRole), busy: b.online ? agent.busy : false,
+          currentTask: b.online && agent.busy ? agent.currentTask : a.sessionContext?.title ?? agent.currentTask};
       }
       const gemini = geminiBindings.filter(b => {
         if (agent.kind !== 'boss' || agent.provider !== 'gemini' || agent.bossRole !== 'gemini' ||
