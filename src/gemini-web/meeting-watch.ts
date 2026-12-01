@@ -68,7 +68,7 @@ interface ParsedFromSegment {
   title?:string;
   session?:string;
   worktree?:string;
-    declaresChair:/^\s*(?:\(\s*)?(?:acting\s+)?chair\b/i.test(tail),
+  declaresChair:boolean;
   geminiSession?:string;
 }
 function parseFromSegment(segment:string):ParsedFromSegment|undefined{
@@ -78,7 +78,7 @@ function parseFromSegment(segment:string):ParsedFromSegment|undefined{
   return {
     label,title:match[2],session:sessionIn(tail),
     worktree:/\bworktree\s+(\/[^\s,;)]+)/i.exec(tail)?.[1],
-    declaresChair:/\b(?:acting\s+)?chair\b/i.test(tail),
+    declaresChair:/^\s*(?:\(\s*)?(?:acting\s+)?chair\b/i.test(tail),
     geminiSession:label.provider==='gemini'?/\bc_([0-9a-f]{16})\b/i.exec(segment)?.[1]?.toLowerCase():undefined,
   };
 }
