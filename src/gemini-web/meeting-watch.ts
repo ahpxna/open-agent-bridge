@@ -68,7 +68,7 @@ interface ParsedFromSegment {
   title?:string;
   session?:string;
   worktree?:string;
-  declaresChair:boolean;
+    declaresChair:/^\s*(?:\(\s*)?(?:acting\s+)?chair\b/i.test(tail),
   geminiSession?:string;
 }
 function parseFromSegment(segment:string):ParsedFromSegment|undefined{
