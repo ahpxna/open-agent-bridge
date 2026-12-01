@@ -83,7 +83,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     catch { return resolve(left) === resolve(right); }
   };
   function checkedProject(input: Binding) {
-    if (input.project && input.projectPath && input.project !== input.projectPath) throw Error('Project selectors disagree');
+    if (input.project && input.projectPath && !samePath(input.project, input.projectPath)) throw Error('Project selectors disagree');
     return input.projectPath ?? input.project;
   }
   function checkTwin(role: BossRole, input: Binding) {
@@ -314,6 +314,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const input = z.object({...bindingFields, role: bossRole.optional(), bossRole: bossRole.optional(),
       key: text, threadId: z.string().uuid(), expectedThread: z.string().uuid()}).parse(req.body);
     const before = router.list().find(r => r.source_key === input.key); if (!before) throw Error('Không có cặp chat');
+    if (input.role && input.bossRole && input.role !== input.bossRole) throw Error('Boss role selectors disagree');
     if (before.thread_id !== input.expectedThread) throw Error('Cặp chat đã đổi; tải lại');
     if (input.sessionId && input.sessionId !== input.threadId) throw Error('Session ID must equal the selected thread ID');
     if (input.projectPath && !samePath(input.projectPath, before.cwd)) throw Error('Selected project does not match the paired Claude route');
