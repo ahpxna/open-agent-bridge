@@ -189,6 +189,18 @@ describe('CompanyRouter black-box routing', () => {
     }));
     expect(() => new CompanyRouter(missingRuntime).resolveChair()).toThrow('is not_found');
 
+    const legacyRuntime = join(dir, 'legacy-runtime');
+    mkdirSync(legacyRuntime, {recursive: true});
+    writeFileSync(join(legacyRuntime, 'company-state.json'), JSON.stringify({
+      version: 1,
+      poolSize: 100,
+      defaultChair: {role: 'codex-desktop', id: desktopId},
+      projectChairs: {},
+      resting: [],
+      staff: [],
+    }));
+    expect(new CompanyRouter(legacyRuntime).resolveChair()).toEqual({role: 'codex', id: desktopId});
+
     const delegated = router.commitDelegation({
       project: projectDesktop,
       task: 'Audit PR #6 in repo',
