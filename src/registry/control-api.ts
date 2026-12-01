@@ -468,9 +468,11 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
           roleLabel: state.resting.includes(b.bossRole) ? 'Nghỉ' : isChair ? 'CHAIR' : 'Boss',
           resting: state.resting.includes(b.bossRole), busy: null, currentTask: a.sessionContext?.title ?? agent.currentTask};
       }
-      const gemini = geminiBindings.filter(b => agent.kind === 'boss' && agent.provider === 'gemini' &&
-        agent.bossRole === 'gemini' && agent.identity === b.identity && samePath(agent.projectPath, b.projectPath) &&
-        agent.chatId === b.sessionId);
+      const gemini = geminiBindings.filter(b => {
+        if (agent.kind !== 'boss' || agent.provider !== 'gemini' || agent.bossRole !== 'gemini' ||
+          agent.identity !== b.identity || !samePath(agent.projectPath, b.projectPath)) return false;
+        try { return normalizeBossId('gemini', agent.chatId) === b.sessionId; } catch { return false; }
+      });
       if (gemini.length === 1) {
         const b = gemini[0]!;
         return {...agent, id: agent.id, name: 'Gemini', provider: 'gemini', bossRole: 'gemini' as const,
