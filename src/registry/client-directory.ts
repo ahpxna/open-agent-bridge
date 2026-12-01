@@ -393,8 +393,8 @@ export class ClientDirectory {
     // alone cannot resolve that collision or supply missing Codex home metadata.
     if (provider === "codex") {
       if (!isCodexTwin(callerTwin) || !callerHome) return [];
-      if (ctx?.provider === "codex" &&
-        (ctx.codexTwin !== callerTwin || homeKey(ctx.codexHome) !== callerHome)) return [];
+      if (self && (ctx?.provider !== "codex" || !ctx.sessionId ||
+        ctx.codexTwin !== callerTwin || homeKey(ctx.codexHome) !== callerHome)) return [];
     }
 
     const scopedKey = ClientDirectory.scopedSessionKey({ provider, sessionId, codexTwin: callerTwin });
