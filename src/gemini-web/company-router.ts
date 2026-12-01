@@ -1,5 +1,5 @@
-import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
-import {dirname, isAbsolute, join, realpathSync, resolve} from 'node:path';
+import {appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync} from 'node:fs';
+import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {CompanyInstincts, type InstinctHint} from './company-instincts.js';
 import {bossRoleToCodexTwin, normalizeBossRole, type BossRole, type BossRoleAlias} from './boss-roles.js';
 import {resolveCodexThreadOrigin, sameRepository} from './session-router.js';
@@ -359,7 +359,7 @@ export class CompanyRouter {
   resolveChair(project?: string): ChairAssignment {
     const state = this.readState();
     const hasProjectOverride = !!project && Object.prototype.hasOwnProperty.call(state.projectChairs, project);
-    const candidate = hasProjectOverride ? state.projectChairs[project!] : state.defaultChair;
+    const candidate = hasProjectOverride ? state.projectChairs[project!]! : state.defaultChair;
     if (state.resting.includes(candidate.role)) {
       throw Error(`Chair unavailable: ${candidate.role} is resting`);
     }
