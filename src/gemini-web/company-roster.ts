@@ -72,13 +72,29 @@ export function readCompany(runtime = companyRuntime()): CompanyRoster {
     throw err;
   }
 }
-export function companyBoss(roster: CompanyRoster, project: string, role: BossRole): string | undefined {
+function requireBossRole(raw: BossRoleAlias): BossRole {
+  const role = normalizeBossRole(raw);
+  if (!role) throw Error(`Unknown boss role: ${raw}`);
+  return role;
+}
+
+/** A configured UUID alone does not establish the Codex twin. Hold on any
+ *  unresolved, mismatched or ambiguous origin; never substitute another role. */
+function verifiedBossId(role: BossRole, id: string): string {
+  const binding = resolveLegacyBossBinding(role, id);
+  if (binding.status !== 'ok') throw Error(`Company boss binding held: ${binding.reason}`);
+  return binding.id;
+}
+
+export function companyBoss(roster: CompanyRoster, project: string, alias: BossRoleAlias): string | undefined {
+  const role = requireBossRole(alias);
   const room = meetingRoom(project), root = room ? dirname(room) : projectRoot(project);
   const id = (Object.hasOwn(roster.projects, root) ? roster.projects[root][role] : undefined) ?? roster.default[role];
-  return id === undefined ? undefined : normalizeBossId(role, id);
+  return id === undefined ? undefined : verifiedBossId(role, id);
 }
-export function setCompanyBoss(role: BossRole, id: string, project?: string, runtime = companyRuntime()): CompanyRoster {
-  const roster = readCompany(runtime), value = normalizeBossId(role, id);
+export function setCompanyBoss(alias: BossRoleAlias, id: string, project?: string, runtime = companyRuntime()): CompanyRoster {
+  const role = requireBossRole(alias);
+  const value = verifiedBossId(role, id), roster = readCompany(runtime);
   if (project) {
     const room = meetingRoom(project);
     const key = room ? dirname(room) : projectRoot(project);
@@ -90,11 +106,23 @@ export function setCompanyBoss(role: BossRole, id: string, project?: string, run
   finally {try {unlinkSync(tmp);} catch {/* already renamed */}}
   return roster;
 }
+// Match complete role tokens, longest first; a hyphenated unknown role must
+// not be treated as its shorter valid prefix.
+const bossTagPattern = new RegExp(
+  String.raw`(?<![\p{L}\p{N}\p{M}_@-])@(${[...BOSS_ROLE_ALIASES].sort((a, b) => b.length - a.length).join('|')})(?![\p{L}\p{N}\p{M}_@-])`,
+  'giu',
+);
+
 /** Explicit mentions in a log's message, not in its author or in arbitrary markdown. */
 export function bossTags(line: string): BossRole[] {
   const body = /^\s*-\s*\[[^\]]+\]\s*[^:]+:\s*(.*)$/.exec(line)?.[1];
   if (!body) return [];
   // ChatGPT answer excerpts are data rather than new instructions; @chair remains legacy.
   if (/^\s*-\s*\[[^\]]+\]\s*ChatGPT(?:\s*\([^)]*\))?:/i.test(line)) return [];
-  return [...new Set([...body.matchAll(/@(claude|codex|gemini)\b/gi)].map(m => m[1].toLowerCase() as BossRole))];
+  const roles = new Set<BossRole>();
+  for (const match of body.matchAll(bossTagPattern)) {
+    const role = normalizeBossRole(match[1]);
+    if (role) roles.add(role);
+  }
+  return [...roles];
 }
