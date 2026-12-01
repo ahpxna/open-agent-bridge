@@ -9,15 +9,14 @@ import {GeminiWebStore} from '../gemini-web/store.js';
 import {SessionRouter} from '../gemini-web/session-router.js';
 import {takeOver, giveBack} from '../gemini-web/takeover.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
-import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, enrichPromptWithAutoTool, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
+import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
 import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.js';
 import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {readCompany} from '../gemini-web/company-roster.js';
-import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
-import {askGeminiChat} from '../client/gemini-chat-ask.js';
+import {askChatGPT} from '../client/chatgpt-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
 import {latestCodexRateReading, codexLiveRateLimits, cachedCodexLiveRateLimits} from '../gemini-web/codex-quota.js';
 import {readAgyUsageCache, fetchAgyUsage, findAgyBinary} from '../gemini-web/antigravity-run.js';
@@ -674,8 +673,17 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     if (input.provider === 'gemini') {
       return {ok: false, error: 'Gemini direct send unavailable: use a regular TASK with the exact Gemini chat.'};
     }
+    const providerRole = normalizeBossRole(input.provider);
+    const normalizedRole = input.bossRole === undefined ? providerRole : normalizeBossRole(input.bossRole);
+    if (input.bossRole !== undefined && (normalizedRole !== providerRole &&
+        !(input.provider === 'codex' && normalizedRole === 'codex-cli'))) {
+      return {ok: false, error: 'Contradictory provider and bossRole.'};
+    }
+    if (input.provider === 'chatgpt' || input.provider === 'gemini-chat') {
+      // The current workers can open a fresh chat even when given an exact URL.
+      return {ok: false, error: 'Staff direct send unavailable: exact existing-chat-only delivery is not supported.'};
+    }
     const projDir = input.projectPath?.trim() ? resolve(input.projectPath.trim()) : join(home, 'AgentBridge');
-    const normalizedRole = normalizeBossRole(input.bossRole ?? input.provider);
     if (normalizedRole === 'claude' || normalizedRole === 'codex' || normalizedRole === 'codex-cli') {
       const all = await clients();
       const cid = (input.sessionId ?? input.chatId ?? '').trim();
@@ -714,15 +722,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       await post(message);
       return {ok: true, detail: `Đã gửi trực tiếp tới ${normalizedRole.toUpperCase()} (${cid || target.agentId}).`};
     }
-    if (input.provider === 'chatgpt') {
-      const raw = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
-      const thread = raw && !raw.startsWith('client-chatgpt-') ? raw.replace(/^gpt-/, '') : (projDir.split('/').pop() || 'owner-chat');
-      const ids = await askChatGPT(registryUrl, 'owner-ui', buildPrompt(enrichPromptWithAutoTool(input.prompt)), thread);
-      return {ok: true, conversationId: ids.conversationId, messageId: ids.messageId, detail: `Đã gửi tới ChatGPT (${ids.conversationId}).`};
-    }
-    const rawGem = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
-    const gIds = await askGeminiChat({prompt: buildPrompt(input.prompt), thread: rawGem || 'owner-chat'}, runtime);
-    return {ok: true, conversationId: gIds.conversationId, messageId: gIds.messageId, detail: `Đã gửi tới Gemini Chat (${gIds.model}).`};
+    return {ok: false, error: 'Unsupported direct chat target.'};
   });
   api.use((error: unknown, _req: Request, res: Response, _next: express.NextFunction) => fail(res, error));
   app.use('/api/control', api);
