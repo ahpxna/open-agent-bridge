@@ -1368,6 +1368,13 @@ export class RegistryServer {
   private sweepTerminalConversations(): void {
     try {
       const cutoff = Date.now() - TERMINAL_RETENTION_MS;
+      const expired = this.channelStore.listConversations()
+        .filter((entry) =>
+          (entry.status === "answered" || entry.status === "failed") &&
+          (entry.lastMessage?.createdAt ?? 0) < cutoff,
+        )
+        .map((entry) => entry.conversationId);
+      this.directory.pruneOfflineMessagesForConversations(expired);
       const removed = this.channelStore.deleteTerminalConversationsOlderThan(cutoff);
       if (removed > 0) {
         console.error(`[Registry] Terminal sweep removed ${removed} resolved conversation(s) older than ${TERMINAL_RETENTION_MS / 60_000} min`);
