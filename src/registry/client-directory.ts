@@ -411,8 +411,8 @@ export class ClientDirectory {
       (ctx?.provider && ctx.provider !== provider) ||
       (ctx?.sessionId && ctx.sessionId !== sessionId))) return [];
 
-    // A legacy Desktop ID is also the generated ID of a twin-less caller. An ID
-    // alone cannot resolve that collision or supply missing Codex home metadata.
+    // An unregistered legacy Desktop ID cannot resolve a twin collision. Only a
+    // persisted self-registration can supply the missing Codex twin/home binding.
     if (provider === "codex") {
       if (!isCodexTwin(callerTwin) || !callerHome) return [];
       if (self && (ctx?.provider !== "codex" || !ctx.sessionId ||
