@@ -77,13 +77,31 @@
             </div>
           </div>
           <div class="boss-controls" :aria-busy="busy">
+            <label class="field">
+              <span>Phiên Chair</span>
+              <select v-model="chairSelections[boss.role]" class="input input--sm" :disabled="formBusy">
+                <option value="">Chọn phiên chính xác</option>
+                <option v-for="target in chairCandidates(boss.role)" :key="chairKey(target)" :value="chairKey(target)">
+                  {{ target.projectPath }} · {{ target.sessionId }} · {{ target.agentId || "Gemini binding" }} · {{ target.online ? "online" : "offline" }}
+                </option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Phạm vi Chair</span>
+              <select v-model="chairScopes[boss.role]" class="input input--sm" :disabled="formBusy">
+                <option value="">Chọn phạm vi</option>
+                <option v-if="boss.role !== 'claude'" value="project">Phòng họp của dự án đã chọn</option>
+                <option value="all">Toàn công ty (mặc định)</option>
+              </select>
+            </label>
+            <span v-if="!chairCandidates(boss.role).length" class="muted">Không có phiên xác minh được.</span>
             <button
               class="btn btn--primary"
-              :disabled="formBusy || boss.isDefaultChair"
-              :title="`Đặt ${boss.name} làm Chair`"
+              :disabled="formBusy || !selectedChairTarget(boss.role) || !chairScopes[boss.role]"
+              :title="`Đặt phiên ${boss.name} đã chọn làm Chair`"
               @click="setChair(boss.role)"
             >
-              {{ boss.isDefaultChair ? "Đang làm Chair" : "Đặt làm Chair" }}
+              Đặt làm Chair
             </button>
             <button
               class="btn"
@@ -324,6 +342,8 @@ const escalateText = ref("");
 const chatSending = ref(false);
 const chatFeedback = ref("");
 const chairFeedback = ref("");
+const chairSelections = reactive<Record<string, string>>({});
+const chairScopes = reactive<Record<string, string>>({});
 const directAgentId = ref("");
 const directPrompt = ref("");
 
@@ -415,26 +435,41 @@ async function refreshQuotaNow() {
   }
 }
 
-function bestBossTarget(role: string): { id: string; codexTwin?: string; codexHome?: string; projectPath?: string } {
+interface ChairCandidate {
+  bossRole: string;
+  sessionId: string;
+  agentId?: string;
+  identity: string;
+  projectPath: string;
+  codexTwin?: string;
+  codexHome?: string;
+  online: boolean;
+}
+
+function chairKey(target: ChairCandidate): string {
+  return JSON.stringify([target.bossRole, target.sessionId, target.agentId, target.identity,
+    target.projectPath, target.codexTwin, target.codexHome]);
+}
+
+function chairCandidates(role: string): ChairCandidate[] {
   const agents = (data.value?.liveAgents ?? []) as Array<any>;
-  const onlineExact = agents.filter(a => a.kind === "boss" && a.bossRole === role && a.sessionId && a.online);
-  const onlineProj = onlineExact.filter(a => a.projectPath === form.project);
-  if (onlineProj.length >= 1) return { id: onlineProj[0].sessionId, codexTwin: onlineProj[0].codexTwin, codexHome: onlineProj[0].codexHome, projectPath: onlineProj[0].projectPath };
-  if (onlineExact.length >= 1) return { id: onlineExact[0].sessionId, codexTwin: onlineExact[0].codexTwin, codexHome: onlineExact[0].codexHome, projectPath: onlineExact[0].projectPath };
-  const rosterProj = data.value?.roster?.projects?.[form.project]?.[role];
-  if (rosterProj) return { id: rosterProj, projectPath: form.project };
-  const rosterDefault = data.value?.roster?.default?.[role];
-  if (rosterDefault) return { id: rosterDefault };
-  const offlineExact = agents.filter(a => a.kind === "boss" && a.bossRole === role && a.sessionId);
-  const offlineProj = offlineExact.filter(a => a.projectPath === form.project);
-  if (offlineProj.length >= 1) return { id: offlineProj[0].sessionId, codexTwin: offlineProj[0].codexTwin, codexHome: offlineProj[0].codexHome, projectPath: offlineProj[0].projectPath };
-  if (offlineExact.length >= 1) return { id: offlineExact[0].sessionId, codexTwin: offlineExact[0].codexTwin, codexHome: offlineExact[0].codexHome, projectPath: offlineExact[0].projectPath };
-  const chair = data.value?.state?.projectChairs?.[form.project];
-  if (chair && chair.role === role && chair.id) return { id: chair.id, projectPath: form.project };
-  if (data.value?.state?.defaultChair?.role === role && data.value?.state?.defaultChair?.id) {
-    return { id: data.value.state.defaultChair.id };
-  }
-  return { id: "", ...(role === "codex-cli" ? { codexTwin: "cli" } : role === "codex" ? { codexTwin: "desktop" } : {}) };
+  return agents.filter(a => {
+    if (a.kind !== "boss" || a.bossRole !== role || a.identity !== "global" ||
+        !a.projectPath?.startsWith("/") || !a.sessionId || a.sessionId !== a.chatId ||
+        a.roleLabel === "Unresolved") return false;
+    if (role === "gemini") {
+      const id = data.value?.roster?.projects?.[a.projectPath]?.gemini;
+      return typeof id === "string" && /^(?:c_)?[0-9a-f]{16}$/i.test(id) &&
+        id.toLowerCase().replace(/^c_/, "") === a.sessionId.toLowerCase().replace(/^c_/, "");
+    }
+    return !!a.agentId && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(a.sessionId) &&
+      (role === "claude" || (a.codexTwin === (role === "codex-cli" ? "cli" : "desktop") && !!a.codexHome));
+  });
+}
+
+function selectedChairTarget(role: string): ChairCandidate | undefined {
+  const matches = chairCandidates(role).filter(a => chairKey(a) === chairSelections[role]);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 async function sendDirectChat() {
@@ -485,37 +520,32 @@ async function load() {
 
 async function setChair(role: string) {
   if (formBusy.value) return;
-  const target = bestBossTarget(role);
-  busy.value = true;
-  error.value = "";
-  notice.value = "";
-  chairFeedback.value = "";
-  try {
-    await control.request("/company/chair", {
-      action: "set",
-      role,
-      bossRole: role,
-      ...(target.id ? { id: target.id, sessionId: target.id } : {}),
-      ...(target.codexTwin ? { codexTwin: target.codexTwin } : {}),
-      ...(target.codexHome ? { codexHome: target.codexHome } : {}),
-      project: "all",
-    });
-    notice.value = `Đã đổi Chair sang ${role.toUpperCase()}${target.id ? ` (${target.id})` : ""} cho toàn công ty.`;
-    await load();
-  } catch (e: any) {
-    error.value = e?.message ?? String(e);
-  } finally {
-    busy.value = false;
+  const target = selectedChairTarget(role);
+  const scope = chairScopes[role];
+  if (!target || (scope !== "project" && scope !== "all") || (role === "claude" && scope === "project")) {
+    error.value = "Chọn phiên và phạm vi Chair chính xác.";
+    return;
   }
+  await onOfficeSetChair({
+    ...target,
+    role,
+    id: target.sessionId,
+    project: scope === "all" ? "all" : target.projectPath,
+  });
 }
 
 async function onOfficeSetChair(payload: { role: string; bossRole?: string; codexTwin?: string; codexHome?: string; agentId?: string; sessionId?: string; identity?: string; id: string; project: string; projectPath?: string }) {
+  if (formBusy.value) return;
+  if (!payload.project || !payload.projectPath || !payload.identity || !payload.sessionId) {
+    chairFeedback.value = error.value = "Thiếu binding hoặc phạm vi Chair chính xác.";
+    return;
+  }
   busy.value = true;
   error.value = "";
   notice.value = "";
   chairFeedback.value = "";
   try {
-    await control.request("/company/chair", {
+    const result = await control.request("/company/chair", {
       action: "set",
       role: payload.bossRole ?? payload.role,
       bossRole: payload.bossRole ?? payload.role,
@@ -523,12 +553,12 @@ async function onOfficeSetChair(payload: { role: string; bossRole?: string; code
       ...(payload.codexHome ? { codexHome: payload.codexHome } : {}),
       ...(payload.agentId ? { agentId: payload.agentId } : {}),
       ...(payload.identity ? { identity: payload.identity } : {}),
-      sessionId: payload.sessionId ?? (payload.id && payload.id !== "—" ? payload.id : undefined),
-      id: payload.id && payload.id !== "—" ? payload.id : undefined,
-      project: payload.project || payload.projectPath || "all",
-      ...(payload.projectPath ? { projectPath: payload.projectPath } : {}),
+      sessionId: payload.sessionId,
+      id: payload.id,
+      project: payload.project,
+      projectPath: payload.projectPath,
     });
-    chairFeedback.value = `Đã đổi Chair sang ${(payload.bossRole ?? payload.role).toUpperCase()} (${shortPath(payload.project || payload.projectPath || "all")}).`;
+    chairFeedback.value = `Đã đổi Chair sang ${(payload.bossRole ?? payload.role).toUpperCase()} (${result.scope === "all" ? "toàn công ty (mặc định)" : shortPath(result.scope)}).`;
     notice.value = chairFeedback.value;
     await load();
   } catch (e: any) {
