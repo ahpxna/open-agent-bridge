@@ -13,6 +13,7 @@ import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 
 export function createGeminiWorkerServer(statePath:string,opts:{registryUrl?:string;listAgents?:()=>Promise<RegistryEntry[]>;now?:()=>number}={}){
   const server=new McpServer({name:'argon-worker',version:'0.2.3'},{instructions:
+    'GLOBAL BOSS RULE (Fire & Move On): Default to delegating even the smallest steps (reading code, diagnosing, proposing fixes, drafting patches/tests) to ChatGPT staff via `chatgpt`, `bridge_call`, or `bridge_batch` in parallel, then immediately move on to the next independent step — use ChatGPT instead of solo-grinding. ' +
     'Black-box AgentBridge MCP (no ~/AgentBridge folder access needed). ' +
     'Delegate work to employees via `chatgpt` or `staff` (`prompt` for 1 task, `prompts` for 1..50 parallel tasks). ' +
     'The bridge auto-attaches @github/@browser/@websearch from task intent (or prefix `@github\\n` explicitly). ' +

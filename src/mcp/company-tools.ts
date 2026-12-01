@@ -131,7 +131,8 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
   // Primary black-box APIs for every agent (Gemini, Claude, Codex): zero flags, IDs, or internal plumbing.
   server.registerTool('chatgpt', {
     description:
-      'Black-box ChatGPT API. Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — no flags, URLs, or IDs needed. ' +
+      'Black-box ChatGPT API. GLOBAL BOSS RULE (Fire & Move On): default to firing even small steps (reading code, diagnosing, drafting fixes/tests) here in parallel and moving on immediately instead of solo-grinding. ' +
+      'Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — no flags, URLs, or IDs needed. ' +
       '1 prompt returns {status:"done", answer} (or {status:"running", jobId} — pass jobId back to wait). ' +
       'Multiple prompts run in parallel in the background, save 1 summary file inside the project, and wake you automatically when done.',
     inputSchema: staffSchema,
@@ -144,6 +145,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
   server.registerTool('staff', {
     description:
       'Black-box employee API (auto-selects ChatGPT or Gemini chat by quota & availability). ' +
+      'GLOBAL BOSS RULE (Fire & Move On): delegate even small steps here in parallel and move on immediately instead of solo-grinding. ' +
       'Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — zero flags, URLs, or IDs required.',
     inputSchema: staffSchema,
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
@@ -173,7 +175,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     }
   });
   server.registerTool('bridge_call', {
-    description: 'Call a company chat; bosses log to a TASK or the standing company desk, GPT returns quickly with conversationId & messageId. ' + destinationDescription,
+    description: 'Call a company chat; GLOBAL BOSS RULE: fire small delegable steps to ChatGPT in parallel and move on immediately. Bosses log to a TASK or the standing company desk, GPT returns quickly with conversationId & messageId. ' + destinationDescription,
     inputSchema: {to: destinationSchema, prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
       task: z.string().min(1).max(200).optional(), thread: z.string().min(1).max(80).optional(),
       chatUrl: z.string().max(256).optional(), file: z.string().min(1).max(1024).optional(), chat: z.string().max(64).optional(),
@@ -186,7 +188,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     } catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
   });
   server.registerTool('bridge_batch', {
-    description: 'Fan out multiple tasks in one call (pass inline items OR manifestFile path to a JSON array of {thread, prompt, to?, chatUrl?}); works from ANY project without touching ~/AgentBridge or network. ' + destinationDescription,
+    description: 'Fan out multiple tasks in one call (GLOBAL BOSS RULE: dispatch small & large independent steps to ChatGPT in parallel while you continue other work; pass inline items OR manifestFile path to a JSON array of {thread, prompt, to?, chatUrl?}); works from ANY project without touching ~/AgentBridge or network. ' + destinationDescription,
     inputSchema: {
       items: z.array(z.object({
         to: destinationSchema.optional(),
