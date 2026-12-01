@@ -7,7 +7,7 @@ import {canonicalize} from './codex-policy.js';
 import {classifyRegistrationBossRole} from './session-router.js';
 import type {CodexTwin} from './codex-twins.js';
 import {readRegularMeetingFile} from './meeting-file.js';
-import {bossTags, companyBoss, normalizeBossRole, readCompany, type BossRole} from './company-roster.js';
+import {companyBoss, normalizeBossRole, readCompany, type BossRole} from './company-roster.js';
 import type {AgentRegistration} from '../types/messages.js';
 
 export interface BellDestination {
@@ -23,6 +23,18 @@ export interface BellEvent {
   attempt?: string;
 }
 interface ResolvedBell {event: BellEvent; target: AgentRegistration}
+
+/** Parse complete role tokens; the base roster parser truncates @codex-cli to @codex. */
+function bellTags(line: string): BossRole[] {
+  const entry = /^\s*-\s*\[[^\]]+\]\s*([^:]+):\s*(.*)$/.exec(line);
+  if (!entry || /^ChatGPT(?:\s*\([^)]*\))?\s*$/i.test(entry[1])) return [];
+  const roles = new Set<BossRole>();
+  for (const match of entry[2].matchAll(/@([a-z][\w-]*)/gi)) {
+    const role = normalizeBossRole(match[1]);
+    if (role) roles.add(role);
+  }
+  return [...roles];
+}
 
 function destinationFor(event: BellEvent, a: AgentRegistration): BellDestination | undefined {
   if (!event.file || !a.projectPath || !a.agentId || a.entryType !== 'client' ||
@@ -88,11 +100,7 @@ export class CompanyBell {
           const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
           if (fence) {if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length).trim()) fence = undefined; continue;}
           if (mark) {fence = mark; continue;}
-          for (const role of bossTags(line)) {
-            // The legacy shared parser sees @codex-cli as @codex. Do not dispatch that
-            // as Desktop; the twin-aware roster parser must emit codex-cli itself.
-            if (role === 'codex' && /@codex-cli\b/i.test(line) &&
-                !/@codex(?:-desktop)?(?![\w-])/i.test(line)) continue;
+          for (const role of bellTags(line)) {
             const key = createHash('sha256').update(JSON.stringify([task.key, role, line.trim()])).digest('hex');
             const count = snapshot[key] = (snapshot[key] ?? 0) + 1;
             if (!before || count <= (before[key] ?? 0)) continue;
