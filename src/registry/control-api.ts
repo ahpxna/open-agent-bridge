@@ -36,7 +36,6 @@ export interface ControlOptions {
   quota?: () => Promise<unknown>; gatewayModels?: () => Promise<unknown>;
 }
 const text = z.string().trim().min(1).max(4000);
-const provider = z.enum(['gemini', 'codex', 'claude', 'antigravity']);
 const jsonEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 export function mountControlApi(app: Express, options: ControlOptions = {}) {
@@ -67,7 +66,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const result = classify(a);
     return result.ok ? {bossRole: result.role, provider: result.provider, codexTwin: result.twin, codexHome: result.home,
       agentId: a.agentId, sessionId: result.sessionId, identity: a.identity ?? 'global', projectPath: a.projectPath,
-      status: connection(a), online: connection(a) === 'online'} : undefined;
+      status: connection(a), online: connection(a) === 'online', busy: null} : undefined;
   };
   function checkedProject(input: Binding) {
     if (input.project && input.projectPath && input.project !== input.projectPath) throw Error('Project selectors disagree');
@@ -161,18 +160,20 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       const sessions = bindings.filter(b => b.bossRole === role);
       const status = sessions.some(b => b.online) ? 'online' : sessions.some(b => b.status === 'unknown') || !sessions.length ? 'unknown' : 'offline';
       return [twin, {bossRole: role, provider: 'codex', codexTwin: twin, codexHome: homes[twin], status,
-        online: status === 'online', sessions, accounts: accountView(homes[twin]), reading: latestCodexRateReading(0, homes[twin])}];
+        online: status === 'online', busy: null, sessions, accounts: accountView(homes[twin]), reading: latestCodexRateReading(0, homes[twin])}];
     }));
     return {routes: native.routes(), status: buildWorkerStatus(native.availabilityStatus()),
-      clients: all.filter(a => a.sessionContext && ['claude','codex'].includes(a.sessionContext.provider)).map(a => ({agentId:a.agentId, name:a.name, projectPath:a.projectPath, ...bindingView(a)})),
+      clients: all.filter(a => a.sessionContext && ['claude','codex'].includes(a.sessionContext.provider)).map(a => ({agentId:a.agentId, name:a.name, projectPath:a.projectPath, status: 'unknown', online: false, ...bindingView(a)})),
       outages: native.userAvailability().map(({key, body}) => ({key, ...body, login: undefined})),
       holds: jobs.holds(), codexTwin: selected, codexAccounts: accountView(homes[selected]),
       codexReading: latestCodexRateReading(0, homes[selected]), codexTwins, antigravity: readAgyUsageCache(join(runtime, 'antigravity-usage.json'))};
   });
   write('/workers/availability', async req => {
-    const input = z.object({...bindingFields, project: text, provider: z.enum(['gemini', 'codex', 'codex-desktop', 'codex-cli', 'claude', 'antigravity']), action: z.enum(['report', 'clear']), reason: z.enum(['quota', 'tools', 'login', 'permission']).optional(), evidence: text.max(2000), expiresAt: z.number().int().optional()}).parse(req.body);
-    const worker = input.provider === 'codex-desktop' ? 'codex' : input.provider;
-    const role = normalizeBossRole(worker);
+    const input = z.object({...bindingFields, project: text, provider: z.enum(['gemini', 'codex', 'codex-desktop', 'codex-cli', 'claude', 'antigravity']), bossRole: bossRole.optional(), action: z.enum(['report', 'clear']), reason: z.enum(['quota', 'tools', 'login', 'permission']).optional(), evidence: text.max(2000), expiresAt: z.number().int().optional()}).parse(req.body);
+    const providerRole = normalizeBossRole(input.provider);
+    const role = input.bossRole ?? (input.provider === 'codex' && input.codexTwin === 'cli' ? 'codex-cli' : providerRole);
+    if (input.bossRole && input.bossRole !== providerRole && !(input.provider === 'codex' && input.bossRole === 'codex-cli')) throw Error('Provider and boss role disagree');
+    const worker = role ?? 'antigravity';
     if (role) checkTwin(role, input);
     else if (input.codexTwin) throw Error('Codex twin requires a Codex provider');
     if (checkedProject(input) !== input.project) throw Error('Project selectors disagree');
@@ -385,10 +386,13 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       clients: allClients,
       debugEvents: debug,
     });
+    const homes = configuredCodexHomes(codexEnv);
     const exactLiveAgents = bindings.map(({a,b}) => ({
       id: a.agentId, name: bossDisplayName(b.bossRole), kind: 'boss', ...b, chatId: b.sessionId,
       projectName: '/' + (a.projectName || a.projectPath.split('/').pop() || ''),
-      roleLabel: state.resting.includes(b.bossRole) ? 'Nghỉ' : 'Boss',
+      roleLabel: state.resting.includes(b.bossRole) ? 'Nghỉ' :
+        state.projectChairs[b.projectPath]?.role === b.bossRole && state.projectChairs[b.projectPath]?.id === b.sessionId &&
+        b.identity === 'global' && bindings.filter(x => x.b.bossRole === b.bossRole && x.b.projectPath === b.projectPath && x.b.identity === b.identity && x.b.sessionId === b.sessionId).length === 1 ? 'CHAIR' : 'Boss',
       resting: state.resting.includes(b.bossRole), busy: null, currentTask: a.sessionContext?.title ?? '',
     }));
     return {
@@ -398,7 +402,8 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
         const sessions = role === 'gemini' ? geminiBindings : bindings.filter(({b}) => b.bossRole === role).map(({b}) => b);
         const status = sessions.some(b => b.online) ? 'online' : sessions.some(b => b.status === 'unknown') || !sessions.length ? 'unknown' : 'offline';
         return {...profile, role, bossRole: role, name: bossDisplayName(role), provider: role === 'codex-cli' ? 'codex' : role,
-          codexTwin: bossRoleToCodexTwin(role), sessions, status, online: status === 'online',
+          codexTwin: bossRoleToCodexTwin(role), codexHome: role === 'codex' ? homes.desktop : role === 'codex-cli' ? homes.cli : undefined,
+          sessions, status, online: status === 'online', busy: null,
           resting: state.resting.includes(role), isDefaultChair: state.defaultChair.role === role};
       }),
       state,
@@ -415,8 +420,9 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     };
   });
   write('/company/chair', async req => {
-    const input = z.object({...bindingFields, action: z.enum(['set', 'rest', 'unrest']), role: bossRole, id: text.optional(), project: text.optional()}).parse(req.body);
-    const role = input.role;
+    const input = z.object({...bindingFields, action: z.enum(['set', 'rest', 'unrest']), role: bossRole.optional(), bossRole: bossRole.optional(), id: text.optional(), project: text.optional()}).parse(req.body);
+    const role = input.bossRole ?? input.role;
+    if (!role || input.role && input.bossRole && input.role !== input.bossRole) throw Error('A single canonical boss role is required');
     checkTwin(role, input);
     const scope = checkedProject(input);
     if (input.action !== 'set') {
@@ -503,7 +509,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       prompt: text,
     }).parse(req.body ?? {});
     const providerRole = normalizeBossRole(input.provider);
-    const role = input.bossRole ?? providerRole;
+    const role = input.bossRole ?? (input.provider === 'codex' && input.codexTwin === 'cli' ? 'codex-cli' : providerRole);
     if (input.bossRole && input.bossRole !== providerRole && !(input.provider === 'codex' && input.bossRole === 'codex-cli')) throw Error('Provider and boss role disagree');
     if (!role && (input.codexTwin || input.agentId || input.sessionId || input.identity)) throw Error('Boss binding selectors require a boss provider');
     const projDir = input.projectPath ?? join(home, 'AgentBridge');
