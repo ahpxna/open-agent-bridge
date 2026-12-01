@@ -54,6 +54,47 @@ describe('gemini.md meeting watch', () => {
     const bare={...wake,session:undefined};
     expect(chairTarget(clients,'global','/x/gemini.md',bare,room,a=>a.agentId==='b')?.agentId).toBe('b');
     expect(chairTarget(clients,'global','/x/gemini.md',bare,room,()=>false)).toBeUndefined();
+
+    // A Gemini task participant may hand the TASK to its explicitly named Codex chair.
+    const codexSession='01a21190-aac1-7990-a98c-fc443d30fd54';
+    const handoffFrom='From: user → Gemini task chat "AgentBridge" (c_d49651caadc65d24) → Codex chair ('+codexSession+')';
+    const handoffLog='- [12-01 08:20] ChatGPT: completed review @chair';
+    const handoffText=['## TASK handoff · status: open',handoffFrom,'### Log',handoffLog].join('\n');
+    const [handoff]=parseMeetingFile(handoffText);
+    expect(handoff).toMatchObject({provider:'codex',geminiChair:true,geminiSession:'d49651caadc65d24',session:codexSession});
+    expect(handoff.chair).toBeUndefined();
+    expect(handoff.gemini).toHaveLength(1);
+
+    // A resting Claude mention is metadata, not a competing chair declaration.
+    const resting=parseMeetingFile([
+      '## TASK resting · status: open',
+      'From: user → Gemini task chat "AgentBridge" (c_d49651caadc65d24; Claude resting)',
+      '### Log',
+    ].join('\n'))[0];
+    expect(resting).toMatchObject({geminiChair:true,geminiSession:'d49651caadc65d24',bossRole:'gemini'});
+    expect(resting.provider).toBeUndefined();
+
+    // Two explicit chair declarations are ambiguous and cannot produce a routable target.
+    const ambiguous=parseMeetingFile([
+      '## TASK ambiguous · status: open',
+      handoffFrom+' → Claude chair ('+SESSION+')',
+      '### Log',
+    ].join('\n'))[0];
+    expect(ambiguous.provider).toBeUndefined();
+    expect(ambiguous.session).toBeUndefined();
+
+    // The real regression: ChatGPT @chair must persist a wake for the final Codex session.
+    dir=mkdtempSync(join(tmpdir(),'meeting-handoff-'));
+    const meetingPath=join(dir,'gemini.md'),statePath=join(dir,'state.json');
+    let now=Date.now()+60_000;
+    const watch=new MeetingWatch(statePath,0,0,()=>now);
+    writeFileSync(meetingPath,['## TASK handoff · status: open',handoffFrom,'### Log'].join('\n'));
+    watch.scan([meetingPath]);
+    writeFileSync(meetingPath,['## TASK handoff · status: open',handoffFrom,'### Log',handoffLog].join('\n'));
+    utimesSync(meetingPath,new Date(now),new Date(now-1_000));
+    watch.scan([meetingPath]);
+    expect(watch.pending()).toHaveLength(1);
+    expect(watch.pending()[0]).toMatchObject({provider:'codex',session:codexSession,fresh:1,lines:[handoffLog]});
   });
 
   it('wakes once per settled Gemini write, never for the baseline, and keeps the wake until done', () => {
