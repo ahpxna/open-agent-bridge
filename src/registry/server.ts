@@ -1306,12 +1306,13 @@ export class RegistryServer {
   private sweepStaleConversations(): void {
     try {
       const cutoff = Date.now() - CONVERSATION_RETENTION_MS;
+      // Prune the offline queue while channel_messages still proves which messages expired.
+      const forgotten = this.directory.prune(cutoff, Date.now() - SESSIONLESS_CLIENT_RETENTION_MS);
+      if (forgotten > 0) console.error(`[Registry] Cleanup forgot ${forgotten} chat(s) not seen for ${CONVERSATION_RETENTION_MS / (24 * 60 * 60_000)} day(s)`);
       const removed = this.channelStore.deleteConversationsOlderThan(cutoff);
       if (removed > 0) {
         console.error(`[Registry] Cleanup removed ${removed} stale conversation(s) older than ${CONVERSATION_RETENTION_MS / (24 * 60 * 60_000)} day(s)`);
       }
-      const forgotten = this.directory.prune(cutoff, Date.now() - SESSIONLESS_CLIENT_RETENTION_MS);
-      if (forgotten > 0) console.error(`[Registry] Cleanup forgot ${forgotten} chat(s) not seen for ${CONVERSATION_RETENTION_MS / (24 * 60 * 60_000)} day(s)`);
     } catch (err: unknown) {
       console.error("[Registry] Conversation cleanup failed:", err instanceof Error ? err.message : err);
     }
