@@ -1,4 +1,4 @@
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -19,6 +19,12 @@ function fixture() {
     return {exec, done: runCodex(args, {cwd: root, statePath, twin:'desktop', now: () => now, exec, claudeContact: async () => null, progressDir: join(root, 'progress'), ...extra})};
   };
   return {root, statePath, now, status, run};
+}
+function writeRollout(root:string,thread:string):void{
+  const home=join(root,'codex'),cwd=realpathSync(root),today=new Date();
+  const dir=join(home,'sessions',String(today.getFullYear()),String(today.getMonth()+1).padStart(2,'0'),String(today.getDate()).padStart(2,'0'));
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,`rollout-${today.getTime()}-${thread}.jsonl`),JSON.stringify({type:'session_meta',payload:{id:thread,cwd}})+'\\n');
 }
 const reading = (primary: number | null, secondary: number | null, extra: Partial<CodexRateReading> = {}): CodexRateReading =>
   ({at: 0, primary, secondary, primaryResetsAt: null, secondaryResetsAt: null, reached: false, ...extra});
@@ -55,7 +61,7 @@ describe('oab codex run', () => {
       expect(printed).toContain('resumes automatically at');expect(printed).not.toContain('CLAUDE TAKEOVER HANDOFF');
       let q=new CodexResumeQueue(f.statePath);
       const first=q.list()[0],saved=JSON.parse(first.body);
-      expect(saved).toMatchObject({thread,home:join(f.root,'codex'),cwd:f.root,due:f.now+121*60_000});
+      expect(saved).toMatchObject({thread,home:join(f.root,'codex'),cwd:realpathSync(f.root),due:f.now+121*60_000});
       expect(saved.args).toEqual(expect.arrayContaining(['exec','--json','resume',thread,'-']));expect(saved.args).not.toContain('-C');
       expect(codexResumeArgs(['exec','-C','subfolder','--sandbox','workspace-write','fix'],thread)).toEqual(['exec','--sandbox','workspace-write','--json','resume',thread,'-']);
       expect(codexResumeArgs(['exec','resume','--last','-m','gpt-6-astra','continue'],thread)).toEqual(['exec','-m','gpt-6-astra','--json','resume',thread,'-']);
@@ -116,7 +122,7 @@ describe('oab codex run', () => {
       const recorded = f.run(0, 'done', ['--json', 'fix it'], {reading: () => null});
       expect(await recorded.done).toBe(CODEX_PREFLIGHT_EXIT);expect(recorded.exec).not.toHaveBeenCalled();
       let q=new CodexResumeQueue(f.statePath);
-      try{const saved=JSON.parse(q.list()[0].body);expect(saved).toMatchObject({cwd:f.root,home:join(f.root,'codex'),due:f.now+61*60_000,start:{prompt:expect.stringContaining('fix it')}});expect(saved.args.at(-1)).toBe('-');expect(saved.args).not.toContain('resume');}finally{q.close();}
+      try{const saved=JSON.parse(q.list()[0].body);expect(saved).toMatchObject({cwd:realpathSync(f.root),home:join(f.root,'codex'),due:f.now+61*60_000,start:{prompt:expect.stringContaining('fix it')}});expect(saved.args.at(-1)).toBe('-');expect(saved.args).not.toContain('resume');}finally{q.close();}
       expect(await f.run(0,'done',['exec','resume','--last','continue'],{reading:()=>null}).done).toBe(CODEX_PREFLIGHT_EXIT);
       q=new CodexResumeQueue(f.statePath);try{const saved=JSON.parse(q.list()[1].body);expect(saved.args.slice(-3)).toEqual(['resume','--last','-']);expect(saved.start.prompt).toContain('continue');}finally{q.close();}
       // A known weekly reset is queued too when a new task was refused before launch.
@@ -144,21 +150,25 @@ describe('oab codex run', () => {
   });
 
   it('drops the `--` commander keeps when --oab-force comes before it', async () => {
-    const f = fixture(), {exec, done} = f.run(0, 'done', ['--oab-force', '--', 'exec', 'resume', 'abc', 'go']);
+    const f = fixture(), thread='01a15bb4-3b98-70f3-87f2-90680fd71912';
+    writeRollout(f.root,thread);
+    const {exec, done} = f.run(0, 'done', ['--oab-force', '--', 'exec', 'resume', thread, 'go']);
     expect(await done).toBe(0);
     const args = exec.mock.calls[0][1];
     expect(args[0]).toBe('exec');expect(args).not.toContain('--');expect(args).not.toContain('--oab-force');
-    expect(args.slice(-3, -1)).toEqual(['resume', 'abc']);expect(args.at(-1)).toMatch(/\bgo\b.*\[Agent Bridge\]/s);
+    expect(args.slice(-3, -1)).toEqual(['resume', thread]);expect(args.at(-1)).toMatch(/\bgo\b.*\[Agent Bridge\]/s);
   });
 
   it('gives Codex its Claude contact and a progress file, and hands its notes to Claude when the limit stops it', async () => {
     const f = fixture(), write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     try {
-      const {exec, done} = f.run(1, 'ERROR: usage limit reached', ['resume', '01a15bb4-3b98-70f3-87f2-90680fd71911', '-m', 'gpt-6-astra', 'finish the parser'], {claudeContact: async () => 'claude-agent-1'});
+      const thread='01a15bb4-3b98-70f3-87f2-90680fd71911';
+      writeRollout(f.root,thread);
+      const {exec, done} = f.run(1, 'ERROR: usage limit reached', ['resume', thread, '-m', 'gpt-6-astra', 'finish the parser'], {claudeContact: async () => 'claude-agent-1'});
       exec.mockImplementation(async (_b, args, _c, env) => { writeFileSync(env.OAB_CODEX_PROGRESS, 'Objective: parser\nDone: tokenizer (npm test passed)\nNext: error recovery'); return {code: 1, tail: 'ERROR: usage limit reached'}; });
       expect(await done).toBe(1);
       const args = exec.mock.calls[0][1];
-      expect(args.slice(0, 7)).toEqual(['exec', '-c', 'mcp_servers.open-agent-bridge.tool_timeout_sec=900.0', 'resume', '01a15bb4-3b98-70f3-87f2-90680fd71911', '-m', 'gpt-6-astra']);
+      expect(args.slice(0, 7)).toEqual(['exec', '-c', 'mcp_servers.open-agent-bridge.tool_timeout_sec=900.0', 'resume', thread, '-m', 'gpt-6-astra']);
       expect(args[7]).toContain('message_client_session(clientId="claude-agent-1", message, expectsResponse=true, timeoutMs=600000)');
       expect(args[7]).toContain('channel_inbox(pendingOnly=true)');
       expect(args[7]).toMatch(/finish the parser\b.*\[Agent Bridge\]/s);
