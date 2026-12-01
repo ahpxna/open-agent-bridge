@@ -70,11 +70,12 @@ function beginTrackerDelivery(runtime: string, event: BellEvent): BellEvent | un
       if (!row) {db.exec('ROLLBACK'); return undefined;}
       const body = String(row.body), current = JSON.parse(body) as BellEvent;
       if (current.identity !== event.identity || current.role !== 'tracker' ||
+          (current.target !== undefined && current.target !== 'codex-progress-tracker') ||
           (current.delivery !== undefined && current.delivery !== 'queued')) {
         db.exec('ROLLBACK');
         return undefined;
       }
-      const attempt: BellEvent = {...current, delivery: 'uncertain', attempt: randomUUID()};
+      const attempt: BellEvent = {...current, target: 'codex-progress-tracker', delivery: 'uncertain', attempt: randomUUID()};
       const changed = db.prepare('UPDATE events SET body=? WHERE id=? AND body=?')
         .run(JSON.stringify(attempt), event.event, body).changes;
       if (Number(changed) !== 1) {db.exec('ROLLBACK'); return undefined;}
@@ -266,14 +267,14 @@ export class GeminiWebRelay {
         try {
           if (event.role === 'tracker') {
             const attempt = beginTrackerDelivery(runtime, event);
-            if (!attempt) continue;
+            if (!attempt?.target) continue;
             try {
               await this.deliver({
                 messageId: 'company-' + attempt.event,
                 conversationId: 'company-' + attempt.event,
                 fromAgentId: o.agentId,
                 fromAgentName: 'Agent Bridge (company)',
-                toAgentId: 'codex-progress-tracker',
+                toAgentId: attempt.target,
                 identity: attempt.identity,
                 kind: 'chat',
                 createdAt: attempt.since,
