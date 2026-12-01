@@ -1,11 +1,25 @@
-import {mkdtempSync, rmSync} from 'node:fs';
+import {randomUUID} from 'node:crypto';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
 import {autoSelectTools, CompanyRouter, matchStaffSlot} from '../gemini-web/company-router.js';
+import {codexTwinToBossRole} from '../gemini-web/boss-roles.js';
+import {resolveCodexThreadOrigin, sessionContext} from '../gemini-web/session-router.js';
 
 let dir = '';
+const HOME_ENV_KEYS = ['HOME', 'CODEX_HOME', 'OAB_CODEX_CLI_HOME'] as const;
+let previousHomeEnv: Record<(typeof HOME_ENV_KEYS)[number], string | undefined> | undefined;
+
 afterEach(() => {
+  if (previousHomeEnv) {
+    for (const key of HOME_ENV_KEYS) {
+      const value = previousHomeEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    previousHomeEnv = undefined;
+  }
   if (dir) rmSync(dir, {recursive: true, force: true});
   dir = '';
 });
@@ -46,22 +60,155 @@ describe('CompanyRouter black-box routing', () => {
     expect(otherProject.slot.staffId).not.toBe(first.slot.staffId);
   });
 
-  it('switches chair in one call, respects resting bosses, and writes centralized debug logs', () => {
+  it('keeps exact Desktop/CLI chair bindings and independent rest state without fallback', () => {
     dir = mkdtempSync(join(tmpdir(), 'company-router-'));
-    const router = new CompanyRouter(dir, () => 10_000);
-    expect(() => router.setChair('codex', '', '/Users/phanan/AgentBridge')).toThrow('explicit chat ID');
-    router.setChair('claude', 'sess-claude-1', '/Users/phanan/AgentBridge');
-    expect(router.resolveChair('/Users/phanan/AgentBridge')).toEqual({role: 'claude', id: 'sess-claude-1'});
+    previousHomeEnv = {
+      HOME: process.env.HOME,
+      CODEX_HOME: process.env.CODEX_HOME,
+      OAB_CODEX_CLI_HOME: process.env.OAB_CODEX_CLI_HOME,
+    };
+    process.env.HOME = dir;
 
-    router.setResting('claude', true);
-    expect(router.resolveChair('/Users/phanan/AgentBridge').role).toBe('gemini');
+    const desktopHome = join(dir, '.codex');
+    const cliHome = join(dir, '.codex-cli');
+    const projectDesktop = join(dir, 'projects', 'desktop');
+    const projectCli = join(dir, 'projects', 'cli');
+    const projectClaude = join(dir, 'projects', 'claude');
+    const projectDefault = join(dir, 'projects', 'default');
+    for (const path of [desktopHome, cliHome, projectDesktop, projectCli, projectClaude, projectDefault]) {
+      mkdirSync(path, {recursive: true});
+    }
+    process.env.CODEX_HOME = desktopHome;
+    process.env.OAB_CODEX_CLI_HOME = cliHome;
+
+    const desktopId = randomUUID();
+    const cliId = randomUUID();
+    const claudeId = randomUUID();
+    const writeRollout = (home: string, id: string, cwd: string) => {
+      const now = new Date();
+      const day = join(
+        home,
+        'sessions',
+        String(now.getFullYear()),
+        String(now.getMonth() + 1).padStart(2, '0'),
+        String(now.getDate()).padStart(2, '0'),
+      );
+      mkdirSync(day, {recursive: true});
+      const path = join(day, `rollout-${id}.jsonl`);
+      writeFileSync(path, JSON.stringify({type: 'session_meta', payload: {id, cwd}}) + '\n');
+      return path;
+    };
+    writeRollout(desktopHome, desktopId, projectDesktop);
+    writeRollout(cliHome, cliId, projectCli);
+
+    const desktopSession = sessionContext({
+      CODEX_THREAD_ID: desktopId,
+      CODEX_HOME: desktopHome,
+      OAB_CODEX_CLI_HOME: cliHome,
+    }, 'codex');
+    const cliSession = sessionContext({
+      CODEX_THREAD_ID: cliId,
+      CODEX_HOME: cliHome,
+      OAB_CODEX_CLI_HOME: cliHome,
+    }, 'codex');
+    const claudeSession = sessionContext({CLAUDE_CODE_SESSION_ID: claudeId}, 'claude');
+
+    expect(desktopSession).toMatchObject({
+      provider: 'codex',
+      sessionId: desktopId,
+      codexTwin: 'desktop',
+      codexHome: desktopHome,
+    });
+    expect(cliSession).toMatchObject({
+      provider: 'codex',
+      sessionId: cliId,
+      codexTwin: 'cli',
+      codexHome: cliHome,
+    });
+    expect(claudeSession).toMatchObject({provider: 'claude', sessionId: claudeId});
+    expect(resolveCodexThreadOrigin(desktopId)).toMatchObject({
+      status: 'resolved',
+      twin: 'desktop',
+      home: desktopHome,
+      cwd: projectDesktop,
+    });
+    expect(resolveCodexThreadOrigin(cliId)).toMatchObject({
+      status: 'resolved',
+      twin: 'cli',
+      home: cliHome,
+      cwd: projectCli,
+    });
+
+    if (!desktopSession?.codexTwin || !cliSession?.codexTwin || !claudeSession) {
+      throw Error('Expected exact session contexts for all configured chairs');
+    }
+    const desktopRole = codexTwinToBossRole(desktopSession.codexTwin);
+    const cliRole = codexTwinToBossRole(cliSession.codexTwin);
+    expect(desktopRole).toBe('codex');
+    expect(cliRole).toBe('codex-cli');
+
+    const router = new CompanyRouter(join(dir, 'runtime'), () => 10_000);
+    expect(() => router.setChair('codex', '', projectDesktop)).toThrow('valid exact session UUID');
+    expect(() => router.setChair('codex', 'sess-claude-1', projectDesktop)).toThrow('valid exact session UUID');
+    expect(() => router.setChair('codex-cli', desktopId, projectCli)).toThrow('belongs to desktop home');
+    expect(() => router.setChair('codex', desktopId, projectCli)).toThrow('belongs to project');
+    expect(() => router.setChair('gemini', desktopId, 'all')).toThrow('valid exact Gemini chat ID');
+
+    router.setChair('claude', claudeSession.sessionId, projectClaude);
+    router.setChair('codex-desktop', desktopSession.sessionId, projectDesktop);
+    router.setChair(cliRole, cliSession.sessionId, projectCli);
+    router.setChair('gemini', 'c_d49651caadc65d24', 'all');
+
+    expect(router.resolveChair(projectDesktop)).toEqual({role: 'codex', id: desktopId});
+    expect(router.resolveChair(projectCli)).toEqual({role: 'codex-cli', id: cliId});
+    expect(router.resolveChair(projectClaude)).toEqual({role: 'claude', id: claudeId});
+    expect(router.resolveChair(projectDefault)).toEqual({role: 'gemini', id: 'c_d49651caadc65d24'});
+
+    router.setResting('codex-desktop', true);
+    expect(() => router.resolveChair(projectDesktop)).toThrow('codex is resting');
+    expect(router.resolveChair(projectCli)).toEqual({role: 'codex-cli', id: cliId});
+    expect(router.resolveChair(projectClaude)).toEqual({role: 'claude', id: claudeId});
+
+    router.setResting('codex-cli', true);
+    expect(() => router.resolveChair(projectCli)).toThrow('codex-cli is resting');
+    router.setResting('codex-desktop', false);
+    expect(router.resolveChair(projectDesktop)).toEqual({role: 'codex', id: desktopId});
+    expect(() => router.resolveChair(projectCli)).toThrow('codex-cli is resting');
+    router.setResting('codex-cli', false);
+    expect(router.resolveChair(projectCli)).toEqual({role: 'codex-cli', id: cliId});
+
+    const missingRuntime = join(dir, 'missing-target-runtime');
+    mkdirSync(missingRuntime, {recursive: true});
+    writeFileSync(join(missingRuntime, 'company-state.json'), JSON.stringify({
+      version: 1,
+      poolSize: 100,
+      defaultChair: {role: 'codex-cli', id: randomUUID()},
+      projectChairs: {},
+      resting: [],
+      staff: [],
+    }));
+    expect(() => new CompanyRouter(missingRuntime).resolveChair()).toThrow('is not_found');
+
+    const legacyRuntime = join(dir, 'legacy-runtime');
+    mkdirSync(legacyRuntime, {recursive: true});
+    writeFileSync(join(legacyRuntime, 'company-state.json'), JSON.stringify({
+      version: 1,
+      poolSize: 100,
+      defaultChair: {role: 'codex-desktop', id: desktopId},
+      projectChairs: {},
+      resting: [],
+      staff: [],
+    }));
+    expect(new CompanyRouter(legacyRuntime).resolveChair()).toEqual({role: 'codex', id: desktopId});
 
     const delegated = router.commitDelegation({
-      project: '/Users/phanan/AgentBridge',
+      project: projectDesktop,
       task: 'Audit PR #6 in repo',
     });
     expect(delegated.tools).toContain('@github');
     const logs = router.recentDebug(10);
-    expect(logs.map(l => l.action)).toEqual(['delegate', 'chair_rest', 'chair_set']);
+    expect(logs[0].action).toBe('delegate');
+    expect(logs.filter(log => log.action === 'chair_set')).toHaveLength(4);
+    expect(logs.filter(log => log.action === 'chair_rest')).toHaveLength(4);
   });
 });
