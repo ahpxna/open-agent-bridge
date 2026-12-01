@@ -28,8 +28,8 @@ const file=(geminiLines:string[])=>[
   '### Log',
   '- [11-25 01:50] Gemini: xong việc khác',
 ].join('\n');
-const client=(agentId:string,sessionId:string,projectPath='/x/source'):AgentRegistration=>({agentId,name:agentId,url:'',wsUrl:'',port:0,projectPath,projectName:'',projectType:'',registeredAt:0,entryType:'client',
-  card:{} as AgentRegistration['card'],sessionContext:{provider:'claude',sessionId}});
+const client=(agentId:string,sessionId:string,projectPath='/x/source',title='AgentBridge'):AgentRegistration=>({agentId,name:agentId,url:'',wsUrl:'',port:0,projectPath,projectName:'',projectType:'',registeredAt:0,entryType:'client',
+  card:{} as AgentRegistration['card'],sessionContext:{provider:'claude',sessionId,title}});
 
 let dir='';
 afterEach(()=>{if(dir)rmSync(dir,{recursive:true,force:true});dir='';});
@@ -41,7 +41,7 @@ describe('gemini.md meeting watch', () => {
     expect(wake.gemini).toHaveLength(1);
     expect(other).toMatchObject({provider:'codex',chair:'Optimixer',session:undefined});
     const geminiChair=parseMeetingFile('## TASK g · status: open\nFrom: user → Gemini task chat "AgentBridge" (acting chair, c_d49651caadc65d24; Claude 561cdda1 resting)\n### Log')[0];
-    expect(geminiChair).toMatchObject({geminiChair:true,geminiSession:'d49651caadc65d24'});
+    expect(geminiChair).toMatchObject({geminiChair:true,bossRole:'gemini',geminiSession:'d49651caadc65d24'});
     expect(geminiChair.provider).toBeUndefined();
     expect(parseMeetingFile(`## TASK t · status: open\n### Log\nFrom: user → Claude chat "X" (chair, session ${SESSION})`)[0].provider).toBeUndefined();
     const room=(p:string)=>p.startsWith('/x/')?'/x/gemini.md':undefined;
@@ -49,10 +49,11 @@ describe('gemini.md meeting watch', () => {
     expect(chairTarget(clients,'global','/x/gemini.md',wake,room)?.agentId).toBe('a');
     expect(chairTarget(clients,'global','/x/gemini.md',{...wake,session:'22222222-2222-2222-2222-222222222222'},room)).toBeUndefined();
     expect(chairTarget([client('a',SESSION,'/y')],'global','/x/gemini.md',wake,room)).toBeUndefined();
+    expect(chairTarget([client('wrong',SESSION,'/x/source','Different title')],'global','/x/gemini.md',wake,room)).toBeUndefined();
     expect(chairTarget([{...client('c',SESSION),sessionContext:undefined}],'global','/x/gemini.md',{id:'t',chair:'AgentBridge'},room)).toBeUndefined();
-    // Untitled chats with no session in From: the one whose transcript holds the TASK id is the chair.
+    // Without the exact session, two same-title chats are ambiguous; transcript authorship is not chair authority.
     const bare={...wake,session:undefined};
-    expect(chairTarget(clients,'global','/x/gemini.md',bare,room,a=>a.agentId==='b')?.agentId).toBe('b');
+    expect(chairTarget(clients,'global','/x/gemini.md',bare,room,a=>a.agentId==='b')).toBeUndefined();
     expect(chairTarget(clients,'global','/x/gemini.md',bare,room,()=>false)).toBeUndefined();
 
     // A Gemini task participant may hand the TASK to its explicitly named Codex chair.
@@ -61,7 +62,9 @@ describe('gemini.md meeting watch', () => {
     const handoffLog='- [12-01 08:20] ChatGPT: completed review @chair';
     const handoffText=['## TASK handoff · status: open',handoffFrom,'### Log',handoffLog].join('\n');
     const [handoff]=parseMeetingFile(handoffText);
-    expect(handoff).toMatchObject({provider:'codex',geminiChair:true,geminiSession:'d49651caadc65d24',session:codexSession});
+    expect(handoff).toMatchObject({provider:'codex',geminiSession:'d49651caadc65d24',session:codexSession});
+    expect(handoff.geminiChair).toBeUndefined();
+    expect(handoff.bossRole).toBeUndefined();
     expect(handoff.chair).toBeUndefined();
     expect(handoff.gemini).toHaveLength(1);
 
@@ -71,7 +74,9 @@ describe('gemini.md meeting watch', () => {
       'From: user → Gemini task chat "AgentBridge" (c_d49651caadc65d24; Claude resting)',
       '### Log',
     ].join('\n'))[0];
-    expect(resting).toMatchObject({geminiChair:true,geminiSession:'d49651caadc65d24',bossRole:'gemini'});
+    expect(resting).toMatchObject({geminiSession:'d49651caadc65d24'});
+    expect(resting.geminiChair).toBeUndefined();
+    expect(resting.bossRole).toBeUndefined();
     expect(resting.provider).toBeUndefined();
 
     // Two explicit chair declarations are ambiguous and cannot produce a routable target.
@@ -82,6 +87,16 @@ describe('gemini.md meeting watch', () => {
     ].join('\n'))[0];
     expect(ambiguous.provider).toBeUndefined();
     expect(ambiguous.session).toBeUndefined();
+    expect(ambiguous.geminiChair).toBeUndefined();
+
+    const malformed=parseMeetingFile([
+      '## TASK malformed · status: open',
+      'From: user → Gemini task chat "AgentBridge" (c_d49651caadc65d24 → Codex chair ('+codexSession+')',
+      '### Log',
+    ].join('\n'))[0];
+    expect(malformed.provider).toBeUndefined();
+    expect(malformed.geminiChair).toBeUndefined();
+    expect(malformed.geminiSession).toBe('d49651caadc65d24');
 
     // The real regression: ChatGPT @chair must persist a wake for the final Codex session.
     dir=mkdtempSync(join(tmpdir(),'meeting-handoff-'));
