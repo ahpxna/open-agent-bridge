@@ -343,7 +343,7 @@ export class MeetingWatch {
           const statusTerminal=TERMINAL_STATUS.test(t.status)&&!TERMINAL_STATUS.test(prevStatus);
           const tagged=carried.some(line=>taggedForChair(line,t));
           if(!t.provider||(!tagged&&!statusTerminal)){nextUndelivered[t.key]=carried;continue;}
-          // Never fall back to an older Claude/Codex chair when the TASK's From line explicitly names Gemini as chair.
+          // Do not infer a chair for Gemini-only or ambiguous From declarations.
           if(t.provider)next.pending.push({event:randomUUID(),file,key:t.key,id:t.id,status:t.status,provider:t.provider,bossRole:t.bossRole,codexTwin:t.codexTwin,chair:t.chair,session:t.session,worktree:t.worktree,fresh:carried.length,lines:carried,since:now});
         }
       }
