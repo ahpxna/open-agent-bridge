@@ -1,8 +1,10 @@
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
+import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon, isCodexExecCommand } from "../client/codex-daemon-socket.js";
 
 const daemonSocketTest = vi.hoisted(() => ({
   uid: 0,
@@ -43,8 +45,6 @@ vi.mock("node:fs", async (importOriginal) => {
     }) as typeof actual.readFileSync,
   };
 });
-import { WebSocketServer, type WebSocket } from "ws";
-import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon, isCodexExecCommand } from "../client/codex-daemon-socket.js";
 
 // A fake app-server daemon on a socket we own — never the user's real one.
 const T0 = Date.UTC(2026, 9, 15, 21, 0, 0);
@@ -61,10 +61,10 @@ function prepareCodexHomes(dir: string): string {
   vi.stubEnv("CODEX_HOME", home);
   vi.stubEnv("OAB_CODEX_CLI_HOME", cliHome);
   daemonSocketTest.uid = process.getuid?.() ?? userInfo().uid;
-  daemonSocketTest.home = home;
+  daemonSocketTest.home = realpathSync(home);
   daemonSocketTest.accountHome = userInfo().homedir;
   daemonSocketTest.socketPath = "";
-  return home;
+  return realpathSync(home);
 }
 
 interface FakeDaemon {
@@ -109,7 +109,7 @@ function fakeDaemon(
   return new Promise((resolve) =>
     http.listen(socketPath, () => {
       symlinkSync(socketPath, join(dir, "codex-desktop-profile", "app-server-control", "app-server-control.sock"));
-      daemonSocketTest.socketPath = socketPath;
+      daemonSocketTest.socketPath = realpathSync(socketPath);
       resolve({
         socketPath,
         turnStarts,
@@ -145,6 +145,13 @@ describe("deliverViaCodexDaemon", () => {
     const ok = await deliverViaCodexDaemon("hello codex", { cwd: "/proj", codexHome });
     expect(ok).toBe(true);
     expect(daemon.turnStarts).toEqual([{ threadId: MINE, input: [{ type: "text", text: "hello codex" }] }]);
+  });
+
+  it("rejects a caller-supplied socket outside the selected home", async () => {
+    daemon = await fakeDaemon(dir, [{ id: MINE, cwd: "/proj", status: "idle" }]);
+    const ok = await deliverViaCodexDaemon("x", { cwd: "/proj", codexHome, socketPath: daemon.socketPath });
+    expect(ok).toBe(false);
+    expect(daemon.turnStarts).toHaveLength(0);
   });
 
   it("uses an explicit thread when several sessions share the project", async () => {
@@ -200,7 +207,7 @@ describe("deliverViaCodexDaemon", () => {
 
   it("gives up when the project has no live Codex thread", async () => {
     daemon = await fakeDaemon(dir, [{ id: OTHER, cwd: "/elsewhere", status: "idle" }]);
-    await expect(deliverViaCodexDaemon("x", { cwd: "/proj", socketPath: daemon.socketPath })).resolves.toBe(false);
+    await expect(deliverViaCodexDaemon("x", { cwd: "/proj", codexHome })).resolves.toBe(false);
     expect(daemon.turnStarts).toHaveLength(0);
   });
 
@@ -268,6 +275,10 @@ describe("codexDaemonSocketPath", () => {
     expect(codexDaemonSocketPath(env, home)).toBe(
       join(home, "app-server-control", "app-server-control.sock"),
     );
+
+    const cliRuntime = join(cliHome, "app-server-control");
+    mkdirSync(cliRuntime, { mode: 0o700 });
+    symlinkSync(daemon.socketPath, join(cliRuntime, "app-server-control.sock"));
     expect(codexDaemonSocketPath(env, cliHome)).toBeNull();
   });
 });
