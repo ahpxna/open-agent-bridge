@@ -1,7 +1,8 @@
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,unlinkSync,writeFileSync} from 'node:fs';
+import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {afterEach,it,expect} from 'vitest';
 import {SessionRouter,sessionContext,sourcePath,type ThreadApi} from '../gemini-web/session-router.js';
 import type {AgentRegistration} from '../types/messages.js';
@@ -53,9 +54,33 @@ it('refuses missing source identity and a conversation collision',async()=>{
 it('uses a Codex sender own thread, never makes a partner for it',async()=>{
  const x=setup(),s=x.sender();s.sessionContext!.provider='codex';x.ids.set(s.sessionContext!.sessionId,'/project');expect(await x.open().route(s,'x')).toBe(s.sessionContext!.sessionId);expect(x.creates()).toBe(0);
 });
-it('extracts stable transcript IDs rather than transient socket names',()=>{
+it('extracts stable transcript IDs and resolves exact canonical or legacy socket identities',async()=>{
  const id=randomUUID();expect(sessionContext({CLAUDE_CODE_SESSION_LOG:'/p/'+id+'.jsonl',CLAUDE_CODE_SESSION_ID:'remote-session'})).toMatchObject({sessionId:id,provider:'claude'});
- expect(sessionContext({CLAUDE_CODE_MESSAGING_SOCKET:'/tmp/transient'})).toBeUndefined();
+ const {dir}=setup();
+ const previousHome=process.env.HOME;process.env.HOME=dir;
+ clean.push(()=>{if(previousHome===undefined)delete process.env.HOME;else process.env.HOME=previousHome;});
+ const socket=join(dir,'s'),alias=join(dir,'a');
+ const server=createServer();
+ await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(socket,resolve);});
+ try{
+  symlinkSync(socket,alias);
+  const records=join(dir,'AgentBridge/runtime/claude-identities');mkdirSync(records,{recursive:true});
+  const file=(p:string)=>join(records,createHash('sha256').update(p).digest('hex')+'.json');
+  const canonical=file(realpathSync(socket)),legacy=file(alias);
+  const env={CLAUDE_CODE_MESSAGING_SOCKET:alias};
+  const record=JSON.stringify({provider:'claude',sessionId:id});
+  expect(sessionContext(env,'claude')).toBeUndefined();
+  writeFileSync(canonical,record);
+  expect(sessionContext(env,'claude')).toMatchObject({provider:'claude',sessionId:id});
+  writeFileSync(legacy,record);
+  expect(sessionContext(env,'claude')).toMatchObject({sessionId:id});
+  writeFileSync(legacy,JSON.stringify({provider:'claude',sessionId:randomUUID()}));
+  expect(sessionContext(env,'claude')).toBeUndefined();
+  writeFileSync(legacy,'{');
+  expect(sessionContext(env,'claude')).toBeUndefined();
+  writeFileSync(legacy,record);unlinkSync(canonical);
+  expect(sessionContext(env,'claude')).toMatchObject({sessionId:id});
+ }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });
 
 it('keeps eleven projects independent over repeated calls and a restart',async()=>{

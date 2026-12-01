@@ -169,11 +169,22 @@ export function sessionContext(env: NodeJS.ProcessEnv = process.env, provider?: 
   if (id && uuid.test(id)) return {provider:'claude',sessionId:id,transcriptPath:log,title:env.CLAUDE_CODE_SESSION_NAME};
   const socket=env.CLAUDE_CODE_MESSAGING_SOCKET;
   if(socket){
-    try{
-      const file=join(homedir(),'AgentBridge/runtime/claude-identities',createHash('sha256').update(socket).digest('hex')+'.json');
-      const recorded=JSON.parse(readFileSync(file,'utf8'));
-      if(recorded.provider==='claude'&&uuid.test(recorded.sessionId))return recorded;
-    }catch{/* The exact owning hook has not run; never guess by cwd. */}
+    let canonicalSocket=socket;
+    try{canonicalSocket=realpathSync(socket);}catch{/* Preserve exact legacy lookup if resolution fails. */}
+    let recorded:SessionContext|undefined;
+    // Only the canonical socket and its exact legacy spelling may supply identity.
+    for(const path of new Set([canonicalSocket,socket])){
+      try{
+        const file=join(homedir(),'AgentBridge/runtime/claude-identities',createHash('sha256').update(path).digest('hex')+'.json');
+        const candidate=JSON.parse(readFileSync(file,'utf8')) as SessionContext;
+        if(candidate?.provider!=='claude'||typeof candidate.sessionId!=='string'||!uuid.test(candidate.sessionId))return undefined;
+        if(recorded&&recorded.sessionId!==candidate.sessionId)return undefined;
+        recorded??=candidate;
+      }catch(error){
+        if((error as NodeJS.ErrnoException).code!=='ENOENT')return undefined;
+      }
+    }
+    return recorded;
   }
   return undefined;
 }
