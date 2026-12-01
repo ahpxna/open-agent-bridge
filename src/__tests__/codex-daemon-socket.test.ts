@@ -1,11 +1,13 @@
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon, isCodexExecCommand } from "../client/codex-daemon-socket.js";
 import { daemonRpc, localThreads } from "../gemini-web/session-router.js";
+import { McpAgentBridge } from "../mcp/adapter.js";
+import { CodexClientProfile } from "../client/profiles/codex-client-profile.js";
 
 const daemonSocketTest = vi.hoisted(() => ({
   uid: 0,
@@ -285,6 +287,47 @@ describe("codexDaemonSocketPath", () => {
       .resolves.toMatchObject({ id: MINE, cwd: "/proj" });
     await expect(daemonRpc("thread/read", { threadId: MINE }, { codexTwin: "cli", codexHome: cliHome }))
       .rejects.toThrow("not running for the resolved home");
+
+    // The adapter must use the registered home, even when Desktop's socket
+    // exists and the ambient CODEX_HOME points there.
+    const now = new Date();
+    const rollout = join(cliHome, "sessions", String(now.getFullYear()),
+      String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0"));
+    mkdirSync(rollout, { recursive: true });
+    writeFileSync(join(rollout, `rollout-fixture-${MINE}.jsonl`),
+      JSON.stringify({ type: "session_meta", payload: { id: MINE, cwd: "/proj" } }) + "\n");
+    vi.stubEnv("OAB_SESSION_ROUTER", "0");
+    vi.stubEnv("OAB_WAKE_RUN", "0");
+    const adapter = new McpAgentBridge({ auto: false, projectPath: "/proj" }) as any;
+    adapter.clientProfile = new CodexClientProfile();
+    adapter.clientAgentId = "cli-agent";
+    adapter.resolvedProjectPath = "/proj";
+    adapter.clientRegistration = {
+      agentId: "cli-agent", projectPath: "/proj",
+      sessionContext: { provider: "codex", sessionId: MINE, codexTwin: "cli", codexHome: cliHome },
+    };
+    adapter.postChannelAck = vi.fn().mockResolvedValue(undefined);
+    adapter.pushNotificationAndAck = vi.fn();
+    const message = { messageId: "native-test", conversationId: "native-conv", fromAgentId: "peer",
+      fromAgentName: "peer", toAgentId: "cli-agent", kind: "chat", content: "hello", createdAt: Date.now() };
+    expect(adapter.hasVerifiedCodexDaemon()).toBe(false);
+    adapter.deliverChannelMessage(message);
+    expect(adapter.pushNotificationAndAck).not.toHaveBeenCalled();
+    expect(adapter.postChannelAck.mock.calls.map(([ack]: [{ state: string }]) => ack.state)).toEqual(["delivered_to_bridge"]);
+    expect(adapter.surfacedInboxMessageIds.has(message.messageId)).toBe(false);
+
+    daemonSocketTest.home = realpathSync(cliHome);
+    expect(adapter.hasVerifiedCodexDaemon()).toBe(true);
+    adapter.deliverChannelMessage(message);
+    await adapter.codexDeliveries;
+    expect(daemon.turnStarts).toHaveLength(1);
+    expect(daemon.turnStarts[0].threadId).toBe(MINE);
+    expect(adapter.postChannelAck).toHaveBeenCalledWith(expect.objectContaining({ state: "displayed_to_client" }));
+    adapter.clientRegistration.sessionContext.codexTwin = "desktop";
+    expect(adapter.hasVerifiedCodexDaemon()).toBe(false);
+    adapter.deliverChannelMessage({ ...message, messageId: "mismatch" });
+    expect(adapter.surfacedInboxMessageIds.has("mismatch")).toBe(false);
+    expect(adapter.pushNotificationAndAck).not.toHaveBeenCalled();
   });
 });
 
