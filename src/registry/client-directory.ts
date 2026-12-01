@@ -595,9 +595,9 @@ export class ClientDirectory {
           } catch { continue; }
         }
         const conversationExpired = typeof row.last_activity === "number" && row.last_activity < before;
-        // A deleted conversation leaves no channel rows to inspect. Bound that orphan only
-        // after its own creation time has crossed the same retention horizon.
-        const agedOrphan = row.payload_json === null && row.last_activity === null && row.created_at < before;
+        // A missing channel message cannot be delivered. Bound that orphan after its own
+        // creation time crosses retention, even if the conversation has newer messages.
+        const agedOrphan = row.payload_json === null && row.created_at < before;
         if (explicitlyExpired || conversationExpired || agedOrphan) removeQueueRow.run(row.message_id);
       }
     }
