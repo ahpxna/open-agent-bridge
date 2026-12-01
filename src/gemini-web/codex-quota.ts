@@ -2,6 +2,7 @@ import {closeSync, openSync, readdirSync, readSync, statSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {openCodexAppServer, type CodexAppServerOptions} from './codex-app-server.js';
+import {canonicalCodexHome} from './codex-twins.js';
 
 export interface CodexLoginStamp {mtimeMs:number;size:number;ino:number;}
 export interface CodexRateReading {at:number;primary:number|null;secondary:number|null;primaryResetsAt:number|null;secondaryResetsAt:number|null;reached:boolean;}
@@ -14,15 +15,20 @@ export const codexCliHome=(env:NodeJS.ProcessEnv=process.env)=>env.OAB_CODEX_CLI
 /** Codex desktop's home, also from inside a CLI twin run (whose CODEX_HOME is the CLI home). */
 export const codexDesktopHome=(env:NodeJS.ProcessEnv=process.env)=>
   env.CODEX_HOME&&resolve(env.CODEX_HOME)!==resolve(codexCliHome(env))?env.CODEX_HOME:join(homedir(),'.codex');
+const quotaHome=canonicalCodexHome;
 export function codexLoginStamp(home:string):CodexLoginStamp|null{
-  try{const s=statSync(join(home,'auth.json'));return {mtimeMs:Math.trunc(s.mtimeMs),size:s.size,ino:s.ino};}catch{return null;}
+  try{const s=statSync(join(quotaHome(home),'auth.json'));return {mtimeMs:Math.trunc(s.mtimeMs),size:s.size,ino:s.ino};}catch{return null;}
 }
 export function loginChanged(recorded:CodexLoginStamp|undefined,reportedAt:number,current:CodexLoginStamp|null):boolean{
   return !!current&&(recorded?recorded.mtimeMs!==current.mtimeMs||recorded.size!==current.size||recorded.ino!==current.ino:current.mtimeMs>reportedAt);
 }
 /** Normalize path spelling without changing the selected home or its symlink layout. */
-const quotaHome=(home:string)=>resolve(home);
 const stampKey=(stamp:CodexLoginStamp|null)=>JSON.stringify(stamp);
+const validSessionDay=(year:string,month:string,day:string,today:string)=>{
+  if(!/^\\d{4}$/.test(year)||!/^\\d{2}$/.test(month)||!/^\\d{2}$/.test(day))return false;
+  const iso=`${year}-${month}-${day}`,key=`${year}${month}${day}`,time=Date.parse(`${iso}T00:00:00.000Z`);
+  return key<=today&&Number.isFinite(time)&&new Date(time).toISOString().slice(0,10)===iso;
+};
 const readings=new Map<string,{checkedAt:number;reading:CodexRateReading|null}>();
 const liveReadings=new Map<string,{stamp:string;reading:CodexLiveReading|null}>();
 const liveRefreshes=new Map<string,{stamp:string;promise:Promise<CodexLiveReading|null>}>();
@@ -35,8 +41,12 @@ export function latestCodexRateReading(since:number,home=codexDesktopHome()):Cod
   since=Math.max(since,login?.mtimeMs??since);
   const key=JSON.stringify([home,stamp,since]),now=Date.now(),cached=readings.get(key);
   if(cached&&now-cached.checkedAt<30_000)return cached.reading;
-  const day=new Date(since-86_400_000).toISOString().slice(0,10).replaceAll('-',''),root=join(home,'sessions'),files:Array<{path:string;mtime:number}>=[];
-  for(const y of dirs(root).filter(y=>/^\d{4}$/.test(y)&&y>=day.slice(0,4)))for(const m of dirs(join(root,y)).filter(m=>/^\d{2}$/.test(m)&&y+m>=day.slice(0,6)))for(const d of dirs(join(root,y,m)).filter(d=>/^\d{2}$/.test(d)&&y+m+d>=day)){
+  const today=new Date(now).toISOString().slice(0,10).replaceAll('-',''),root=join(home,'sessions'),files:Array<{path:string;mtime:number}>=[];
+  // Session folder dates identify rollout creation, not recent activity; include every valid
+  // non-future date and use file mtime plus event timestamps to select fresh readings.
+  for(const y of dirs(root).filter(y=>/^\\d{4}$/.test(y)&&y<=today.slice(0,4)))
+    for(const m of dirs(join(root,y)).filter(m=>/^\\d{2}$/.test(m)&&`${y}${m}`<=today.slice(0,6)))
+      for(const d of dirs(join(root,y,m)).filter(d=>validSessionDay(y,m,d,today))){
     try{for(const f of readdirSync(join(root,y,m,d),{withFileTypes:true}))if(f.isFile()&&f.name.endsWith('.jsonl')){
       const path=join(root,y,m,d,f.name),s=statSync(path);if(s.mtimeMs>since)files.push({path,mtime:s.mtimeMs});
     }}catch{/* a rollout may disappear during rotation */}
@@ -120,6 +130,7 @@ export function codexReadingReset(reading:CodexRateReading|null):number|null{
   return resets.length?Math.max(...resets):null;
 }
 export function codexRecovery(state:{reason:string;reportedAt:number;expiresAt:number;login?:CodexLoginStamp},home=codexDesktopHome(),now=Date.now()):{kind:'login'|'quota'|'expired';evidence:string}|null{
+  home=quotaHome(home);
   if(state.reason!=='quota'&&state.reason!=='login')return null;
   const stamp=codexLoginStamp(home);
   if(stamp&&loginChanged(state.login,state.reportedAt,stamp))return {kind:'login',evidence:`Codex login changed at ${new Date(stamp.mtimeMs).toISOString()} (auth.json saved after the outage was recorded)`};
