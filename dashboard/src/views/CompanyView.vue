@@ -1,7 +1,7 @@
 <template>
   <div class="company-page">
     <div v-if="error || loadError" class="banner banner--error" role="alert">{{ error || loadError }}</div>
-    <div v-if="notice" class="banner banner--ok">{{ notice }}</div>
+    <div v-if="notice" class="banner banner--ok" role="status">{{ notice }}</div>
 
     <!-- TIER 1: OWNER (CHỦ TỊCH) -->
     <section class="owner-card">
@@ -126,10 +126,10 @@
           <div class="boss-controls">
             <button
               class="btn btn--primary"
-              :disabled="controlsLocked || !boss.target || boss.isDefaultChair"
+              :disabled="controlsLocked || !boss.target || boss.isSelectedChair"
               @click="setChair(boss.target)"
             >
-              {{ boss.isDefaultChair ? "Đang làm Chair" : "Đặt làm Chair" }}
+              {{ boss.isSelectedChair ? "Đang làm Chair" : "Đặt làm Chair" }}
             </button>
             <button
               class="btn"
@@ -201,8 +201,8 @@
             <span>Ép mở chat nhân viên mới (mặc định tái dùng đúng nhân viên đã có context)</span>
           </label>
           <div class="delegate-btns">
-            <button class="btn" :disabled="busy || !form.task.trim()" @click="previewDelegate">Xem trước định tuyến</button>
-            <button class="btn btn--primary" :disabled="busy || !form.task.trim()" @click="sendDelegate">
+            <button class="btn" :disabled="controlsLocked || !form.task.trim()" @click="previewDelegate">Xem trước định tuyến</button>
+            <button class="btn btn--primary" :disabled="controlsLocked || !form.task.trim()" @click="sendDelegate">
               Giao việc ngay
             </button>
           </div>
@@ -376,7 +376,13 @@ function exactTarget(row: BossMetadata): BossTarget | undefined {
   if (!bossRole || !nonempty(row.agentId) || !nonempty(row.sessionId) ||
       !nonempty(row.identity) || !nonempty(row.projectPath)) return undefined;
   const codexTwin = bossRole === "codex" ? "desktop" : bossRole === "codex-cli" ? "cli" : undefined;
-  if (codexTwin && !nonempty(row.codexHome)) return undefined;
+  if (row.chatId !== undefined && row.chatId !== row.sessionId) return undefined;
+  if (codexTwin) {
+    if (!nonempty(row.codexHome)) return undefined;
+    const suffix = codexTwin === "desktop" ? "/.codex" : "/.codex-cli";
+    if (!(row.codexHome.startsWith("/") || row.codexHome.startsWith("~/")) ||
+        !row.codexHome.endsWith(suffix)) return undefined;
+  }
   return {
     bossRole, provider: bossRole === "codex-cli" ? "codex" : bossRole,
     codexTwin, codexHome: codexTwin && nonempty(row.codexHome) ? row.codexHome : undefined,
@@ -416,10 +422,20 @@ const bossCards = computed(() => {
     const options = [...targets.values()];
     const selected = selectedTargets[role];
     const target = selected ? targets.get(selected) : options.length === 1 ? options[0] : undefined;
+    const chair = data.value?.state?.defaultChair;
+    // A role badge is distinct from the exact selected session. Never disable
+    // selecting another session merely because its role already holds Chair.
+    const isSelectedChair = !!target && snapshotReady.value &&
+      canonicalRole(chair?.bossRole ?? chair?.role) === role &&
+      (chair?.sessionId ?? chair?.id) === target.sessionId &&
+      chair?.agentId === target.agentId && chair?.identity === target.identity &&
+      (chair?.projectPath ?? chair?.project) === target.projectPath &&
+      chair?.codexTwin === target.codexTwin && chair?.codexHome === target.codexHome;
     return {
       role, name: bossNames[role], title: typeof row?.title === "string" ? row.title : "",
       duties: typeof row?.duties === "string" ? row.duties : "",
       isDefaultChair: snapshotReady.value && row?.isDefaultChair === true,
+      isSelectedChair,
       resting: typeof row?.resting === "boolean" ? row.resting : undefined,
       targets: options, target,
     };
@@ -551,6 +567,9 @@ function resolveOfficeAgent(payload: OfficeEndpoint): BossMetadata {
   if (controlsLocked.value || !nonempty(payload.chatId) || !nonempty(payload.projectPath)) {
     throw new Error("Đích Office chưa được xác nhận.");
   }
+  if (payload.bossRole !== undefined && !canonicalRole(payload.bossRole)) {
+    throw new Error("Vai trò Office không hợp lệ.");
+  }
   const matches = records(data.value?.liveAgents).filter(row =>
     row.provider === payload.provider && row.projectPath === payload.projectPath &&
     (row.chatId ?? row.sessionId) === payload.chatId &&
@@ -566,6 +585,8 @@ function resolveOfficeAgent(payload: OfficeEndpoint): BossMetadata {
 
 async function onOfficeSetChair(payload: { role: string; id: string; project: string } & Partial<OfficeEndpoint>) {
   if (controlsLocked.value) return;
+  error.value = "";
+  notice.value = "";
   try {
     const provider = payload.role === "codex-cli" || payload.role === "codex-desktop" ? "codex" : payload.role;
     const row = resolveOfficeAgent({
@@ -636,6 +657,7 @@ async function onOfficeChatAgent(payload: OfficeEndpoint & { prompt: string }) {
 }
 
 async function previewDelegate() {
+  if (controlsLocked.value) return;
   busy.value = true;
   error.value = "";
   try {
@@ -649,6 +671,7 @@ async function previewDelegate() {
 }
 
 async function sendDelegate() {
+  if (controlsLocked.value) return;
   busy.value = true;
   error.value = "";
   notice.value = "";
