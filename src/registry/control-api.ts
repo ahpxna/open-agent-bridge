@@ -2,7 +2,7 @@ import express, {type Express, type Request, type Response} from 'express';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {existsSync, readFileSync} from 'node:fs';
+import {existsSync, readFileSync, realpathSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {NativeWorkflow, USER_UI, digest, type Plan, type Change, type NativeRoute} from '../gemini-web/native-workflow.js';
@@ -77,6 +77,11 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       id: a.agentId, agentId: a.agentId, sessionId: result.sessionId, identity: a.identity ?? 'global', projectPath: a.projectPath,
       status: connection(a), online: connection(a) === 'online', busy: null} : undefined;
   };
+  const samePath = (left: string | undefined, right: string | undefined) => {
+    if (!left || !right) return left === right;
+    try { return realpathSync(left) === realpathSync(right); }
+    catch { return resolve(left) === resolve(right); }
+  };
   function checkedProject(input: Binding) {
     if (input.project && input.projectPath && input.project !== input.projectPath) throw Error('Project selectors disagree');
     return input.projectPath ?? input.project;
@@ -90,7 +95,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     if (!path && !input.id && !input.agentId && !input.sessionId) throw Error('An exact project or chat ID is required');
     const matches = (await clients()).flatMap(a => {
       const b = bindingView(a);
-      return b && b.bossRole === role && b.identity === identity && (!path || b.projectPath === path) &&
+      return b && b.bossRole === role && b.identity === identity && (!path || samePath(b.projectPath, path)) &&
         (!input.id || b.agentId === input.id || b.sessionId === input.id) &&
         (!input.agentId || b.agentId === input.agentId) && (!input.sessionId || b.sessionId === input.sessionId) ? [{a, b}] : [];
     });
@@ -311,7 +316,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const before = router.list().find(r => r.source_key === input.key); if (!before) throw Error('Không có cặp chat');
     if (before.thread_id !== input.expectedThread) throw Error('Cặp chat đã đổi; tải lại');
     if (input.sessionId && input.sessionId !== input.threadId) throw Error('Session ID must equal the selected thread ID');
-    if (input.projectPath && input.projectPath !== before.cwd) throw Error('Selected project does not match the paired Claude route');
+    if (input.projectPath && !samePath(input.projectPath, before.cwd)) throw Error('Selected project does not match the paired Claude route');
     const role = input.bossRole ?? input.role ?? (input.codexTwin === 'cli' ? 'codex-cli' : input.codexTwin === 'desktop' ? 'codex' : undefined);
     if (role !== 'codex' && role !== 'codex-cli') throw Error('Pairing requires an explicit Codex Desktop or CLI role');
     const {b: binding} = await selectBoss(role, {...input, identity: input.identity ?? 'global',
@@ -430,8 +435,14 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     });
     const projects = [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])];
     const debug = company.recentDebug(20);
+    const officeState = {...state, projectChairs: {...state.projectChairs}};
+    for (const [path, roles] of Object.entries(roster.projects)) {
+      if (roles.gemini && !officeState.projectChairs[path]) {
+        officeState.projectChairs[path] = {role: 'gemini', id: normalizeBossId('gemini', roles.gemini)};
+      }
+    }
     const {liveAgents, liveActivity, activeProjects} = collectLiveOfficeState({
-      home, runtimeDir: runtime, state, clients: allClients, debugEvents: debug, identity: 'global',
+      home, runtimeDir: runtime, state: officeState, clients: allClients, debugEvents: debug, identity: 'global',
     } as Parameters<typeof collectLiveOfficeState>[0] & {identity?: string});
     const homes = configuredCodexHomes(codexEnv);
     type OfficeAgent = (typeof liveAgents)[number] & {
@@ -439,10 +450,6 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       sessionId?: string; agentId?: string; status?: string;
     };
     const officeAgents = liveAgents as unknown as OfficeAgent[];
-    const samePath = (left: string | undefined, right: string | undefined) => {
-      if (!left || !right) return left === right;
-      return resolve(left) === resolve(right);
-    };
     const enrichedLiveAgents = officeAgents.map(agent => {
       const registered = bindings.filter(({a,b}) => agent.kind === 'boss' && agent.provider === b.provider &&
         agent.identity === b.identity && samePath(agent.projectPath, b.projectPath) && agent.agentId === a.agentId &&
