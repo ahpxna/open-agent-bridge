@@ -180,6 +180,22 @@ describe("ClientDirectory", () => {
     expect(directory.offline(new Set(), "team").map((c) => c.agentId)).toEqual(["client-claude-code-team"]);
   });
 
+  it("delivers verified Claude reconnects once without claiming an unknown explicit target", () => {
+    const session = { provider: "claude" as const, sessionId: "11111111-1111-4111-8111-111111111111" };
+    const sessionKey = `claude:${session.sessionId}`;
+    const oldId = "client-claude-code-old";
+    const newId = "client-claude-code-new";
+    directory.record(chat(oldId, "/w/appos", { sessionContext: session }), 100);
+    directory.enqueueOfflineMessage({ messageId: "known", conversationId: "conv", toAgentId: oldId, sessionKey, createdAt: 101 });
+    directory.enqueueOfflineMessage({ messageId: "unknown", conversationId: "conv", toAgentId: "unknown-target", sessionKey, createdAt: 102 });
+    directory.record(chat(newId, "/w/appos/moved", { sessionContext: session }), 200);
+    expect(directory.offline(new Set(), "global").map(c => c.agentId)).toEqual([newId]);
+    const claim = { agentId: newId, ...session, identity: "global" };
+    expect(directory.claimOfflineMessages(claim).map(r => r.messageId)).toEqual(["known"]);
+    expect(directory.claimOfflineMessages(claim)).toEqual([]);
+    expect(directory.isQueuedOffline("unknown")).toBe(true);
+  });
+
   it("notes the last time a chat was seen, at most every ten minutes unless forced, and forgets old chats", () => {
     directory.record(chat("client-claude-code-a", "/w/a"), 0);
     directory.touch("client-claude-code-a", 60_000);
