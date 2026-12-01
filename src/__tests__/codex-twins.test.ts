@@ -179,16 +179,50 @@ describe('Codex desktop and CLI twins', () => {
     expect(store.get(realCliId)?.agentId).toBe(realCliId);
 
     // R2: ClientDirectory keeps both twins & identities distinct and never lets Desktop steal CLI offline messages.
-    const dir = new ClientDirectory(join(h.root, 'dir.sqlite'), {discovery: false});
+    const dir = new ClientDirectory(':memory:', {discovery: false});
     try {
       dir.record(desktopEntry, 1);
       dir.record(cliEntry, 2);
       const off = dir.offline(new Set());
       expect(off.map(c => c.agentId).sort()).toEqual([realCliId, realDesktopId].sort());
       expect(dir.findOfflineById(realDesktopId)?.agentId).toBe(realDesktopId);
+      const desktopClaim = {agentId: realDesktopId, provider: 'codex' as const, sessionId: bothId, codexTwin: 'desktop' as const, codexHome: h.desktop, cwd: h.root, identity: 'global'};
+      const cliClaim = {...desktopClaim, agentId: realCliId, codexTwin: 'cli' as const, codexHome: h.cli};
+
+      // A session key (bare OR scoped) never substitutes for an explicit destination.
+      dir.enqueueOfflineMessage({messageId: 'm-unresolved', conversationId: 'conv-1', toAgentId: 'old-unresolved-target', sessionKey: `codex:${bothId}`, createdAt: 8});
+      dir.enqueueOfflineMessage({messageId: 'm-expired', conversationId: 'conv-1', toAgentId: 'expired-other-identity-target', sessionKey: `codex:desktop:${bothId}`, createdAt: 9});
+      dir.enqueueOfflineMessage({messageId: 'm-desktop-only', conversationId: 'conv-1', toAgentId: realDesktopId, sessionKey: `codex:desktop:${bothId}`, createdAt: 9});
+      const legacyClaim = {agentId: 'legacy-caller', provider: 'codex' as const, sessionId: bothId, cwd: h.root, identity: 'global'};
+      expect(dir.claimOfflineMessages(legacyClaim)).toEqual([]);
+      // Even the legacy ID that collides with Desktop cannot bypass an ambiguous twin.
+      expect(dir.claimOfflineMessages({...legacyClaim, agentId: realLegacyId})).toEqual([]);
+      expect(dir.claimOfflineMessages({...desktopClaim, codexHome: h.cli})).toEqual([]);
+      expect(dir.claimOfflineMessages({...desktopClaim, identity: 'other'})).toEqual([]);
+      expect(dir.claimOfflineMessages(desktopClaim).map(r => r.messageId)).toEqual(['m-desktop-only']);
+      expect(dir.claimOfflineMessages(desktopClaim)).toEqual([]);
+      expect(dir.isQueuedOffline('m-unresolved')).toBe(true);
+      expect(dir.isQueuedOffline('m-expired')).toBe(true);
+
       dir.enqueueOfflineMessage({messageId: 'm-cli-only', conversationId: 'conv-1', toAgentId: realCliId, sessionKey: `codex:${bothId}`, createdAt: 10});
       expect(dir.claimOfflineMessages({agentId: realDesktopId, provider: 'codex', sessionId: bothId, codexTwin: 'desktop', cwd: h.root, identity: 'global'})).toEqual([]);
       expect(dir.claimOfflineMessages({agentId: realCliId, provider: 'codex', sessionId: bothId, codexTwin: 'cli', cwd: h.root, identity: 'global'}).map(r => r.messageId)).toEqual(['m-cli-only']);
+      expect(dir.claimOfflineMessages(cliClaim)).toEqual([]);
+      expect(dir.isQueuedOffline('m-unresolved')).toBe(true);
+      expect(dir.isQueuedOffline('m-expired')).toBe(true);
+
+      // A reconnect under a different generated ID retains the old binding until delivery.
+      const movedCwd = join(h.root, 'moved');
+      const movedId = buildStableClientAgentId('codex-mcp-client', movedCwd, 'global', bothId, 'desktop');
+      dir.enqueueOfflineMessage({messageId: 'm-reconnect', conversationId: 'conv-1', toAgentId: realDesktopId, sessionKey: `codex:desktop:${bothId}`, createdAt: 11});
+      dir.record({...desktopEntry, agentId: movedId, projectPath: movedCwd}, 5);
+      const movedClaim = {...desktopClaim, agentId: movedId, cwd: movedCwd, codexHome: h.desktop + '/../desktop'};
+      expect(dir.claimOfflineMessages({...movedClaim, codexHome: h.cli})).toEqual([]);
+      expect(dir.claimOfflineMessages(cliClaim)).toEqual([]);
+      expect(dir.claimOfflineMessages(movedClaim).map(r => r.messageId)).toEqual(['m-reconnect']);
+      expect(dir.claimOfflineMessages(movedClaim)).toEqual([]);
+      expect(dir.isQueuedOffline('m-unresolved')).toBe(true);
+      expect(dir.isQueuedOffline('m-expired')).toBe(true);
       // Same twin/UUID under two different identities must not evict each other.
       const idA = buildStableClientAgentId('codex-mcp-client', h.root, 'project-a', desktopId, 'desktop');
       const idB = buildStableClientAgentId('codex-mcp-client', h.root, 'project-b', desktopId, 'desktop');
