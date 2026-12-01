@@ -1,8 +1,9 @@
 import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {CompanyInstincts, type InstinctHint} from './company-instincts.js';
+import type {BossRole} from './boss-roles.js';
 
-export type BossRole = 'claude' | 'codex' | 'gemini';
+export type {BossRole};
 export type StaffProvider = 'chatgpt' | 'gemini-chat';
 export type AutoTool = '@github' | '@websearch' | '@browser';
 

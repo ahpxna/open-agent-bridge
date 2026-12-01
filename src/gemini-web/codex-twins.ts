@@ -1,4 +1,4 @@
-import {appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, type Stats} from 'node:fs';
+import {appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, type Stats} from 'node:fs';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {codexCliHome, codexDesktopHome} from './codex-quota.js';
@@ -12,6 +12,53 @@ export type CodexTwinProvider='codex'|'codex-cli';
 export const twinProvider=(t:CodexTwin):CodexTwinProvider=>t==='cli'?'codex-cli':'codex';
 export const twinHome=(t:CodexTwin,env:NodeJS.ProcessEnv=process.env)=>t==='cli'?codexCliHome(env):codexDesktopHome(env);
 export const twinTitle=(t:CodexTwin)=>t==='cli'?'Codex CLI':'Codex desktop';
+/** Canonicalizes a Codex home path: realpath when present on disk, resolve otherwise. */
+export function canonicalCodexHome(path:string):string{
+  const resolved=resolve(path);
+  try{return existsSync(resolved)?realpathSync(resolved):resolved;}
+  catch{return resolved;}
+}
+/** Canonical configured Desktop and CLI homes; fails closed if both resolve to the same directory. */
+export function configuredCodexHomes(env:NodeJS.ProcessEnv=process.env):{desktop:string;cli:string}{
+  const desktop=canonicalCodexHome(codexDesktopHome(env));
+  const cli=canonicalCodexHome(codexCliHome(env));
+  if(desktop===cli)throw Error(`Codex desktop and CLI homes resolve to the same directory: ${desktop}`);
+  return {desktop,cli};
+}
+/** Maps a home path to its configured Codex twin, or undefined if outside the two configured homes. */
+export function codexTwinForHome(home:string,env:NodeJS.ProcessEnv=process.env):CodexTwin|undefined{
+  const canonical=canonicalCodexHome(home);
+  const homes=configuredCodexHomes(env);
+  if(canonical===homes.desktop)return 'desktop';
+  if(canonical===homes.cli)return 'cli';
+  return undefined;
+}
+export type CodexTwinHomeValidation =
+  | {ok:true;twin?:CodexTwin;home?:string}
+  | {ok:false;reason:'unknown_codex_home'|'twin_home_mismatch'|'codex_home_collision';detail:string};
+/** Validates optional codexTwin/codexHome metadata against the two configured homes. */
+export function validateCodexTwinHome(
+  twin:CodexTwin|undefined,
+  home:string|undefined,
+  env:NodeJS.ProcessEnv=process.env,
+):CodexTwinHomeValidation{
+  let homes:{desktop:string;cli:string};
+  try{homes=configuredCodexHomes(env);}
+  catch(error){return {ok:false,reason:'codex_home_collision',detail:error instanceof Error?error.message:String(error)};}
+  if(home!==undefined){
+    const canonical=canonicalCodexHome(home);
+    const matched:CodexTwin|undefined=canonical===homes.desktop?'desktop':canonical===homes.cli?'cli':undefined;
+    if(!matched)return {ok:false,reason:'unknown_codex_home',detail:`Codex home "${canonical}" is not one of the configured homes`};
+    if(twin!==undefined&&twin!==matched){
+      return {ok:false,reason:'twin_home_mismatch',detail:`codexTwin "${twin}" conflicts with codexHome "${canonical}" (${matched})`};
+    }
+    return {ok:true,twin:matched,home:canonical};
+  }
+  if(twin!==undefined){
+    return {ok:true,twin,home:twin==='cli'?homes.cli:homes.desktop};
+  }
+  return {ok:true};
+}
 /** The CLI twin exists once it has its own login. */
 export const codexCliTwinReady=(env:NodeJS.ProcessEnv=process.env)=>existsSync(join(codexCliHome(env),'auth.json'));
 /** Headless runs use the CLI twin, so they never spend the desktop account's quota. A CODEX_HOME

@@ -19,7 +19,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createHash } from "node:crypto";
-import { sessionContext, localThreads, worktreeOrigin } from '../gemini-web/session-router.js';
+import { sessionContext, localThreads, resolveCodexThreadOrigin, worktreeOrigin } from '../gemini-web/session-router.js';
 import { canonicalize } from '../gemini-web/codex-policy.js';
 import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -558,7 +558,9 @@ export class McpAgentBridge {
       const thread=await localThreads(process.env.OAB_CODEX_BINARY??'codex').read(id).catch((error)=>{const found=codexRolloutThread(id);if(!found)throw error;return found;});
       if(thread.id!==id)throw Error('Codex returned a different thread');
       const agentId=buildStableClientAgentId(old.clientInfo!.clientName,thread.cwd,old.identity,id);
-      const updated={...old,agentId,projectPath:thread.cwd,projectName:basename(thread.cwd),originPath:worktreeOrigin(thread.cwd),sessionContext:{provider:'codex' as const,sessionId:id}};
+      const origin=resolveCodexThreadOrigin(id);
+      const twinMeta=origin.status==='resolved'?{codexTwin:origin.twin,codexHome:origin.home}:{};
+      const updated={...old,agentId,projectPath:thread.cwd,projectName:basename(thread.cwd),originPath:worktreeOrigin(thread.cwd),sessionContext:{provider:'codex' as const,sessionId:id,...twinMeta}};
       await this.channelRuntime.deactivateClient();
       this.clientAgentId=agentId;this.resolvedProjectPath=thread.cwd;this.clientRegistration=updated;
       await this.channelRuntime.activateClient(updated);

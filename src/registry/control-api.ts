@@ -282,7 +282,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   get('/company', async () => {
     const state = company.readState();
     const allClients = await clients();
-    const onlineProviders = new Set(allClients.filter(c => !('offline' in c && c.offline)).map(c => c.sessionContext?.provider ?? (c.agentId.startsWith('client-chatgpt-') ? 'chatgpt' : '')));
+    const onlineProviders = new Set<string>(allClients.filter(c => !('offline' in c && c.offline)).map(c => c.sessionContext?.provider ?? (c.agentId.startsWith('client-chatgpt-') ? 'chatgpt' : '')));
     const projects = [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])];
     const debug = company.recentDebug(20);
     const {liveAgents, liveActivity, activeProjects} = collectLiveOfficeState({

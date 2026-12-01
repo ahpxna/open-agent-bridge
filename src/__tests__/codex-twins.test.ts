@@ -5,8 +5,13 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {agyLimitLine} from '../gemini-web/antigravity-run.js';
 import {codexLimitLine, runCodex} from '../gemini-web/codex-run.js';
 import {codexTwinLinks, defaultCodexTwin, linkCodexTwin, missingTomlTables} from '../gemini-web/codex-twins.js';
+import {normalizeBossRole} from '../gemini-web/boss-roles.js';
+import {resolveLegacyBossBinding} from '../gemini-web/company-roster.js';
+import {classifyRegistrationBossRole, resolveCodexThreadOrigin, sessionContext} from '../gemini-web/session-router.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
+import {AgentStore} from '../registry/store.js';
+import type {AgentRegistration} from '../types/messages.js';
 
 const clean: Array<() => void> = [];
 afterEach(() => { vi.unstubAllEnvs(); while (clean.length) clean.pop()!(); });
@@ -97,5 +102,53 @@ describe('Codex desktop and CLI twins', () => {
       expect(refused).not.toHaveBeenCalled();
     } finally { quiet.forEach(s => s.mockRestore()); }
     expect(existsSync(join(h.cli, 'auth.json'))).toBe(true);
+  });
+
+  it('classifies Desktop vs CLI registrations, guards UUID collisions, and fails closed on legacy/ambiguous bindings', () => {
+    const h = homes();
+    const env = {CODEX_HOME: h.desktop, OAB_CODEX_CLI_HOME: h.cli};
+    vi.stubEnv('CODEX_HOME', h.desktop);
+    vi.stubEnv('OAB_CODEX_CLI_HOME', h.cli);
+    const writeRollout = (home: string, id: string, cwd: string) => {
+      const dir = join(home, 'sessions', '2026', '11', '30');
+      mkdirSync(dir, {recursive: true});
+      writeFileSync(join(dir, `rollout-2026-11-30-${id}.jsonl`), JSON.stringify({type: 'session_meta', payload: {id, cwd}}) + '\n');
+    };
+    const desktopId = '11111111-1111-4111-8111-111111111111';
+    const cliId = '22222222-2222-4222-8222-222222222222';
+    const bothId = '33333333-3333-4333-8333-333333333333';
+    const missingId = '44444444-4444-4444-8444-444444444444';
+    writeRollout(h.desktop, desktopId, h.root);
+    writeRollout(h.cli, cliId, h.root);
+    writeRollout(h.desktop, bothId, h.root);
+    writeRollout(h.cli, bothId, h.root);
+
+    expect(normalizeBossRole('codex-desktop')).toBe('codex');
+    expect(normalizeBossRole('codex-cli')).toBe('codex-cli');
+    expect(sessionContext({OAB_CODEX_CLI_HOME: h.cli, CODEX_THREAD_ID: cliId, CODEX_HOME: h.cli}, 'codex')).toMatchObject({codexTwin: 'cli'});
+    expect(sessionContext({OAB_CODEX_CLI_HOME: h.cli, CODEX_THREAD_ID: missingId}, 'codex')).toEqual({provider: 'codex', sessionId: missingId});
+
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: desktopId, codexTwin: 'desktop', codexHome: h.desktop}}, {env})).toMatchObject({ok: true, role: 'codex', twin: 'desktop'});
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: 'cli', codexHome: h.cli}}, {env})).toMatchObject({ok: true, role: 'codex-cli', twin: 'cli'});
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: 'desktop', codexHome: h.cli}}, {env})).toMatchObject({ok: false, reason: 'twin_home_mismatch'});
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: bothId}}, {env})).toMatchObject({ok: false, reason: 'ambiguous_codex_twin'});
+    expect(classifyRegistrationBossRole({sessionContext: {provider: 'codex', sessionId: missingId}}, {env})).toMatchObject({ok: false, reason: 'unresolved_codex_twin'});
+
+    expect(resolveCodexThreadOrigin(bothId, {env})).toMatchObject({status: 'ambiguous'});
+    expect(resolveLegacyBossBinding('codex', desktopId, {env})).toMatchObject({status: 'ok', role: 'codex', twin: 'desktop'});
+    expect(resolveLegacyBossBinding('codex', cliId, {env})).toMatchObject({status: 'mismatch', suggestedRole: 'codex-cli', twin: 'cli'});
+    expect(resolveLegacyBossBinding('codex', bothId, {env})).toMatchObject({status: 'ambiguous'});
+    expect(resolveLegacyBossBinding('codex', missingId, {env})).toMatchObject({status: 'unresolved'});
+
+    const store = new AgentStore();
+    const base: AgentRegistration = {
+      agentId: 'a', name: 'proj', url: '', wsUrl: '', port: 0, projectPath: h.root, projectName: 'proj', projectType: 'node',
+      registeredAt: 1, entryType: 'client', identity: 'global', clientInfo: {clientName: 'codex-mcp-client', clientVersion: '1'},
+      card: {name: 'proj', description: '', url: '', version: '1', protocolVersion: '0.3.0', defaultInputModes: ['text'], defaultOutputModes: ['text'], capabilities: {streaming: false, pushNotifications: false, stateTransitionHistory: false}, skills: []},
+    };
+    store.register({...base, agentId: 'codex-d', sessionContext: {provider: 'codex', sessionId: bothId, codexTwin: 'desktop', codexHome: h.desktop}});
+    store.register({...base, agentId: 'codex-c', sessionContext: {provider: 'codex', sessionId: bothId, codexTwin: 'cli', codexHome: h.cli}});
+    expect(store.list().map(a => a.agentId).sort()).toEqual(['codex-c', 'codex-d']);
+    expect(() => store.register({...base, agentId: 'bad', sessionContext: {provider: 'codex', sessionId: cliId, codexTwin: 'desktop', codexHome: h.cli}})).toThrow(/twin_home_mismatch/);
   });
 });

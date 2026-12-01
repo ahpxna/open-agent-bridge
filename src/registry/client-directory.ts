@@ -120,7 +120,21 @@ export class ClientDirectory {
   record(entry: RegistryEntry, at = Date.now()): void {
     if (!ClientDirectory.isChat(entry)) return;
     const sessionKey = entry.sessionContext ? `${entry.sessionContext.provider}:${entry.sessionContext.sessionId}` : null;
-    if (sessionKey) this.db.prepare("DELETE FROM known_clients WHERE session_key = ? AND agent_id != ?").run(sessionKey, entry.agentId);
+    if (sessionKey) {
+      // Only replace older rows of the same twin/home so a colliding UUID in the other twin is never evicted.
+      const existing = this.db.prepare("SELECT agent_id, payload_json FROM known_clients WHERE session_key = ? AND agent_id != ?")
+        .all(sessionKey, entry.agentId) as Array<{ agent_id: string; payload_json: string }>;
+      for (const row of existing) {
+        let prevTwin = "";
+        try {
+          const parsed = JSON.parse(row.payload_json) as { sessionContext?: { codexTwin?: string } };
+          prevTwin = parsed.sessionContext?.codexTwin ?? "";
+        } catch { /* ignore */ }
+        if (entry.sessionContext?.provider !== "codex" || prevTwin === (entry.sessionContext.codexTwin ?? "")) {
+          this.db.prepare("DELETE FROM known_clients WHERE agent_id = ?").run(row.agent_id);
+        }
+      }
+    }
     const { lastHeartbeat: _heartbeat, healthy: _healthy, ...registration } = entry;
     this.db.prepare(`
       INSERT INTO known_clients (agent_id, session_key, last_seen, payload_json) VALUES (?, ?, ?, ?)
@@ -191,6 +205,9 @@ export class ClientDirectory {
             ...registration.sessionContext,
             ...(disc?.sessionContext?.title && !registration.sessionContext.title
               ? { title: disc.sessionContext.title }
+              : {}),
+            ...(disc?.sessionContext?.codexTwin && !registration.sessionContext.codexTwin && !registration.sessionContext.codexHome
+              ? { codexTwin: disc.sessionContext.codexTwin, ...(disc.sessionContext.codexHome ? { codexHome: disc.sessionContext.codexHome } : {}) }
               : {}),
           }
         : disc?.sessionContext;

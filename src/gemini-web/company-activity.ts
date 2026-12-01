@@ -185,9 +185,9 @@ export function collectLiveOfficeState(opts: {
     projectSet.add(pName);
     ensureAgent({
       id: `${chair.role}:${pKey}`,
-      name: chair.role === 'gemini' ? 'Gemini' : chair.role === 'codex' ? 'Codex' : 'Claude',
+      name: chair.role === 'gemini' ? 'Gemini' : chair.role === 'codex-cli' ? 'Codex CLI' : chair.role === 'codex' ? 'Codex' : 'Claude',
       kind: 'boss',
-      provider: chair.role,
+      provider: chair.role === 'codex-cli' ? 'codex' : chair.role,
       roleLabel: 'CHAIR',
       projectName: pName,
       projectPath: pPath,

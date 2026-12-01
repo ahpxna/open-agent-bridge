@@ -433,8 +433,12 @@ export class RegistryServer {
     // Register an agent
     this.app.post("/agents", (req, res) => {
       const registration = req.body as AgentRegistration;
-      const entry = this.store.register(registration);
-      res.status(201).json(entry);
+      try {
+        const entry = this.store.register(registration);
+        res.status(201).json(entry);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Invalid agent registration" });
+      }
     });
 
     // Deregister an agent

@@ -10,26 +10,166 @@ import type { AgentRegistration } from '../types/messages.js';
 import { codexDaemonSocketPath } from '../client/codex-daemon-socket.js';
 import { findRollout, firstLine } from './codex-handoff.js';
 import { codexCliHome, codexDesktopHome } from './codex-quota.js';
+import { canonicalCodexHome, codexTwinForHome, configuredCodexHomes, validateCodexTwinHome, type CodexTwin } from './codex-twins.js';
+import { codexTwinToBossRole, type BossRole } from './boss-roles.js';
 
-/** A Codex CLI twin chat (headless `oab codex run`) lives in its own home, which the desktop
- * app-server cannot load ("thread not loaded"); its persisted session record names its id and folder. */
-export function cliThreadMeta(thread:string):{id:string;cwd:string}|undefined{
-  // A thread's id and folder never change: found once, it is not looked up on every tick again.
-  const known=cliMetaCache.get(thread);if(known)return known;
-  if(findRollout(thread,codexDesktopHome()))return undefined;
-  const path=findRollout(thread,codexCliHome());if(!path)return undefined;
-  try{const meta=JSON.parse(firstLine(path))?.payload;
-    if(typeof meta?.id!=='string'||typeof meta?.cwd!=='string')return undefined;
-    const hit={id:meta.id as string,cwd:meta.cwd as string};cliMetaCache.set(thread,hit);return hit;}catch{return undefined;}
+export type CodexThreadOrigin =
+  | { status: 'resolved'; twin: CodexTwin; home: string; id: string; cwd: string }
+  | { status: 'ambiguous'; homes: string[]; reason: string }
+  | { status: 'not_found'; reason: string }
+  | { status: 'mismatch'; reason: string };
+
+const threadMetaCache = new Map<string, { id: string; cwd: string } | 'mismatch'>();
+
+function readRolloutMetaInHome(thread: string, canonicalHome: string): { id: string; cwd: string } | 'mismatch' | undefined {
+  const key = `${canonicalHome}\0${thread}`;
+  if (threadMetaCache.has(key)) return threadMetaCache.get(key);
+  const path = findRollout(thread, canonicalHome);
+  if (!path) return undefined;
+  try {
+    const meta = JSON.parse(firstLine(path))?.payload;
+    if (typeof meta?.id !== 'string' || typeof meta?.cwd !== 'string') return 'mismatch';
+    if (meta.id.toLowerCase() !== thread.toLowerCase()) {
+      threadMetaCache.set(key, 'mismatch');
+      return 'mismatch';
+    }
+    const hit = { id: meta.id as string, cwd: meta.cwd as string };
+    threadMetaCache.set(key, hit);
+    return hit;
+  } catch {
+    return 'mismatch';
+  }
 }
-const cliMetaCache=new Map<string,{id:string;cwd:string}>();
+
+/** Explicit, fail-closed rollout origin lookup across both configured Codex homes.
+ *  Never prefers Desktop on collision; verifies payload.id === thread and caches by canonical home + sessionId. */
+export function resolveCodexThreadOrigin(
+  thread: string,
+  opts: { env?: NodeJS.ProcessEnv; desktopHome?: string; cliHome?: string } = {},
+): CodexThreadOrigin {
+  const env = opts.env ?? process.env;
+  let desktop: string;
+  let cli: string;
+  try {
+    if (opts.desktopHome || opts.cliHome) {
+      desktop = canonicalCodexHome(opts.desktopHome ?? codexDesktopHome(env));
+      cli = canonicalCodexHome(opts.cliHome ?? codexCliHome(env));
+      if (desktop === cli) {
+        return { status: 'ambiguous', homes: [desktop], reason: `Codex desktop and CLI homes resolve to the same directory: ${desktop}` };
+      }
+    } else {
+      ({ desktop, cli } = configuredCodexHomes(env));
+    }
+  } catch (error) {
+    return { status: 'ambiguous', homes: [], reason: error instanceof Error ? error.message : String(error) };
+  }
+  const dMeta = readRolloutMetaInHome(thread, desktop);
+  const cMeta = readRolloutMetaInHome(thread, cli);
+  if (dMeta === 'mismatch' || cMeta === 'mismatch') {
+    return { status: 'mismatch', reason: `Rollout payload.id does not match requested thread ${thread}` };
+  }
+  if (dMeta && cMeta) {
+    return { status: 'ambiguous', homes: [desktop, cli], reason: `Thread ${thread} exists in both Desktop and CLI Codex homes` };
+  }
+  if (dMeta) return { status: 'resolved', twin: 'desktop', home: desktop, id: dMeta.id, cwd: dMeta.cwd };
+  if (cMeta) return { status: 'resolved', twin: 'cli', home: cli, id: cMeta.id, cwd: cMeta.cwd };
+  return { status: 'not_found', reason: `No verified rollout found for thread ${thread} in configured Codex homes` };
+}
+
+/** Compatibility wrapper: returns CLI thread metadata only when uniquely resolved to CLI home. */
+export function cliThreadMeta(thread: string): { id: string; cwd: string } | undefined {
+  const origin = resolveCodexThreadOrigin(thread);
+  return origin.status === 'resolved' && origin.twin === 'cli' ? { id: origin.id, cwd: origin.cwd } : undefined;
+}
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export interface SessionContext { provider: 'claude' | 'codex'; sessionId: string; transcriptPath?: string; title?: string; }
+export interface SessionContext {
+  provider: 'claude' | 'codex';
+  sessionId: string;
+  transcriptPath?: string;
+  title?: string;
+  codexTwin?: CodexTwin;
+  codexHome?: string;
+}
+
+export type RegistrationBossClassification =
+  | { ok: true; role: BossRole; provider: 'claude' | 'codex'; twin?: CodexTwin; home?: string; sessionId: string }
+  | {
+      ok: false;
+      reason:
+        | 'missing_session'
+        | 'unsupported_provider'
+        | 'unknown_codex_home'
+        | 'twin_home_mismatch'
+        | 'codex_home_collision'
+        | 'ambiguous_codex_twin'
+        | 'unresolved_codex_twin';
+      detail: string;
+    };
+
+/** Shared fail-closed classifier turning a registration into a canonical BossRole (or explicit unresolved reason). */
+export function classifyRegistrationBossRole(
+  reg: Pick<AgentRegistration, 'sessionContext'>,
+  opts: { env?: NodeJS.ProcessEnv; desktopHome?: string; cliHome?: string } = {},
+): RegistrationBossClassification {
+  const ctx = reg.sessionContext;
+  if (!ctx?.sessionId) {
+    return { ok: false, reason: 'missing_session', detail: 'Registration has no sessionContext.sessionId' };
+  }
+  if (ctx.provider === 'claude') {
+    return { ok: true, role: 'claude', provider: 'claude', sessionId: ctx.sessionId };
+  }
+  if (ctx.provider !== 'codex') {
+    return { ok: false, reason: 'unsupported_provider', detail: `Unsupported provider: ${String(ctx.provider)}` };
+  }
+  if (ctx.codexTwin !== undefined || ctx.codexHome !== undefined) {
+    const checked = validateCodexTwinHome(ctx.codexTwin, ctx.codexHome, opts.env);
+    if (!checked.ok) return { ok: false, reason: checked.reason, detail: checked.detail };
+    if (checked.twin && checked.home) {
+      return {
+        ok: true,
+        role: codexTwinToBossRole(checked.twin),
+        provider: 'codex',
+        twin: checked.twin,
+        home: checked.home,
+        sessionId: ctx.sessionId,
+      };
+    }
+  }
+  // Legacy Codex registration without twin/home metadata: verify exact thread in configured homes (fail-closed).
+  const origin = resolveCodexThreadOrigin(ctx.sessionId, opts);
+  if (origin.status === 'resolved') {
+    return {
+      ok: true,
+      role: codexTwinToBossRole(origin.twin),
+      provider: 'codex',
+      twin: origin.twin,
+      home: origin.home,
+      sessionId: ctx.sessionId,
+    };
+  }
+  if (origin.status === 'ambiguous') {
+    return { ok: false, reason: 'ambiguous_codex_twin', detail: origin.reason };
+  }
+  return { ok: false, reason: 'unresolved_codex_twin', detail: origin.reason };
+}
+
 /** Child environment identifies the owning session. Never infer it from cwd or recency. */
 export function sessionContext(env: NodeJS.ProcessEnv = process.env, provider?: 'claude' | 'codex'): SessionContext | undefined {
   const codex = env.CODEX_THREAD_ID ?? env.AGENT_BRIDGE_CODEX_THREAD_ID;
-  if (provider!=='claude' && codex && uuid.test(codex)) return {provider:'codex',sessionId:codex};
+  if (provider !== 'claude' && codex && uuid.test(codex)) {
+    if (env.CODEX_HOME?.trim()) {
+      const home = canonicalCodexHome(env.CODEX_HOME);
+      let twin: CodexTwin | undefined;
+      try { twin = codexTwinForHome(home, env); } catch { twin = undefined; }
+      return { provider: 'codex', sessionId: codex, codexHome: home, ...(twin ? { codexTwin: twin } : {}) };
+    }
+    const origin = resolveCodexThreadOrigin(codex, { env });
+    if (origin.status === 'resolved') {
+      return { provider: 'codex', sessionId: codex, codexTwin: origin.twin, codexHome: origin.home };
+    }
+    return { provider: 'codex', sessionId: codex };
+  }
   if(provider==='codex')return undefined;
   const log = env.CLAUDE_CODE_SESSION_LOG;
   const id = log && uuid.test(basename(log,'.jsonl')) ? basename(log,'.jsonl') : env.CLAUDE_CODE_SESSION_ID?.replace(/^local_/, '');

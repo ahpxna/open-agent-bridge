@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { worktreeOrigin as resolveWorktreeOrigin } from "../gemini-web/session-router.js";
+import { canonicalCodexHome, codexTwinForHome, type CodexTwin } from "../gemini-web/codex-twins.js";
 import { defaultCodexRoots } from "./chat-wake.js";
 import type { OfflineClient } from "../types/messages.js";
 
@@ -20,6 +21,8 @@ export interface DiscoveredChat {
   originProject?: string;
   gitBranch?: string;
   title?: string;
+  codexTwin?: CodexTwin;
+  codexHome?: string;
   lastActivity: number;
   agentId: string;
 }
@@ -166,11 +169,21 @@ export class ChatDiscovery {
     };
 
     const claudeChats = this.scanClaudeTranscripts(claudeRoot, cutoff, resolveOrigin);
-    // A thread lives in one Codex home; the first home that lists it wins.
-    const seenThreads = new Set<string>();
-    const codexChats = codexRoots.flatMap((root) =>
-      this.scanCodexThreads(root, cutoff, resolveOrigin).filter((chat) => !seenThreads.has(chat.sessionId) && seenThreads.add(chat.sessionId)),
-    );
+    // Detect cross-home UUID collisions instead of silently preferring Desktop.
+    const byThread = new Map<string, DiscoveredChat>();
+    for (const root of codexRoots) {
+      for (const chat of this.scanCodexThreads(root, cutoff, resolveOrigin)) {
+        const prev = byThread.get(chat.sessionId);
+        if (!prev) {
+          byThread.set(chat.sessionId, chat);
+        } else if (prev.codexHome !== chat.codexHome) {
+          // Collision across two Codex homes: clear twin/home metadata so classifier fails closed.
+          const { codexTwin: _t, codexHome: _h, ...rest } = prev;
+          byThread.set(chat.sessionId, rest);
+        }
+      }
+    }
+    const codexChats = [...byThread.values()];
 
     const combined = [...claudeChats, ...codexChats];
     combined.sort((a, b) => b.lastActivity - a.lastActivity);
@@ -217,6 +230,8 @@ export class ChatDiscovery {
         provider: chat.provider,
         sessionId: chat.sessionId,
         ...(chat.title ? { title: chat.title } : {}),
+        ...(chat.codexTwin ? { codexTwin: chat.codexTwin } : {}),
+        ...(chat.codexHome ? { codexHome: chat.codexHome } : {}),
       },
       lastHeartbeat: chat.lastActivity,
       healthy: false,
@@ -464,6 +479,17 @@ export class ChatDiscovery {
       mergeInto(meta);
     }
 
+    let twin: CodexTwin | undefined;
+    let home: string | undefined;
+    try {
+      const matched = codexTwinForHome(codexRoot);
+      if (matched) {
+        twin = matched;
+        home = canonicalCodexHome(codexRoot);
+      }
+    } catch {
+      // Keep undefined when configured homes collide.
+    }
     const result: DiscoveredChat[] = [];
     for (const meta of merged.values()) {
       if (!meta.sessionId || !meta.cwd || meta.hidden) continue;
@@ -477,6 +503,8 @@ export class ChatDiscovery {
         ...(originProject ? { originProject } : {}),
         ...(meta.gitBranch ? { gitBranch: meta.gitBranch } : {}),
         ...(meta.title ? { title: meta.title } : {}),
+        ...(twin ? { codexTwin: twin } : {}),
+        ...(home ? { codexHome: home } : {}),
         lastActivity,
         agentId: buildDiscoveredClientAgentId("codex-mcp-client", meta.cwd, "global", meta.sessionId),
       });

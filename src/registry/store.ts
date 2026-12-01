@@ -1,18 +1,40 @@
 // In-memory agent store for the registry
 import type { AgentRegistration, AgentListFilter, RegistryEntry } from "../types/messages.js";
 import type { RegistryEventBus } from "./events.js";
+import { validateCodexTwinHome } from "../gemini-web/codex-twins.js";
 
 const UNHEALTHY_THRESHOLD_MS = 90_000;   // 90 seconds
 const REMOVE_THRESHOLD_MS = 120_000;      // 2 minutes
+
+function normalizeRegistration(registration: AgentRegistration): AgentRegistration {
+  const ctx = registration.sessionContext;
+  if (!ctx || ctx.provider !== "codex" || (ctx.codexTwin === undefined && ctx.codexHome === undefined)) {
+    return registration;
+  }
+  const checked = validateCodexTwinHome(ctx.codexTwin, ctx.codexHome);
+  if (!checked.ok) {
+    throw new Error(`Invalid Codex registration metadata (${checked.reason}): ${checked.detail}`);
+  }
+  return {
+    ...registration,
+    sessionContext: {
+      ...ctx,
+      ...(checked.twin ? { codexTwin: checked.twin } : {}),
+      ...(checked.home ? { codexHome: checked.home } : {}),
+    },
+  };
+}
 
 export class AgentStore {
   private agents = new Map<string, RegistryEntry>();
 
   constructor(private readonly eventBus?: RegistryEventBus) {}
 
-  register(registration: AgentRegistration): RegistryEntry {
+  register(rawRegistration: AgentRegistration): RegistryEntry {
+    const registration = normalizeRegistration(rawRegistration);
     // Replace stale entries for the same logical runtime.
     // This keeps the dashboard stable when Claude reconnects for the same project.
+    // A session of a different Codex twin/home must never overwrite or delete an existing registration on UUID collision.
     // Collect IDs first, then delete — avoids mutating the map during iteration.
     const toRemove: string[] = [];
     for (const [existingId, existing] of this.agents.entries()) {
@@ -23,6 +45,11 @@ export class AgentStore {
         (existing.entryType ?? "agent") === "agent" &&
         existing.projectPath === registration.projectPath;
 
+      const sameCodexTwin =
+        registration.sessionContext?.provider !== "codex" ||
+        ((registration.sessionContext.codexTwin ?? "") === (existing.sessionContext?.codexTwin ?? "") &&
+          (registration.sessionContext.codexHome ?? "") === (existing.sessionContext?.codexHome ?? ""));
+
       const sameClientSession =
         registration.entryType === "client" &&
         existing.entryType === "client" &&
@@ -32,6 +59,7 @@ export class AgentStore {
             existing.sessionContext?.sessionId &&
             registration.sessionContext.provider === existing.sessionContext.provider &&
             registration.sessionContext.sessionId === existing.sessionContext.sessionId &&
+            sameCodexTwin &&
             (registration.clientInfo?.clientVersion ?? "") === (existing.clientInfo?.clientVersion ?? ""),
         );
 
