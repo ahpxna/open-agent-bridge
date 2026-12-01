@@ -2,6 +2,7 @@ import {closeSync, openSync, readdirSync, readSync, statSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {openCodexAppServer, type CodexAppServerOptions} from './codex-app-server.js';
+import {canonicalCodexHome} from './codex-twins.js';
 
 export interface CodexLoginStamp {mtimeMs:number;size:number;ino:number;}
 export interface CodexRateReading {at:number;primary:number|null;secondary:number|null;primaryResetsAt:number|null;secondaryResetsAt:number|null;reached:boolean;}
@@ -14,20 +15,37 @@ export const codexCliHome=(env:NodeJS.ProcessEnv=process.env)=>env.OAB_CODEX_CLI
 /** Codex desktop's home, also from inside a CLI twin run (whose CODEX_HOME is the CLI home). */
 export const codexDesktopHome=(env:NodeJS.ProcessEnv=process.env)=>
   env.CODEX_HOME&&resolve(env.CODEX_HOME)!==resolve(codexCliHome(env))?env.CODEX_HOME:join(homedir(),'.codex');
+const quotaHome=canonicalCodexHome;
 export function codexLoginStamp(home:string):CodexLoginStamp|null{
-  try{const s=statSync(join(home,'auth.json'));return {mtimeMs:Math.trunc(s.mtimeMs),size:s.size,ino:s.ino};}catch{return null;}
+  try{const s=statSync(join(quotaHome(home),'auth.json'));return {mtimeMs:Math.trunc(s.mtimeMs),size:s.size,ino:s.ino};}catch{return null;}
 }
 export function loginChanged(recorded:CodexLoginStamp|undefined,reportedAt:number,current:CodexLoginStamp|null):boolean{
   return !!current&&(recorded?recorded.mtimeMs!==current.mtimeMs||recorded.size!==current.size||recorded.ino!==current.ino:current.mtimeMs>reportedAt);
 }
+const stampKey=(stamp:CodexLoginStamp|null)=>JSON.stringify(stamp);
+const validSessionDay=(year:string,month:string,day:string,today:string)=>{
+  if(!/^\d{4}$/.test(year)||!/^\d{2}$/.test(month)||!/^\d{2}$/.test(day))return false;
+  const iso=`${year}-${month}-${day}`,key=`${year}${month}${day}`,time=Date.parse(`${iso}T00:00:00.000Z`);
+  return key<=today&&Number.isFinite(time)&&new Date(time).toISOString().slice(0,10)===iso;
+};
 const readings=new Map<string,{checkedAt:number;reading:CodexRateReading|null}>();
+const liveReadings=new Map<string,{stamp:string;reading:CodexLiveReading|null}>();
+const liveRefreshes=new Map<string,{stamp:string;promise:Promise<CodexLiveReading|null>}>();
 const dirs=(path:string)=>{try{return readdirSync(path,{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>d.name);}catch{return [];}};
 const number=(v:unknown):number|null=>typeof v==='number'&&Number.isFinite(v)?v:null;
-export function latestCodexRateReading(since:number,home=codexHome()):CodexRateReading|null{
-  const key=JSON.stringify([home,since]),now=Date.now(),cached=readings.get(key);
+export function latestCodexRateReading(since:number,home=codexDesktopHome()):CodexRateReading|null{
+  home=quotaHome(home);
+  const login=codexLoginStamp(home),stamp=stampKey(login);
+  // Old rollouts can belong to the account that occupied this home before a login change.
+  since=Math.max(since,login?.mtimeMs??since);
+  const key=JSON.stringify([home,stamp,since]),now=Date.now(),cached=readings.get(key);
   if(cached&&now-cached.checkedAt<30_000)return cached.reading;
-  const day=new Date(since-86_400_000).toISOString().slice(0,10).replaceAll('-',''),root=join(home,'sessions'),files:Array<{path:string;mtime:number}>=[];
-  for(const y of dirs(root).filter(y=>/^\d{4}$/.test(y)&&y>=day.slice(0,4)))for(const m of dirs(join(root,y)).filter(m=>/^\d{2}$/.test(m)&&y+m>=day.slice(0,6)))for(const d of dirs(join(root,y,m)).filter(d=>/^\d{2}$/.test(d)&&y+m+d>=day)){
+  const today=new Date(now).toISOString().slice(0,10).replaceAll('-',''),root=join(home,'sessions'),files:Array<{path:string;mtime:number}>=[];
+  // Session folder dates identify rollout creation, not recent activity; include every valid
+  // non-future date and use file mtime plus event timestamps to select fresh readings.
+  for(const y of dirs(root).filter(y=>/^\d{4}$/.test(y)&&y<=today.slice(0,4)))
+    for(const m of dirs(join(root,y)).filter(m=>/^\d{2}$/.test(m)&&`${y}${m}`<=today.slice(0,6)))
+      for(const d of dirs(join(root,y,m)).filter(d=>validSessionDay(y,m,d,today))){
     try{for(const f of readdirSync(join(root,y,m,d),{withFileTypes:true}))if(f.isFile()&&f.name.endsWith('.jsonl')){
       const path=join(root,y,m,d,f.name),s=statSync(path);if(s.mtimeMs>since)files.push({path,mtime:s.mtimeMs});
     }}catch{/* a rollout may disappear during rotation */}
@@ -54,6 +72,7 @@ export function latestCodexRateReading(since:number,home=codexHome()):CodexRateR
     }catch{/* unreadable rollout */}finally{if(fd!==undefined)closeSync(fd);}
   }
   for(const [k,v] of readings)if(now-v.checkedAt>=30_000)readings.delete(k);
+  if(stampKey(codexLoginStamp(home))!==stamp)return null;
   readings.set(key,{checkedAt:now,reading:latest});return latest;
 }
 /** Reads Codex app-server's account/rateLimits/read result: only the 'codex' limit,
@@ -66,18 +85,51 @@ export function parseCodexRateLimits(result:unknown,at:number):CodexLiveReading|
   return {at,primary,secondary,primaryResetsAt:reset(r.primary?.resetsAt),secondaryResetsAt:reset(r.secondary?.resetsAt),
     reached:!!r.rateLimitReachedType||(primary??0)>=100||(secondary??0)>=100,allowed:typeof o?.ordinaryUsageAllowed==='boolean'?o.ordinaryUsageAllowed:null};
 }
-/** Asks the local Codex app-server for the account's rate limits. No model turn runs,
- * so asking costs no quota; null when Codex cannot be asked. */
-export async function codexLiveRateLimits(binary='codex',timeoutMs=20_000,o:CodexAppServerOptions={}):Promise<CodexLiveReading|null>{
-  const s=await openCodexAppServer(binary,{...o,timeoutMs});if(!s)return null;
-  try{return parseCodexRateLimits(await s.call('account/rateLimits/read',null),Date.now());}catch{return null;}finally{await s.close();}
+/** Cache-only GUI read: no subprocess or account RPC. The timestamp is the actual
+ * refresh time. No reusable live reading without an observable login stamp. */
+export function cachedCodexLiveRateLimits(home=codexDesktopHome()):CodexLiveReading|null{
+  home=quotaHome(home);
+  const login=codexLoginStamp(home),cached=liveReadings.get(home);
+  if(!login||cached?.stamp!==stampKey(login)){
+    liveReadings.delete(home);return null;
+  }
+  return cached.reading;
+}
+async function readLiveRateLimits(binary:string,timeoutMs:number,o:CodexAppServerOptions):Promise<CodexLiveReading|null>{
+  try{
+    const s=await openCodexAppServer(binary,{...o,timeoutMs});if(!s)return null;
+    try{return parseCodexRateLimits(await s.call('account/rateLimits/read',null),Date.now());}
+    finally{await s.close();}
+  }catch{return null;}
+}
+/** Explicit refresh; one in-flight app-server per home. A login change during
+ * refresh invalidates the result, including for callers arriving mid-refresh. */
+export function refreshCodexLiveRateLimits(binary='codex',timeoutMs=20_000,o:CodexAppServerOptions={}):Promise<CodexLiveReading|null>{
+  const home=quotaHome(o.home??codexDesktopHome()),login=codexLoginStamp(home),stamp=stampKey(login);
+  const pending=liveRefreshes.get(home);
+  if(pending)return pending.stamp===stamp?pending.promise:Promise.resolve(null);
+  const promise=readLiveRateLimits(binary,timeoutMs,{...o,home}).then(reading=>{
+    if(stampKey(codexLoginStamp(home))!==stamp){
+      liveReadings.delete(home);return null;
+    }
+    if(login)liveReadings.set(home,{stamp,reading});
+    else liveReadings.delete(home);
+    return reading;
+  }).finally(()=>{liveRefreshes.delete(home);});
+  liveRefreshes.set(home,{stamp,promise});return promise;
+}
+/** Legacy explicit live read; callers doing periodic rendering should use the
+ * cache-only getter instead. Home remains an optional app-server option. */
+export function codexLiveRateLimits(binary='codex',timeoutMs=20_000,o:CodexAppServerOptions={}):Promise<CodexLiveReading|null>{
+  return refreshCodexLiveRateLimits(binary,timeoutMs,o);
 }
 export function codexReadingReset(reading:CodexRateReading|null):number|null{
   if(!reading)return null;
   const resets=[(reading.primary??0)>=100?reading.primaryResetsAt:null,(reading.secondary??0)>=100?reading.secondaryResetsAt:null].filter((v):v is number=>v!==null);
   return resets.length?Math.max(...resets):null;
 }
-export function codexRecovery(state:{reason:string;reportedAt:number;expiresAt:number;login?:CodexLoginStamp},home=codexHome(),now=Date.now()):{kind:'login'|'quota'|'expired';evidence:string}|null{
+export function codexRecovery(state:{reason:string;reportedAt:number;expiresAt:number;login?:CodexLoginStamp},home=codexDesktopHome(),now=Date.now()):{kind:'login'|'quota'|'expired';evidence:string}|null{
+  home=quotaHome(home);
   if(state.reason!=='quota'&&state.reason!=='login')return null;
   const stamp=codexLoginStamp(home);
   if(stamp&&loginChanged(state.login,state.reportedAt,stamp))return {kind:'login',evidence:`Codex login changed at ${new Date(stamp.mtimeMs).toISOString()} (auth.json saved after the outage was recorded)`};

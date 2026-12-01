@@ -94,12 +94,29 @@ it('reads only sanitized quota fields, skips other limits/null/malformed lines, 
   expect(codexReadingReset({...reading,primary:100,secondary:100})).toBe(reading.secondaryResetsAt);
   expect(codexReadingReset({...reading,primary:100})).toBe(reading.primaryResetsAt);
 });
-it('only considers the newest twelve files in recent date directories, requiring fresh file mtime',()=>{
+it('keeps bounded recent tails while finding long-lived rollouts in old date dirs and ignoring invalid future dirs',()=>{
   const f=fixture();rollout(f.home,f.base-3*86_400_000,1,1,null,false,'old-day');
   const old=rollout(f.home,f.base+100,2,2,null,false,'old-mtime');utimesSync(old.path,new Date(f.base-1),new Date(f.base-1));
   rollout(f.home,f.base+1000,3,3,null,false,'thirteenth');
   for(let i=0;i<12;i++)rollout(f.home,f.base+2000+i,100,100,null,false,'exhausted-'+i);
-  expect(latestCodexRateReading(f.base,f.home)?.primary).toBe(100);
+  const writeFolderReading=(parts:string[],name:string,at:number,primary:number)=>{
+    const dir=join(f.home,'sessions',...parts);mkdirSync(dir,{recursive:true});
+    const rate_limits={limit_id:'codex',primary:{used_percent:primary,resets_at:Math.trunc((at+3600_000)/1000)},secondary:{used_percent:8,resets_at:Math.trunc((at+7*86_400_000)/1000)}};
+    const path=join(dir,name+'.jsonl');
+    writeFileSync(path,JSON.stringify({timestamp:new Date(at).toISOString(),payload:{rate_limits}})+'\n');
+    utimesSync(path,new Date(at+10),new Date(at+10));
+  };
+  // This active rollout was created six days ago, but its event and mtime are recent.
+  const oldDay=new Date(f.base-6*86_400_000).toISOString().slice(0,10).split('-');
+  writeFolderReading(oldDay,'long-lived',f.base+10_000,77);
+  // Even a newer mtime must not make future or malformed date folders eligible.
+  const futureDay=new Date(f.base+2*86_400_000).toISOString().slice(0,10).split('-');
+  writeFolderReading(futureDay,'future',f.base+40_000,5);
+  const oldYear=String(Number(new Date(f.base).toISOString().slice(0,4))-1).padStart(4,'0');
+  writeFolderReading([oldYear,'13','01'],'bad-month',f.base+50_000,6);
+  writeFolderReading([oldYear,'02','30'],'bad-day',f.base+60_000,7);
+  writeFolderReading([new Date(f.base).toISOString().slice(0,4),'11','not-a-day'],'bad-name',f.base+70_000,8);
+  expect(latestCodexRateReading(f.base,f.home)?.primary).toBe(77);
   const empty=fixture(),stale=rollout(empty.home,empty.base+1000);utimesSync(stale.path,new Date(empty.base-1),new Date(empty.base-1));
   expect(latestCodexRateReading(empty.base,empty.home)).toBeNull();
 });
