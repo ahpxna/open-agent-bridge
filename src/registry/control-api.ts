@@ -213,7 +213,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const worker = role ?? 'antigravity';
     if (role) checkTwin(role, input);
     else if (input.codexTwin) throw Error('Codex twin requires a Codex provider');
-    if (checkedProject(input) !== input.project) throw Error('Project selectors disagree');
+    if (!samePath(checkedProject(input), input.project)) throw Error('Project selectors disagree');
     const path = project(input.project);
     const explicit = !!(input.agentId || input.sessionId);
     let a: AgentRegistration | undefined;
