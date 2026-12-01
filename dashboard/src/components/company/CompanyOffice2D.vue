@@ -2,25 +2,50 @@
   <div class="pa-office">
     <div class="pa-toolbar">
       <div class="pa-title-wrap">
-        <span class="pa-title">Pixel Agents Office (Trực tiếp 100% từ Bridge)</span>
-        <span class="pa-badge">{{ liveAgentCount }} agent thật · {{ activeBossCount }} sếp làm · {{ loungeBossCount }} nghỉ trưa/căn tin</span>
+        <span class="pa-title">🏢 3D Isometric Agents Office (Trực tiếp 100% từ Bridge)</span>
+        <span class="pa-badge">{{ liveAgentCount }} agent · {{ activeBossCount }} sếp làm · {{ canteenBossCount }} căn tin · {{ napBossCount }} ngủ trưa</span>
+      </div>
+      <div class="pa-controls">
+        <div class="pa-filter-group">
+          <button
+            v-for="f in FILTERS"
+            :key="f.id"
+            class="pa-pill-btn"
+            :class="{ 'pa-pill-btn--on': activeFilter === f.id }"
+            @click="activeFilter = f.id"
+          >
+            {{ f.label }}
+          </button>
+        </div>
+        <div class="pa-zoom-group">
+          <button class="pa-btn-sm" title="Thu nhỏ" @click="adjustZoom(-0.15)">−</button>
+          <span class="pa-zoom-val">{{ Math.round(camZoom * 100) }}%</span>
+          <button class="pa-btn-sm" title="Phóng to" @click="adjustZoom(0.15)">+</button>
+          <button class="pa-btn-sm" title="Về góc nhìn chuẩn" @click="resetCamera">Reset 3D</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="pa-subbar">
+      <div class="pa-proj-list">
         <span v-for="p in props.activeProjects" :key="p" class="pa-proj-pill">{{ p }}</span>
       </div>
       <div class="pa-live-dot">
-        <i class="dot-pulse" /> Kéo Sếp thả vào vùng 👑 CHAIR để đổi chủ trì · Bấm nhân vật để giữ Details &amp; Chat riêng
+        <i class="dot-pulse" /> Kéo nền để xoay/dịch góc 3D · Cuộn chuột để Zoom · Kéo Sếp thả vào 👑 CHAIR để đổi chủ trì
       </div>
     </div>
 
     <div class="pa-stage" @mouseleave="onStageLeave">
       <canvas
         ref="canvasRef"
-        :width="COLS * TILE"
-        :height="ROWS * TILE"
+        :width="CANVAS_W"
+        :height="CANVAS_H"
         class="pa-canvas"
-        :class="{ 'pa-canvas--dragging': !!dragChar }"
+        :class="{ 'pa-canvas--dragging': !!dragChar, 'pa-canvas--panning': isPanning }"
         @mousedown="onCanvasDown"
         @mousemove="onCanvasMove"
         @mouseup="onCanvasUp"
+        @wheel.prevent="onCanvasWheel"
       />
       <!-- Hover tooltip showing exact Chat ID & /<project> (hidden while dragging) -->
       <div
@@ -32,6 +57,7 @@
           <strong>{{ agentName(hoveredChar) }}</strong>
           <span class="pa-tt-proj">{{ hoveredChar.projectName }}</span>
         </div>
+        <div class="pa-tt-zone">{{ zoneLabel(hoveredChar.zone) }} · {{ stateLabel(hoveredChar.state) }}</div>
         <div class="pa-tt-id">Chat ID: <code>{{ hoveredChar.chatId }}</code></div>
         <div class="pa-tt-task">{{ hoveredChar.currentTask }}</div>
       </div>
@@ -90,7 +116,7 @@
           </div>
         </template>
         <div v-else class="pa-hint">
-          Bấm vào bất kỳ agent nào trên bản đồ để <strong>ghim khung Details</strong>, chép <strong>Chat ID</strong> và <strong>chat riêng</strong> với từng Sếp hoặc nhân viên. Kéo một Sếp thả vào vùng <strong>👑 CHAIR</strong> (góc trên bên trái) để đổi Chair.
+          Bấm vào bất kỳ agent 3D nào (ở <strong>Ban Lãnh Đạo</strong>, <strong>Sàn Nhân Viên</strong>, <strong>☕ Căn Tin</strong> hoặc <strong>💤 Phòng Ngủ Trưa</strong>) để ghim khung Details, chép Chat ID và nhắn riêng. Kéo Sếp thả lên bục <strong>👑 CHAIR</strong> để đổi chủ trì.
         </div>
       </div>
 
@@ -171,11 +197,25 @@ const emit = defineEmits<{
   (e: "chat-agent", payload: ExactEndpoint & { provider: string; chatId: string; prompt: string }): void;
 }>();
 
-const TILE = 24;
-const COLS = 38;
-const ROWS = 24;
-// Golden Chair drop zone around Owner / Chair throne (tiles c=1..7, r=1..5)
-const CHAIR_ZONE = { x1: 1 * TILE, y1: 1 * TILE, x2: 8 * TILE, y2: 6 * TILE };
+// Spacious 3D Isometric Campus Canvas
+const CANVAS_W = 1140;
+const CANVAS_H = 680;
+const COLS = 34;
+const ROWS = 26;
+const ISO_W = 30;
+const ISO_H = 15;
+
+// Chair Throne Dais in grid coordinates (c=1..7, r=1..6)
+const CHAIR_GRID = { c1: 1, r1: 1, c2: 7, r2: 6 };
+
+const FILTERS = [
+  { id: "all", label: "Tất cả" },
+  { id: "gemini", label: "Gemini" },
+  { id: "codex", label: "Codex" },
+  { id: "claude", label: "Claude" },
+  { id: "staff", label: "Nhân viên" },
+] as const;
+type FilterId = typeof FILTERS[number]["id"];
 
 type CharState = "idle" | "walk" | "type" | "handoff" | "talk" | "rest" | "canteen" | "nap";
 type OfficeZone = "office" | "canteen" | "nap";
@@ -188,8 +228,8 @@ interface OfficeChar extends LiveOfficeAgent {
   crown: boolean;
   zone: OfficeZone;
   home: TilePt;
-  x: number;
-  y: number;
+  c: number;
+  r: number;
   state: CharState;
   path: TilePt[];
   animFrame: number;
@@ -199,6 +239,8 @@ interface OfficeChar extends LiveOfficeAgent {
   pendingMode?: "handoff" | "talk" | "return";
   pendingMsg?: string;
   waitTicks: number;
+  screenX: number;
+  screenY: number;
 }
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
@@ -208,131 +250,102 @@ const hoveredChar = ref<OfficeChar | null>(null);
 const hoverPos = ref({ x: 0, y: 0 });
 const copiedId = ref("");
 const chatPrompt = ref("");
+const activeFilter = ref<FilterId>("all");
 
-// Drag-and-drop state for dragging a Boss onto the Chair throne zone
+// Interactive 3D Camera (pan + zoom)
+const camZoom = ref(1.0);
+const camPan = ref({ x: 0, y: 0 });
+const isPanning = ref(false);
+const panStart = ref({ x: 0, y: 0, panX: 0, panY: 0 });
+
+// Drag-and-drop state for dragging a Boss onto the 3D Chair Throne dais
 const dragCandidate = ref<OfficeChar | null>(null);
 const dragChar = ref<OfficeChar | null>(null);
 const dragStart = ref({ x: 0, y: 0 });
 const dragPos = ref({ x: 0, y: 0 });
 const overChairZone = ref(false);
 
+const visibleChars = computed(() => {
+  const f = activeFilter.value;
+  if (f === "all") return chars.value;
+  return chars.value.filter(c => {
+    if (c.kind === "owner") return true;
+    if (f === "staff") return c.kind === "staff";
+    return c.provider === f;
+  });
+});
+
 const liveAgentCount = computed(() => chars.value.filter(c => c.kind !== "owner").length);
 const activeBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "office").length);
-const loungeBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone !== "office").length);
+const canteenBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "canteen").length);
+const napBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "nap").length);
 const selectedChar = computed(() => chars.value.find(c => c.id === selectedId.value));
 
-const blocked: boolean[][] = Array.from({ length: ROWS }, () => Array(COLS).fill(false));
-const desks: Array<{ c: number; r: number; w: number; label?: string }> = [];
-const canteenTables: Array<{ c: number; r: number; w: number }> = [
-  { c: 6, r: 18, w: 3 }, { c: 10, r: 18, w: 3 }, { c: 14, r: 18, w: 3 },
-  { c: 6, r: 21, w: 3 }, { c: 10, r: 21, w: 3 }, { c: 14, r: 21, w: 3 },
-];
-const napBeds: Array<{ c: number; r: number }> = [
-  { c: 21, r: 18 }, { c: 25, r: 18 }, { c: 29, r: 18 }, { c: 33, r: 18 },
-  { c: 21, r: 21 }, { c: 25, r: 21 }, { c: 29, r: 21 }, { c: 33, r: 21 },
-];
-const plants: TilePt[] = [
-  { c: 1, r: 1 }, { c: 36, r: 1 }, { c: 1, r: 14 }, { c: 36, r: 14 }, { c: 1, r: 22 }, { c: 36, r: 22 },
-];
-
+// Spacious 4-Zone Floor Plan Slots
+// 1. Top Executive Wing (12 prime desks for Gemini & active projects)
 const BOSS_SLOTS: TilePt[] = [
-  { c: 10, r: 2 }, { c: 16, r: 2 }, { c: 22, r: 2 }, { c: 28, r: 2 }, { c: 34, r: 2 },
-  { c: 10, r: 5 }, { c: 16, r: 5 }, { c: 22, r: 5 }, { c: 28, r: 5 }, { c: 34, r: 5 },
+  { c: 10, r: 2.5 }, { c: 14, r: 2.5 }, { c: 18, r: 2.5 }, { c: 22, r: 2.5 }, { c: 26, r: 2.5 }, { c: 30, r: 2.5 },
+  { c: 10, r: 6 }, { c: 14, r: 6 }, { c: 18, r: 6 }, { c: 22, r: 6 }, { c: 26, r: 6 }, { c: 30, r: 6 },
 ];
+// 2. Middle Staff & Batch Wing (14 workstations)
 const STAFF_SLOTS: TilePt[] = [
-  { c: 3, r: 10 }, { c: 8, r: 10 }, { c: 13, r: 10 }, { c: 18, r: 10 }, { c: 23, r: 10 }, { c: 28, r: 10 }, { c: 33, r: 10 },
-  { c: 3, r: 13 }, { c: 8, r: 13 }, { c: 13, r: 13 }, { c: 18, r: 13 }, { c: 23, r: 13 }, { c: 28, r: 13 }, { c: 33, r: 13 },
+  { c: 4, r: 11 }, { c: 8.5, r: 11 }, { c: 13, r: 11 }, { c: 17.5, r: 11 }, { c: 22, r: 11 }, { c: 26.5, r: 11 }, { c: 31, r: 11 },
+  { c: 4, r: 14.5 }, { c: 8.5, r: 14.5 }, { c: 13, r: 14.5 }, { c: 17.5, r: 14.5 }, { c: 22, r: 14.5 }, { c: 26.5, r: 14.5 }, { c: 31, r: 14.5 },
+];
+// 3. Bottom-Left Canteen & Coffee Lounge (9 spacious dining seats)
+const CANTEEN_TABLES: Array<{ c: number; r: number }> = [
+  { c: 5.5, r: 19 }, { c: 9.5, r: 19 }, { c: 13.5, r: 19 },
+  { c: 5.5, r: 22.5 }, { c: 9.5, r: 22.5 }, { c: 13.5, r: 22.5 },
 ];
 const CANTEEN_SLOTS: TilePt[] = [
-  { c: 7, r: 19 }, { c: 11, r: 19 }, { c: 15, r: 19 },
-  { c: 7, r: 22 }, { c: 11, r: 22 }, { c: 15, r: 22 },
+  { c: 5.5, r: 20.1 }, { c: 9.5, r: 20.1 }, { c: 13.5, r: 20.1 },
+  { c: 5.5, r: 23.6 }, { c: 9.5, r: 23.6 }, { c: 13.5, r: 23.6 },
+  { c: 3.2, r: 20.1 }, { c: 3.2, r: 22.5 }, { c: 3.2, r: 24.4 },
 ];
-const NAP_SLOTS: TilePt[] = napBeds.map(b => ({ c: b.c, r: b.r }));
+// 4. Bottom-Right Nap Room (16 cozy 3D beds — plenty of room for Claude, Codex & old projects)
+const NAP_BEDS: TilePt[] = [
+  { c: 19.5, r: 18.8 }, { c: 23, r: 18.8 }, { c: 26.5, r: 18.8 }, { c: 30, r: 18.8 },
+  { c: 19.5, r: 20.8 }, { c: 23, r: 20.8 }, { c: 26.5, r: 20.8 }, { c: 30, r: 20.8 },
+  { c: 19.5, r: 22.8 }, { c: 23, r: 22.8 }, { c: 26.5, r: 22.8 }, { c: 30, r: 22.8 },
+  { c: 19.5, r: 24.6 }, { c: 23, r: 24.6 }, { c: 26.5, r: 24.6 }, { c: 30, r: 24.6 },
+];
+const PLANTS: TilePt[] = [
+  { c: 1.2, r: 1.2 }, { c: 32.8, r: 1.2 }, { c: 1.2, r: 15.6 }, { c: 32.8, r: 15.6 },
+  { c: 1.2, r: 24.8 }, { c: 16.2, r: 24.8 }, { c: 32.8, r: 24.8 },
+];
 
-function buildOfficeMap() {
-  for (let r = 0; r < ROWS; r++) {
-    for (let c = 0; c < COLS; c++) {
-      blocked[r]![c] = r === 0 || r === ROWS - 1 || c === 0 || c === COLS - 1;
-    }
-  }
-  for (let c = 1; c < COLS - 1; c++) {
-    const isDoor = (c >= 4 && c <= 6) || (c >= 17 && c <= 20) || (c >= 30 && c <= 32);
-    if (!isDoor) blocked[6]![c] = true;
-    if (!isDoor) blocked[15]![c] = true;
-  }
-  // Divider between Canteen (left) and Nap Room (right) with an inner doorway
-  for (let r = 16; r < ROWS - 1; r++) {
-    if (r < 18 || r > 20) blocked[r]![18] = true;
-  }
-  // Coffee bar counter in Canteen
-  for (let c = 2; c <= 4; c++) blocked[17]![c] = true;
-
-  desks.length = 0;
-  desks.push({ c: 3, r: 2, w: 3, label: "OWNER" });
-  for (let dx = 0; dx < 3; dx++) blocked[2]![3 + dx] = true;
-
-  for (const s of BOSS_SLOTS) {
-    desks.push({ c: s.c - 1, r: s.r - 1, w: 3 });
-    for (let dx = 0; dx < 3; dx++) blocked[s.r - 1]![s.c - 1 + dx] = true;
-  }
-  for (const s of STAFF_SLOTS) {
-    desks.push({ c: s.c, r: s.r - 1, w: 2 });
-    blocked[s.r - 1]![s.c] = true;
-    blocked[s.r - 1]![s.c + 1] = true;
-  }
-  for (const t of canteenTables) {
-    for (let dx = 0; dx < t.w; dx++) blocked[t.r]![t.c + dx] = true;
-  }
-  for (const p of plants) blocked[p.r]![p.c] = true;
+// Projection helpers: Grid (c, r, z) <-> Canvas Screen (x, y)
+function isoOrigin() {
+  return {
+    ox: CANVAS_W * 0.44 + camPan.value.x,
+    oy: 78 + camPan.value.y,
+  };
 }
 
-function findPath(start: TilePt, goal: TilePt): TilePt[] {
-  const sc = Math.max(1, Math.min(COLS - 2, Math.round(start.c)));
-  const sr = Math.max(1, Math.min(ROWS - 2, Math.round(start.r)));
-  const gc = Math.max(1, Math.min(COLS - 2, Math.round(goal.c)));
-  const gr = Math.max(1, Math.min(ROWS - 2, Math.round(goal.r)));
-  if (sc === gc && sr === gr) return [];
-
-  const q: TilePt[] = [{ c: sc, r: sr }];
-  const prev = new Map<string, TilePt | null>();
-  const key = (c: number, r: number) => `${c},${r}`;
-  prev.set(key(sc, sr), null);
-  const dirs = [{ c: 1, r: 0 }, { c: -1, r: 0 }, { c: 0, r: 1 }, { c: 0, r: -1 }];
-  let found: TilePt | null = null;
-  let head = 0;
-  while (head < q.length) {
-    const cur = q[head++]!;
-    if (cur.c === gc && cur.r === gr) { found = cur; break; }
-    for (const d of dirs) {
-      const nc = cur.c + d.c, nr = cur.r + d.r;
-      if (nc <= 0 || nc >= COLS - 1 || nr <= 0 || nr >= ROWS - 1) continue;
-      if (blocked[nr]?.[nc] && !(nc === gc && nr === gr)) continue;
-      const k = key(nc, nr);
-      if (prev.has(k)) continue;
-      prev.set(k, cur);
-      q.push({ c: nc, r: nr });
-    }
-  }
-  if (!found) return [];
-  const path: TilePt[] = [];
-  let cur: TilePt | null = found;
-  while (cur && !(cur.c === sc && cur.r === sr)) {
-    path.push(cur);
-    cur = prev.get(key(cur.c, cur.r)) ?? null;
-  }
-  return path.reverse();
+function toIso(c: number, r: number, z = 0): { x: number; y: number } {
+  const { ox, oy } = isoOrigin();
+  const zScale = camZoom.value;
+  return {
+    x: ox + (c - r) * (ISO_W / 2) * zScale,
+    y: oy + ((c + r) * (ISO_H / 2) - z) * zScale,
+  };
 }
 
-function nearestWalkableBeside(target: TilePt): TilePt {
-  for (const pt of [
-    { c: target.c, r: target.r + 1 },
-    { c: target.c + 1, r: target.r },
-    { c: target.c - 1, r: target.r },
-    { c: target.c, r: target.r - 1 },
-  ]) {
-    if (pt.c > 0 && pt.c < COLS - 1 && pt.r > 0 && pt.r < ROWS - 1 && !blocked[pt.r]?.[pt.c]) return pt;
-  }
-  return { c: target.c, r: Math.min(ROWS - 2, target.r + 1) };
+function screenToGrid(mx: number, my: number): TilePt {
+  const { ox, oy } = isoOrigin();
+  const zScale = camZoom.value;
+  const dx = (mx - ox) / ((ISO_W / 2) * zScale);
+  const dy = (my - oy) / ((ISO_H / 2) * zScale);
+  return { c: (dx + dy) / 2, r: (dy - dx) / 2 };
+}
+
+function adjustZoom(delta: number) {
+  camZoom.value = Math.max(0.62, Math.min(1.85, Number((camZoom.value + delta).toFixed(2))));
+}
+
+function resetCamera() {
+  camZoom.value = 1.0;
+  camPan.value = { x: 0, y: 0 };
 }
 
 function canonicalRole(a: LiveOfficeAgent): BossRole | undefined {
@@ -388,8 +401,7 @@ function shirtFor(a: LiveOfficeAgent): string {
     const role = canonicalRole(a);
     return role === "codex-cli" ? "#ea580c" : role === "codex" ? "#7c3aed" : "#64748b";
   }
-  if (a.resting) return "#64748b";
-  if (a.provider === "owner") return "#1e293b";
+  if (a.provider === "owner") return "#0f172a";
   if (a.provider === "gemini") return "#2563eb";
   if (a.provider === "claude") return "#059669";
   if (a.provider === "chatgpt") return "#10b981";
@@ -397,15 +409,16 @@ function shirtFor(a: LiveOfficeAgent): string {
 }
 
 function bossPlacementPriority(a: LiveOfficeAgent, projectRecency: Map<string, number>): number {
-  // Lowest score gets Executive Desks first — Gemini & active projects ALWAYS win desks.
   const recency = projectRecency.get(a.projectName) ?? 999;
   const isRecent = recency < 999;
   if (a.resting) return 3000 + recency;
   if (!a.online && !a.busy) return 2000 + recency;
-  if (a.provider === "gemini") return 10 + (isRecent ? recency : 50);
+  if (a.provider === "gemini" && isRecent) return 10 + recency;
   if (a.busy) return 20 + recency;
   if (a.roleLabel === "CHAIR" && isRecent) return 30 + recency;
-  if (isRecent) return 100 + recency;
+  if (isRecent) return 80 + recency;
+  // Online Gemini / Codex / Claude of projects not recently touched -> chill in Canteen (while top 2 Gemini stay on Executive floor if room)
+  if (a.provider === "gemini") return 500;
   return 1000;
 }
 
@@ -433,6 +446,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   const staff = uniqueList.filter(a => a.kind === "staff").sort((a, b) => a.id.localeCompare(b.id));
 
   let bossIdx = 0;
+  let activeGeminiCount = 0;
   let canteenIdx = 0;
   let napIdx = 0;
   let staffIdx = 0;
@@ -445,6 +459,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
       : a.resting ? "rest"
       : a.busy ? "type"
       : "idle";
+    const pt = toIso(home.c, home.r, 0);
     if (prev) {
       const movedHome = prev.home.c !== home.c || prev.home.r !== home.r;
       const changedZone = prev.zone !== zone;
@@ -456,8 +471,8 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
         zone,
         home,
         path: changedZone ? [] : prev.path,
-        x: (movedHome && (changedZone || prev.path.length === 0)) ? home.c * TILE : prev.x,
-        y: (movedHome && (changedZone || prev.path.length === 0)) ? home.r * TILE : prev.y,
+        c: (movedHome && (changedZone || prev.path.length === 0)) ? home.c : prev.c,
+        r: (movedHome && (changedZone || prev.path.length === 0)) ? home.r : prev.r,
         state: (changedZone || prev.path.length === 0) ? baseState : prev.state,
       });
     } else {
@@ -469,31 +484,37 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
         crown: a.kind === "owner" || a.roleLabel === "CHAIR",
         zone,
         home,
-        x: home.c * TILE,
-        y: home.r * TILE,
+        c: home.c,
+        r: home.r,
         state: baseState,
         path: [],
         animFrame: seed * 3,
         waitTicks: 0,
+        screenX: pt.x,
+        screenY: pt.y,
       });
     }
   };
 
   const napSpot = (idx: number): TilePt => {
-    const base = NAP_SLOTS[idx % NAP_SLOTS.length]!;
-    const layer = Math.floor(idx / NAP_SLOTS.length);
-    return layer === 0 ? base : { c: Math.min(COLS - 2, base.c + layer), r: base.r };
+    const base = NAP_BEDS[idx % NAP_BEDS.length]!;
+    const layer = Math.floor(idx / NAP_BEDS.length);
+    return layer === 0 ? base : { c: base.c + layer * 0.9, r: base.r + layer * 0.35 };
   };
 
-  for (const a of owners) place(a, { c: 4, r: 3 }, "office", 0);
+  for (const a of owners) place(a, { c: 4, r: 3.8 }, "office", 0);
 
   for (const a of bosses) {
     const isRecent = projectRecency.has(a.projectName);
     const shouldNap = a.resting || (!a.online && !a.busy);
+    // Keep recently active bosses + at least 1 Gemini on the Executive Floor;
+    // send bosses of untouched projects to Canteen (if online) or Nap Room (if resting/offline).
+    const keepGeminiOnFloor = a.provider === "gemini" && (isRecent || activeGeminiCount < 2);
     const shouldCanteen = !shouldNap && (
-      (hasRecentActivity && !isRecent && a.provider !== "gemini" && !a.busy) ||
+      (hasRecentActivity && !isRecent && !keepGeminiOnFloor && !a.busy) ||
       bossIdx >= BOSS_SLOTS.length
     );
+
     if (shouldNap) {
       place(a, napSpot(napIdx), "nap", napIdx + 10);
       napIdx += 1;
@@ -508,6 +529,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     } else {
       place(a, BOSS_SLOTS[bossIdx]!, "office", bossIdx + 1);
       bossIdx += 1;
+      if (a.provider === "gemini") activeGeminiCount += 1;
     }
   }
 
@@ -515,6 +537,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     place(a, STAFF_SLOTS[staffIdx % STAFF_SLOTS.length]!, "office", staffIdx + 30);
     staffIdx += 1;
   }
+
   const current = (old: OfficeChar | null | undefined) =>
     old ? next.find(c => sameBinding(c, old)) : undefined;
   if (selectedId.value && !current(prevById.get(selectedId.value))) {
@@ -527,26 +550,12 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     dragChar.value = null;
     overChairZone.value = false;
   }
-  // Never animate a queued handoff to a recycled/rebound character ID.
-  for (const c of next) {
-    if (c.targetId && !current(prevById.get(c.targetId))) {
-      c.targetId = undefined;
-      c.pendingMode = undefined;
-      c.pendingMsg = undefined;
-      c.path = [];
-      c.carrying = undefined;
-      c.bubble = undefined;
-      c.state = c.resting ? "rest" : c.busy ? "type" : "idle";
-    }
-  }
   chars.value = next;
 }
 
 const seenLiveIds = new Set<string>();
 
 function resolveChar(id: string): OfficeChar | undefined {
-  // The activity producer must supply the stable, scoped LiveOfficeAgent.id.
-  // Bare provider, basename and unscoped session IDs are not destinations.
   const matches = chars.value.filter(c => c.id === id);
   if (matches.length !== 1) return undefined;
   const exact = matches[0]!;
@@ -557,13 +566,7 @@ function animateRealEvent(ev: LiveOfficeEvent) {
   const from = resolveChar(ev.from);
   const to = resolveChar(ev.to);
   if (!from || !to || from.id === to.id || from.resting) return;
-  const start = { c: Math.round(from.x / TILE), r: Math.round(from.y / TILE) };
-  const dest = nearestWalkableBeside({ c: Math.round(to.x / TILE), r: Math.round(to.y / TILE) });
-  from.path = findPath(start, dest);
-  if (from.path.length === 0) {
-    from.bubble = { text: `${ev.projectName} → ${agentName(to)}`, ttl: 100, tone: "handoff" };
-    return;
-  }
+  from.path = [{ c: to.c, r: Math.min(ROWS - 1.5, to.r + 1.1) }];
   from.state = ev.kind === "handoff" ? "handoff" : "walk";
   from.targetId = to.id;
   from.pendingMode = ev.kind;
@@ -575,6 +578,10 @@ function animateRealEvent(ev: LiveOfficeEvent) {
 function shortActor(id: string): string {
   const found = resolveChar(id);
   return found ? agentName(found) : id;
+}
+
+function zoneLabel(z: OfficeZone): string {
+  return z === "office" ? "🏢 Ban Lãnh Đạo" : z === "canteen" ? "☕ Căn Tin & Cà Phê" : "💤 Phòng Ngủ Trưa";
 }
 
 function stateLabel(st: CharState): string {
@@ -605,11 +612,12 @@ function hitTestChar(ev: MouseEvent): OfficeChar | null {
   const pt = canvasCoords(ev);
   if (!pt) return null;
   let best: OfficeChar | null = null;
-  let bestDist = 34;
-  for (const c of chars.value) {
-    const cx = c.x + TILE / 2;
-    const cy = c.y + TILE / 2;
-    const d = Math.min(Math.hypot(pt.mx - cx, pt.my - cy), Math.hypot(pt.mx - cx, pt.my - (cy - 18)));
+  let bestDist = 28 * Math.max(0.8, camZoom.value);
+  for (const c of visibleChars.value) {
+    const d = Math.min(
+      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 12 * camZoom.value)),
+      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 26 * camZoom.value)),
+    );
     if (d < bestDist) {
       bestDist = d;
       best = c;
@@ -619,26 +627,39 @@ function hitTestChar(ev: MouseEvent): OfficeChar | null {
 }
 
 function isInChairZone(mx: number, my: number): boolean {
-  return mx >= CHAIR_ZONE.x1 && mx <= CHAIR_ZONE.x2 && my >= CHAIR_ZONE.y1 && my <= CHAIR_ZONE.y2;
+  const g = screenToGrid(mx, my);
+  return g.c >= CHAIR_GRID.c1 - 0.5 && g.c <= CHAIR_GRID.c2 + 0.5 && g.r >= CHAIR_GRID.r1 - 0.5 && g.r <= CHAIR_GRID.r2 + 0.5;
 }
 
 function onCanvasDown(ev: MouseEvent) {
   const pt = canvasCoords(ev);
+  if (!pt) return;
   const found = hitTestChar(ev);
-  if (!found || !pt) return;
-  // Always pin sticky details immediately on click
-  if (selectedId.value !== found.id) chatPrompt.value = "";
-  selectedId.value = found.id;
-  if (canSetChair(found) && !props.chairSending) {
-    dragCandidate.value = found;
-    dragStart.value = { x: pt.mx, y: pt.my };
-    dragPos.value = { x: pt.mx, y: pt.my };
+  if (found) {
+    if (selectedId.value !== found.id) chatPrompt.value = "";
+    selectedId.value = found.id;
+    if (canSetChair(found) && !props.chairSending) {
+      dragCandidate.value = found;
+      dragStart.value = { x: pt.mx, y: pt.my };
+      dragPos.value = { x: pt.mx, y: pt.my };
+    }
+    return;
   }
+  // Dragging empty canvas pans the 3D camera
+  isPanning.value = true;
+  panStart.value = { x: pt.mx, y: pt.my, panX: camPan.value.x, panY: camPan.value.y };
 }
 
 function onCanvasMove(ev: MouseEvent) {
   const pt = canvasCoords(ev);
   if (!pt) return;
+  if (isPanning.value) {
+    camPan.value = {
+      x: panStart.value.panX + (pt.mx - panStart.value.x),
+      y: panStart.value.panY + (pt.my - panStart.value.y),
+    };
+    return;
+  }
   if (dragCandidate.value) {
     const dist = Math.hypot(pt.mx - dragStart.value.x, pt.my - dragStart.value.y);
     if (dist >= 6) {
@@ -656,8 +677,8 @@ function onCanvasMove(ev: MouseEvent) {
   if (found && canvasRef.value) {
     const rect = canvasRef.value.getBoundingClientRect();
     hoverPos.value = {
-      x: Math.min(rect.width - 230, Math.max(8, ev.clientX - rect.left + 12)),
-      y: Math.max(8, ev.clientY - rect.top - 72),
+      x: Math.min(rect.width - 240, Math.max(8, ev.clientX - rect.left + 14)),
+      y: Math.max(8, ev.clientY - rect.top - 84),
     };
   }
 }
@@ -670,6 +691,11 @@ function onCanvasUp(ev: MouseEvent) {
   dragCandidate.value = null;
   dragChar.value = null;
   overChairZone.value = false;
+  isPanning.value = false;
+}
+
+function onCanvasWheel(ev: WheelEvent) {
+  adjustZoom(ev.deltaY < 0 ? 0.08 : -0.08);
 }
 
 function onStageLeave() {
@@ -677,6 +703,7 @@ function onStageLeave() {
   dragCandidate.value = null;
   dragChar.value = null;
   overChairZone.value = false;
+  isPanning.value = false;
 }
 
 function canSetChair(a: LiveOfficeAgent): boolean {
@@ -696,7 +723,6 @@ function requestChair(candidate: OfficeChar) {
     id: endpoint.sessionId,
     project: endpoint.projectPath,
   });
-  // The crown is derived only from refreshed liveAgents, never from a local click.
 }
 
 function submitPrivateChat() {
@@ -713,7 +739,6 @@ function submitPrivateChat() {
     chatId: endpoint.sessionId,
     prompt,
   });
-  // Preserve the draft for a failed request; parent owns delivery feedback.
 }
 
 async function copyChatId(id: string) {
@@ -728,7 +753,7 @@ let simTick = 0;
 
 function stepAnimation() {
   simTick += 1;
-  const speed = 2.6;
+  const speed = 0.14;
   for (const c of chars.value) {
     c.animFrame += 1;
     if (c.bubble) {
@@ -737,22 +762,21 @@ function stepAnimation() {
     }
     if (c.path.length > 0) {
       const next = c.path[0]!;
-      const tx = next.c * TILE, ty = next.r * TILE;
-      const dx = tx - c.x, dy = ty - c.y;
-      const dist = Math.hypot(dx, dy);
+      const dc = next.c - c.c, dr = next.r - c.r;
+      const dist = Math.hypot(dc, dr);
       if (dist <= speed) {
-        c.x = tx; c.y = ty; c.path.shift();
+        c.c = next.c; c.r = next.r; c.path.shift();
       } else {
-        c.x += (dx / dist) * speed;
-        c.y += (dy / dist) * speed;
+        c.c += (dc / dist) * speed;
+        c.r += (dr / dist) * speed;
       }
       if (c.path.length === 0) {
         if (c.pendingMode === "handoff" || c.pendingMode === "talk") {
           c.state = "talk";
           c.carrying = undefined;
-          c.bubble = { text: c.pendingMsg ?? "Hoạt động Bridge", ttl: 130, tone: "handoff" };
+          c.bubble = { text: c.pendingMsg ?? "Hoạt động Bridge", ttl: 120, tone: "handoff" };
           c.pendingMode = "return";
-          c.waitTicks = 75;
+          c.waitTicks = 60;
         } else if (c.pendingMode === "return") {
           c.pendingMode = undefined;
           c.targetId = undefined;
@@ -764,111 +788,215 @@ function stepAnimation() {
     if (c.pendingMode === "return") {
       c.waitTicks -= 1;
       if (c.waitTicks <= 0) {
-        c.path = findPath({ c: Math.round(c.x / TILE), r: Math.round(c.y / TILE) }, c.home);
+        c.path = [{ c: c.home.c, r: c.home.r }];
         c.state = "walk";
-        if (c.path.length === 0) {
-          c.pendingMode = undefined;
-          c.state = c.zone === "nap" ? "nap" : c.zone === "canteen" ? "canteen" : c.resting ? "rest" : c.busy ? "type" : "idle";
-        }
       }
     }
   }
 }
 
-function drawDesk(ctx: CanvasRenderingContext2D, d: { c: number; r: number; w: number; label?: string }) {
-  const x = d.c * TILE, y = d.r * TILE, w = d.w * TILE;
-  ctx.fillStyle = "#92400e";
-  ctx.fillRect(x + 1, y + 4, w - 2, TILE - 6);
-  ctx.fillStyle = "#b45309";
-  ctx.fillRect(x + 2, y + 4, w - 4, 4);
-  const mx = x + Math.floor(w / 2) - 7;
-  ctx.fillStyle = "#0f172a";
-  ctx.fillRect(mx, y + 1, 14, 10);
-  ctx.fillStyle = (simTick >> 3) % 2 === 0 ? "#38bdf8" : "#22d3ee";
-  ctx.fillRect(mx + 2, y + 3, 10, 6);
+// ── 3D Isometric Primitives ───────────────────────────────────────────────────
+
+function drawIsoQuad(
+  ctx: CanvasRenderingContext2D,
+  c1: number, r1: number, c2: number, r2: number, z: number,
+  fill: string, stroke?: string, lineWidth = 1,
+) {
+  const p1 = toIso(c1, r1, z);
+  const p2 = toIso(c2, r1, z);
+  const p3 = toIso(c2, r2, z);
+  const p4 = toIso(c1, r2, z);
+  ctx.beginPath();
+  ctx.moveTo(p1.x, p1.y);
+  ctx.lineTo(p2.x, p2.y);
+  ctx.lineTo(p3.x, p3.y);
+  ctx.lineTo(p4.x, p4.y);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
 }
 
-function drawCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideX?: number, overrideY?: number) {
-  const cx = Math.round((overrideX ?? c.x) + TILE / 2);
-  const cy = Math.round((overrideY ?? c.y) + TILE / 2);
-  const walking = c.path.length > 0 && overrideX === undefined;
-  const typing = c.state === "type" && overrideX === undefined;
-  const step = walking ? Math.sin(c.animFrame * 0.35) * 2.5 : 0;
-  const bob = typing ? Math.sin(c.animFrame * 0.4) * 0.9 : walking ? Math.abs(Math.sin(c.animFrame * 0.35)) * -1.8 : 0;
+function drawIsoBox(
+  ctx: CanvasRenderingContext2D,
+  c: number, r: number, w: number, d: number, h: number, z: number,
+  topCol: string, leftCol: string, rightCol: string,
+) {
+  const t1 = toIso(c, r, z + h);
+  const t2 = toIso(c + w, r, z + h);
+  const t3 = toIso(c + w, r + d, z + h);
+  const t4 = toIso(c, r + d, z + h);
+  const b2 = toIso(c + w, r, z);
+  const b3 = toIso(c + w, r + d, z);
+  const b4 = toIso(c, r + d, z);
 
-  if (overrideX === undefined && (c.id === selectedId.value || hoveredChar.value?.id === c.id)) {
+  // Left-front face (r + d)
+  ctx.beginPath();
+  ctx.moveTo(t4.x, t4.y); ctx.lineTo(t3.x, t3.y); ctx.lineTo(b3.x, b3.y); ctx.lineTo(b4.x, b4.y);
+  ctx.closePath();
+  ctx.fillStyle = leftCol;
+  ctx.fill();
+
+  // Right-front face (c + w)
+  ctx.beginPath();
+  ctx.moveTo(t3.x, t3.y); ctx.lineTo(t2.x, t2.y); ctx.lineTo(b2.x, b2.y); ctx.lineTo(b3.x, b3.y);
+  ctx.closePath();
+  ctx.fillStyle = rightCol;
+  ctx.fill();
+
+  // Top face
+  ctx.beginPath();
+  ctx.moveTo(t1.x, t1.y); ctx.lineTo(t2.x, t2.y); ctx.lineTo(t3.x, t3.y); ctx.lineTo(t4.x, t4.y);
+  ctx.closePath();
+  ctx.fillStyle = topCol;
+  ctx.fill();
+}
+
+function draw3DDesk(ctx: CanvasRenderingContext2D, c: number, r: number, w = 2.0, accent = "#38bdf8") {
+  // Desk legs/base + wood top
+  drawIsoBox(ctx, c - w / 2, r - 1.15, w, 0.85, 10, 0, "#b45309", "#78350f", "#92400e");
+  // Glowing monitor
+  drawIsoBox(ctx, c - 0.35, r - 0.95, 0.7, 0.2, 8, 10, "#1e293b", "#0f172a", (simTick >> 3) % 2 === 0 ? accent : "#22d3ee");
+}
+
+function draw3DCanteenTable(ctx: CanvasRenderingContext2D, c: number, r: number) {
+  drawIsoBox(ctx, c - 1.0, r - 0.65, 2.0, 1.1, 9, 0, "#d97706", "#9a3412", "#7c2d12");
+  // Lunch tray & coffee cup
+  drawIsoBox(ctx, c - 0.55, r - 0.35, 0.55, 0.45, 2, 9, "#f8fafc", "#cbd5e1", "#94a3b8");
+  drawIsoBox(ctx, c + 0.25, r - 0.25, 0.25, 0.25, 3, 9, "#fef3c7", "#f59e0b", "#b45309");
+}
+
+function draw3DNapBed(ctx: CanvasRenderingContext2D, c: number, r: number) {
+  // Bed frame
+  drawIsoBox(ctx, c - 0.85, r - 0.65, 1.7, 1.15, 5, 0, "#312e81", "#1e1b4b", "#272463");
+  // Cozy blanket
+  drawIsoBox(ctx, c - 0.2, r - 0.55, 0.95, 0.95, 2, 5, "#4f46e5", "#3730a3", "#4338ca");
+  // White pillow
+  drawIsoBox(ctx, c - 0.78, r - 0.52, 0.48, 0.88, 3, 5, "#f8fafc", "#cbd5e1", "#e2e8f0");
+}
+
+function draw3DCoffeeBar(ctx: CanvasRenderingContext2D) {
+  // Espresso counter (c=1.6..4.2, r=17.4..18.5)
+  drawIsoBox(ctx, 1.6, 17.4, 2.6, 1.0, 12, 0, "#b45309", "#78350f", "#5c2708");
+  // Espresso machine
+  drawIsoBox(ctx, 2.0, 17.55, 0.85, 0.65, 8, 12, "#475569", "#1e293b", "#334155");
+  // Steam puffs
+  const st = (simTick >> 3) % 3;
+  const sp = toIso(2.4, 17.8, 22 + st * 3);
+  ctx.fillStyle = "rgba(226, 232, 240, 0.6)";
+  ctx.beginPath();
+  ctx.arc(sp.x, sp.y, 2.5 * camZoom.value, 0, Math.PI * 2);
+  ctx.fill();
+  // Water cooler
+  drawIsoBox(ctx, 3.3, 17.6, 0.55, 0.55, 9, 12, "#38bdf8", "#0284c7", "#0369a1");
+}
+
+function draw3DPlant(ctx: CanvasRenderingContext2D, p: TilePt) {
+  drawIsoBox(ctx, p.c - 0.35, p.r - 0.35, 0.7, 0.7, 6, 0, "#b45309", "#7c2d12", "#9a3412");
+  drawIsoBox(ctx, p.c - 0.5, p.r - 0.5, 1.0, 1.0, 11, 6, "#22c55e", "#15803d", "#16a34a");
+}
+
+function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideScreen?: { x: number; y: number }) {
+  const s = camZoom.value;
+  const pt = overrideScreen ?? toIso(c.c, c.r, c.state === "nap" ? 6 : 0);
+  if (!overrideScreen) {
+    c.screenX = pt.x;
+    c.screenY = pt.y;
+  }
+  const walking = c.path.length > 0 && !overrideScreen;
+  const typing = c.state === "type" && !overrideScreen;
+  const sleeping = c.resting || c.state === "nap";
+  const bob = typing ? Math.sin(c.animFrame * 0.4) * 1.4 * s : walking ? Math.abs(Math.sin(c.animFrame * 0.35)) * -3 * s : 0;
+
+  // Selection / hover ring
+  if (!overrideScreen && (c.id === selectedId.value || hoveredChar.value?.id === c.id)) {
     ctx.strokeStyle = c.id === selectedId.value ? "#fbbf24" : "#38bdf8";
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
-    ctx.ellipse(cx, cy + 9, 11, 5, 0, 0, Math.PI * 2);
+    ctx.ellipse(pt.x, pt.y + 2 * s, 13 * s, 6.5 * s, 0, 0, Math.PI * 2);
     ctx.stroke();
   }
 
-  ctx.fillStyle = "rgba(0,0,0,0.35)";
-  ctx.fillRect(cx - 6, cy + 7, 12, 3);
-  ctx.fillStyle = "#1e293b";
-  ctx.fillRect(cx - 4, Math.round(cy + 3 + step * 0.5), 3, 5);
-  ctx.fillRect(cx + 1, Math.round(cy + 3 - step * 0.5), 3, 5);
+  // Ground shadow
+  ctx.fillStyle = "rgba(0,0,0,0.38)";
+  ctx.beginPath();
+  ctx.ellipse(pt.x, pt.y + 2 * s, 8.5 * s, 4.2 * s, 0, 0, Math.PI * 2);
+  ctx.fill();
 
-  const py = Math.round(cy + bob);
+  const px = pt.x;
+  const py = pt.y + bob;
+
+  // 3D voxel-style torso + legs
+  ctx.fillStyle = "#0f172a";
+  ctx.fillRect(px - 4.5 * s, py - 6 * s, 3.5 * s, 7 * s);
+  ctx.fillRect(px + 1 * s, py - 6 * s, 3.5 * s, 7 * s);
+
+  // Shirt body (left/right 3D shading)
   ctx.fillStyle = c.shirt;
-  ctx.fillRect(cx - 6, py - 4, 12, 8);
+  ctx.fillRect(px - 6.5 * s, py - 15 * s, 13 * s, 10 * s);
+  ctx.fillStyle = "rgba(0,0,0,0.22)";
+  ctx.fillRect(px, py - 15 * s, 6.5 * s, 10 * s);
+
+  // Head
   ctx.fillStyle = c.skin;
-  if (typing) {
-    const off = (c.animFrame >> 2) % 2 === 0 ? -1 : 1;
-    ctx.fillRect(cx - 8, py - 2 + off, 2, 4);
-    ctx.fillRect(cx + 6, py - 2 - off, 2, 4);
-  } else {
-    ctx.fillRect(cx - 8, py - 2, 2, 5);
-    ctx.fillRect(cx + 6, py - 2, 2, 5);
-  }
-  ctx.fillRect(cx - 5, py - 12, 10, 8);
+  ctx.fillRect(px - 5.5 * s, py - 24 * s, 11 * s, 9 * s);
   ctx.fillStyle = c.hair;
-  ctx.fillRect(cx - 5, py - 13, 10, 3);
-  const sleeping = c.resting || c.state === "nap";
+  ctx.fillRect(px - 5.5 * s, py - 25.5 * s, 11 * s, 3.5 * s);
+
+  // Eyes (closed when sleeping/resting)
   ctx.fillStyle = "#0f172a";
   if (sleeping) {
-    ctx.fillRect(cx - 3, py - 8, 2, 1);
-    ctx.fillRect(cx + 1, py - 8, 2, 1);
+    ctx.fillRect(px - 3.5 * s, py - 19.5 * s, 2.5 * s, 1 * s);
+    ctx.fillRect(px + 1 * s, py - 19.5 * s, 2.5 * s, 1 * s);
   } else {
-    ctx.fillRect(cx - 3, py - 9, 2, 2);
-    ctx.fillRect(cx + 1, py - 9, 2, 2);
-  }
-  if (c.crown) {
-    ctx.fillStyle = "#fbbf24";
-    ctx.fillRect(cx - 4, py - 16, 8, 3);
-    ctx.fillRect(cx - 4, py - 18, 2, 2);
-    ctx.fillRect(cx - 1, py - 18, 2, 2);
-    ctx.fillRect(cx + 2, py - 18, 2, 2);
-  }
-  if (c.carrying) {
-    ctx.fillStyle = c.carrying.color;
-    ctx.fillRect(cx + 5, py - 6, 8, 7);
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(cx + 6, py - 4, 6, 1);
-  } else if (c.state === "canteen" && overrideX === undefined) {
-    // Tiny coffee mug in hand while relaxing in Canteen
-    ctx.fillStyle = "#f8fafc";
-    ctx.fillRect(cx + 6, py - 3, 5, 5);
-    ctx.fillStyle = "#92400e";
-    ctx.fillRect(cx + 7, py - 2, 3, 2);
-  }
-  if (sleeping && overrideX === undefined) {
-    // Floating Zzz animation for napping / resting bosses
-    const drift = ((simTick + c.animFrame) % 36) / 36;
-    ctx.fillStyle = `rgba(147, 197, 253, ${(1 - drift * 0.65).toFixed(2)})`;
-    ctx.font = "bold 8px monospace";
-    ctx.fillText("Zzz", cx + 8, Math.round(py - 10 - drift * 10));
+    ctx.fillRect(px - 3.5 * s, py - 20.5 * s, 2 * s, 2 * s);
+    ctx.fillRect(px + 1.5 * s, py - 20.5 * s, 2 * s, 2 * s);
   }
 
-  const label = c.kind === "owner" ? c.name : `${agentName(c)} ${c.projectName}`;
-  ctx.font = "bold 8px monospace";
-  const lw = Math.max(42, ctx.measureText(label.slice(0, 22)).width + 8);
-  ctx.fillStyle = "rgba(15,23,42,0.85)";
-  ctx.fillRect(cx - lw / 2, py - 28, lw, 11);
-  ctx.fillStyle = c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : c.online ? "#e2e8f0" : "#94a3b8";
+  // Chair / Owner crown
+  if (c.crown) {
+    ctx.fillStyle = "#fbbf24";
+    ctx.fillRect(px - 4.5 * s, py - 29 * s, 9 * s, 3 * s);
+    ctx.fillRect(px - 4.5 * s, py - 31.5 * s, 2 * s, 2.5 * s);
+    ctx.fillRect(px - 1 * s, py - 31.5 * s, 2 * s, 2.5 * s);
+    ctx.fillRect(px + 2.5 * s, py - 31.5 * s, 2 * s, 2.5 * s);
+  }
+
+  // Coffee mug in Canteen
+  if (c.state === "canteen" && !overrideScreen) {
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillRect(px + 6.5 * s, py - 13 * s, 4.5 * s, 5 * s);
+    ctx.fillStyle = "#92400e";
+    ctx.fillRect(px + 7.5 * s, py - 12 * s, 2.5 * s, 2 * s);
+  }
+
+  // Floating Zzz in Nap Room
+  if (sleeping && !overrideScreen) {
+    const drift = ((simTick + c.animFrame) % 40) / 40;
+    ctx.fillStyle = `rgba(147, 197, 253, ${(1 - drift * 0.65).toFixed(2)})`;
+    ctx.font = `bold ${Math.max(8, Math.round(9 * s))}px monospace`;
+    ctx.fillText("Zzz", px + 8 * s, py - (20 + drift * 14) * s);
+  }
+
+  // Compact Floating Tag
+  const tag = c.kind === "owner" ? c.name : `${agentName(c)} ${c.projectName}`;
+  const fontSize = Math.max(8, Math.round(8.5 * s));
+  ctx.font = `bold ${fontSize}px monospace`;
+  const shortTag = tag.slice(0, 22);
+  const tw = Math.max(40, ctx.measureText(shortTag).width + 8);
+  const th = fontSize + 4;
+  ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+  ctx.fillRect(px - tw / 2, py - 38 * s - th / 2, tw, th);
+  ctx.strokeStyle = c.provider === "gemini" ? "rgba(59,130,246,0.65)" : c.provider === "claude" ? "rgba(16,185,129,0.65)" : c.crown ? "rgba(251,191,36,0.8)" : "rgba(148,163,184,0.3)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(px - tw / 2, py - 38 * s - th / 2, tw, th);
+  ctx.fillStyle = c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : "#f1f5f9";
   ctx.textAlign = "center";
-  ctx.fillText(label.slice(0, 22), cx, py - 20);
+  ctx.fillText(shortTag, px, py - 38 * s + fontSize / 2 - 1);
   ctx.textAlign = "left";
 }
 
@@ -876,11 +1004,11 @@ function drawBubble(ctx: CanvasRenderingContext2D, c: OfficeChar) {
   if (!c.bubble) return;
   const text = c.bubble.text.slice(0, 34);
   ctx.font = "bold 9px sans-serif";
-  const tw = Math.max(48, ctx.measureText(text).width + 12);
-  const bx = Math.max(6, Math.min(COLS * TILE - tw - 6, Math.round(c.x + TILE / 2 - tw / 2)));
-  const by = Math.max(4, Math.round(c.y - 44));
-  ctx.fillStyle = c.bubble.tone === "handoff" ? "#fef3c7" : c.bubble.tone === "reply" ? "#d1fae5" : "#f8fafc";
-  ctx.strokeStyle = c.bubble.tone === "handoff" ? "#d97706" : c.bubble.tone === "reply" ? "#059669" : "#334155";
+  const tw = Math.max(52, ctx.measureText(text).width + 12);
+  const bx = Math.max(8, Math.min(CANVAS_W - tw - 8, Math.round(c.screenX - tw / 2)));
+  const by = Math.max(8, Math.round(c.screenY - 62 * camZoom.value));
+  ctx.fillStyle = c.bubble.tone === "handoff" ? "#fef3c7" : "#f8fafc";
+  ctx.strokeStyle = c.bubble.tone === "handoff" ? "#d97706" : "#334155";
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.roundRect(bx, by, tw, 18, 5);
@@ -890,154 +1018,124 @@ function drawBubble(ctx: CanvasRenderingContext2D, c: OfficeChar) {
   ctx.fillText(text, bx + 6, by + 12);
 }
 
-function drawLoungeFurniture(ctx: CanvasRenderingContext2D) {
-  // Coffee bar counter + espresso machine with animated steam (c=2..4, r=17)
-  const bx = 2 * TILE, by = 17 * TILE;
-  ctx.fillStyle = "#78350f";
-  ctx.fillRect(bx + 1, by + 3, 3 * TILE - 2, TILE - 4);
-  ctx.fillStyle = "#b45309";
-  ctx.fillRect(bx + 2, by + 3, 3 * TILE - 4, 4);
-  // Espresso machine
-  ctx.fillStyle = "#334155";
-  ctx.fillRect(bx + 8, by - 4, 14, 12);
-  ctx.fillStyle = "#ef4444";
-  ctx.fillRect(bx + 10, by - 2, 4, 3);
-  // Animated steam
-  const steam = (simTick >> 3) % 3;
-  ctx.fillStyle = "rgba(226, 232, 240, 0.55)";
-  ctx.fillRect(bx + 13, by - 8 - steam * 2, 2, 3);
-  ctx.fillRect(bx + 17, by - 7 - ((steam + 1) % 3) * 2, 2, 3);
-  // Water dispenser
-  ctx.fillStyle = "#38bdf8";
-  ctx.fillRect(bx + 44, by - 4, 10, 9);
-  ctx.fillStyle = "#e2e8f0";
-  ctx.fillRect(bx + 44, by + 5, 10, 8);
-
-  // Canteen dining tables with lunch trays & coffee mugs
-  for (const t of canteenTables) {
-    const tx = t.c * TILE, ty = t.r * TILE, tw = t.w * TILE;
-    ctx.fillStyle = "#9a3412";
-    ctx.fillRect(tx + 2, ty + 4, tw - 4, TILE - 6);
-    ctx.fillStyle = "#d97706";
-    ctx.fillRect(tx + 3, ty + 4, tw - 6, 4);
-    // Lunch tray & cup
-    ctx.fillStyle = "#e2e8f0";
-    ctx.fillRect(tx + 12, ty + 8, 12, 7);
-    ctx.fillStyle = "#22c55e";
-    ctx.fillRect(tx + 14, ty + 10, 4, 3);
-    ctx.fillStyle = "#f59e0b";
-    ctx.fillRect(tx + 19, ty + 10, 3, 3);
-    ctx.fillStyle = "#f8fafc";
-    ctx.fillRect(tx + tw - 18, ty + 9, 5, 5);
-  }
-
-  // Nap beds / recliners with pillows & cozy blankets
-  for (const b of napBeds) {
-    const nx = b.c * TILE - 6, ny = b.r * TILE - 4;
-    ctx.fillStyle = "#312e81";
-    ctx.fillRect(nx, ny, TILE + 12, TILE + 8);
-    ctx.fillStyle = "#4338ca";
-    ctx.fillRect(nx + 2, ny + 8, TILE + 8, TILE - 4);
-    // Pillow
-    ctx.fillStyle = "#e2e8f0";
-    ctx.fillRect(nx + 4, ny + 2, TILE + 4, 6);
-  }
-}
-
 function renderOffice() {
   const canvas = canvasRef.value;
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  const w = canvas.width, h = canvas.height;
 
-  // Top: Executive Floor
-  ctx.fillStyle = "#1e293b";
-  ctx.fillRect(0, 0, w, 6 * TILE);
-  // Middle: Staff & Parallel Batch Floor
-  ctx.fillStyle = "#172033";
-  ctx.fillRect(0, 6 * TILE, w, 9 * TILE);
-  // Bottom Left: Canteen & Coffee Lounge (warm dark tone)
-  ctx.fillStyle = "#231f2e";
-  ctx.fillRect(0, 15 * TILE, 18 * TILE, h - 15 * TILE);
-  // Bottom Right: Nap Room (cozy deep indigo)
-  ctx.fillStyle = "#1a1b34";
-  ctx.fillRect(18 * TILE, 15 * TILE, w - 18 * TILE, h - 15 * TILE);
+  // Deep space / studio backdrop
+  const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
+  grad.addColorStop(0, "#0b1120");
+  grad.addColorStop(1, "#0f172a");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
-  ctx.strokeStyle = "rgba(148,163,184,0.06)";
+  // 3D Base Slab thickness (gives floating 3D architectural diorama look)
+  drawIsoBox(ctx, 0, 0, COLS, ROWS, 8, -8, "#1e293b", "#0f172a", "#172033");
+
+  // 4 Distinct Zone Floors
+  // 1. Executive Active Wing
+  drawIsoQuad(ctx, 0.3, 0.3, 33.7, 8.6, 0, "#1e293b", "rgba(148,163,184,0.18)");
+  // 2. Staff & Parallel Batch Wing
+  drawIsoQuad(ctx, 0.3, 9.2, 33.7, 16.0, 0, "#162033", "rgba(56,189,248,0.16)");
+  // 3. Canteen & Coffee Lounge (Bottom-Left)
+  drawIsoQuad(ctx, 0.3, 16.6, 16.8, 25.6, 0, "#261f2f", "rgba(251,191,36,0.22)");
+  // 4. Nap Room (Bottom-Right)
+  drawIsoQuad(ctx, 17.4, 16.6, 33.7, 25.6, 0, "#1a1b38", "rgba(147,197,253,0.22)");
+
+  // Subtle isometric floor grid lines
+  ctx.strokeStyle = "rgba(148,163,184,0.055)";
   ctx.lineWidth = 1;
-  for (let c = 0; c <= COLS; c++) { ctx.beginPath(); ctx.moveTo(c * TILE, 0); ctx.lineTo(c * TILE, h); ctx.stroke(); }
-  for (let r = 0; r <= ROWS; r++) { ctx.beginPath(); ctx.moveTo(0, r * TILE); ctx.lineTo(w, r * TILE); ctx.stroke(); }
-
-  ctx.fillStyle = "#334155";
-  for (let r = 0; r < ROWS; r++) {
-    for (let c = 0; c < COLS; c++) {
-      const isWall = r === 0 || r === ROWS - 1 || c === 0 || c === COLS - 1
-        || ((r === 6 || r === 15) && blocked[r]?.[c])
-        || (c === 18 && r >= 16 && r < ROWS - 1 && blocked[r]?.[c]);
-      if (isWall) {
-        ctx.fillRect(c * TILE, r * TILE, TILE, TILE);
-        ctx.fillStyle = "#475569";
-        ctx.fillRect(c * TILE, r * TILE, TILE, 4);
-        ctx.fillStyle = "#334155";
-      }
-    }
+  for (let c = 1; c < COLS; c += 2) {
+    const a = toIso(c, 0, 0), b = toIso(c, ROWS, 0);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+  for (let r = 1; r < ROWS; r += 2) {
+    const a = toIso(0, r, 0), b = toIso(COLS, r, 0);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
   }
 
-  // Chair throne drop zone highlight (always subtle border, glows gold when dragging a Boss)
-  ctx.save();
-  ctx.fillStyle = dragChar.value
-    ? (overChairZone.value ? "rgba(251, 191, 36, 0.30)" : "rgba(251, 191, 36, 0.14)")
-    : "rgba(251, 191, 36, 0.05)";
-  ctx.strokeStyle = dragChar.value
-    ? (overChairZone.value ? "#fbbf24" : "rgba(251, 191, 36, 0.7)")
-    : "rgba(251, 191, 36, 0.28)";
-  ctx.lineWidth = dragChar.value ? 2.5 : 1;
-  ctx.setLineDash(dragChar.value ? [5, 3] : [3, 3]);
-  ctx.strokeRect(CHAIR_ZONE.x1, CHAIR_ZONE.y1, CHAIR_ZONE.x2 - CHAIR_ZONE.x1, CHAIR_ZONE.y2 - CHAIR_ZONE.y1);
-  ctx.fillRect(CHAIR_ZONE.x1, CHAIR_ZONE.y1, CHAIR_ZONE.x2 - CHAIR_ZONE.x1, CHAIR_ZONE.y2 - CHAIR_ZONE.y1);
-  ctx.restore();
+  // Back 3D Architectural Walls (top-left & top-right perimeter)
+  drawIsoBox(ctx, 0, 0, COLS, 0.4, 22, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 0, 0, 0.4, ROWS, 22, 0, "#475569", "#334155", "#1e293b");
 
-  ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
-  ctx.font = "bold 9px monospace";
-  ctx.fillText(dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR ZONE", CHAIR_ZONE.x1 + 6, CHAIR_ZONE.y2 - 6);
+  // Low glass/slate interior 3D room dividers with wide doorways
+  drawIsoBox(ctx, 0.4, 8.7, 12, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 16.5, 8.7, 17.1, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 0.4, 16.1, 12, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 16.5, 16.1, 17.1, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
+  // Divider between Canteen and Nap Room
+  drawIsoBox(ctx, 16.9, 16.5, 0.35, 3.6, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 16.9, 22.3, 0.35, 3.3, 10, 0, "#475569", "#334155", "#1e293b");
 
-  ctx.fillStyle = "rgba(251, 191, 36, 0.8)";
-  ctx.font = "bold 10px monospace";
-  ctx.fillText("BAN LANH DAO ACTIVE (GEMINI / CHAIR / DU AN DANG CHAY)", 9 * TILE, TILE - 6);
-  ctx.fillStyle = "rgba(148, 163, 184, 0.8)";
-  ctx.fillText("NHAN VIEN & LO CHAY SONG SONG (CHATGPT / GEMINI CHAT)", 2 * TILE, 8 * TILE - 6);
-  ctx.fillStyle = "rgba(252, 211, 77, 0.85)";
-  ctx.fillText("☕ CAN TIN & CA PHE (SEP DU AN IT DUNG)", 2 * TILE, 17 * TILE - 8);
-  ctx.fillStyle = "rgba(147, 197, 253, 0.85)";
-  ctx.fillText("💤 PHONG NGU TRUA (CHAIR / SEP NGHI & OFFLINE)", 20 * TILE, 17 * TILE - 8);
+  // 👑 Golden 3D Chair Throne Dais (drag-and-drop target)
+  const glowFill = dragChar.value
+    ? (overChairZone.value ? "rgba(251, 191, 36, 0.42)" : "rgba(251, 191, 36, 0.20)")
+    : "rgba(251, 191, 36, 0.09)";
+  const glowStroke = dragChar.value
+    ? (overChairZone.value ? "#fbbf24" : "rgba(251, 191, 36, 0.85)")
+    : "rgba(251, 191, 36, 0.4)";
+  drawIsoQuad(ctx, CHAIR_GRID.c1, CHAIR_GRID.r1, CHAIR_GRID.c2, CHAIR_GRID.r2, 1, glowFill, glowStroke, dragChar.value ? 2.5 : 1.2);
+  draw3DDesk(ctx, 4, 2.7, 2.4, "#fbbf24");
 
-  for (const p of plants) {
-    const px = p.c * TILE + 12, py = p.r * TILE + 12;
-    ctx.fillStyle = "#9a3412";
-    ctx.fillRect(px - 5, py + 2, 10, 7);
-    ctx.fillStyle = "#16a34a";
-    ctx.beginPath(); ctx.arc(px, py - 2, 8, 0, Math.PI * 2); ctx.fill();
+  // Zone 3D Floor Labels
+  const labelAt = (c: number, r: number, text: string, color: string) => {
+    const p = toIso(c, r, 2);
+    ctx.font = `bold ${Math.max(9, Math.round(10 * camZoom.value))}px monospace`;
+    ctx.fillStyle = color;
+    ctx.fillText(text, p.x, p.y);
+  };
+  labelAt(1.3, 5.7, dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR THRONE", "#fbbf24");
+  labelAt(10.5, 1.1, "🏢 BAN LANH DAO ACTIVE (GEMINI / CHAIR / ACTIVE)", "rgba(251, 191, 36, 0.88)");
+  labelAt(2.0, 9.9, "⚡ SAN NHAN VIEN & BATCH (CHATGPT / GEMINI CHAT)", "rgba(125, 211, 252, 0.85)");
+  labelAt(1.5, 17.3, "☕ CAN TIN & CA PHE (DU AN IT DUNG)", "rgba(252, 211, 77, 0.9)");
+  labelAt(18.5, 17.3, "💤 PHONG NGU TRUA (CLAUDE / CODEX / SEP NGHI)", "rgba(147, 197, 253, 0.9)");
+
+  // Draw 3D Furniture sorted by isometric depth (c + r)
+  type Drawable = { depth: number; draw: () => void };
+  const scene: Drawable[] = [];
+
+  for (const s of BOSS_SLOTS) {
+    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 2.2, "#60a5fa") });
   }
-  for (const d of desks) drawDesk(ctx, d);
-  drawLoungeFurniture(ctx);
-
-  const sorted = [...chars.value].sort((a, b) => a.y - b.y);
-  for (const c of sorted) {
-    if (dragChar.value?.id === c.id) {
-      ctx.save();
-      ctx.globalAlpha = 0.35;
-      drawCharacter(ctx, c);
-      ctx.restore();
-    } else {
-      drawCharacter(ctx, c);
-    }
+  for (const s of STAFF_SLOTS) {
+    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 1.8, "#34d399") });
   }
-  for (const c of sorted) drawBubble(ctx, c);
+  scene.push({ depth: 2.9 + 17.9, draw: () => draw3DCoffeeBar(ctx) });
+  for (const t of CANTEEN_TABLES) {
+    scene.push({ depth: t.c + t.r, draw: () => draw3DCanteenTable(ctx, t.c, t.r) });
+  }
+  for (const b of NAP_BEDS) {
+    scene.push({ depth: b.c + b.r - 0.15, draw: () => draw3DNapBed(ctx, b.c, b.r) });
+  }
+  for (const p of PLANTS) {
+    scene.push({ depth: p.c + p.r, draw: () => draw3DPlant(ctx, p) });
+  }
 
-  // Draw dragged Boss sprite floating under cursor
+  for (const ch of visibleChars.value) {
+    scene.push({
+      depth: ch.c + ch.r + 0.1,
+      draw: () => {
+        if (dragChar.value?.id === ch.id) {
+          ctx.save();
+          ctx.globalAlpha = 0.35;
+          draw3DCharacter(ctx, ch);
+          ctx.restore();
+        } else {
+          draw3DCharacter(ctx, ch);
+        }
+      },
+    });
+  }
+
+  scene.sort((a, b) => a.depth - b.depth);
+  for (const item of scene) item.draw();
+  for (const ch of visibleChars.value) drawBubble(ctx, ch);
+
+  // Floating dragged Boss under cursor
   if (dragChar.value) {
-    drawCharacter(ctx, dragChar.value, dragPos.value.x - TILE / 2, dragPos.value.y - TILE / 2);
+    draw3DCharacter(ctx, dragChar.value, { x: dragPos.value.x, y: dragPos.value.y + 12 * camZoom.value });
   }
 }
 
@@ -1045,7 +1143,6 @@ let timer: number | undefined;
 let rafId = 0;
 
 onMounted(() => {
-  buildOfficeMap();
   syncRealAgents(props.liveAgents);
   renderOffice();
   timer = window.setInterval(() => {
@@ -1081,18 +1178,26 @@ onBeforeUnmount(() => {
 <style scoped>
 .pa-office { display: flex; flex-direction: column; gap: 10px; }
 .pa-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
-.pa-title-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.pa-title { font-weight: 800; font-size: 0.96rem; color: #f8fafc; }
-.pa-badge { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: rgba(59,130,246,0.2); color: #93c5fd; border: 1px solid rgba(59,130,246,0.35); }
-.pa-proj-pill { font-family: monospace; font-size: 0.72rem; padding: 2px 7px; border-radius: 999px; background: rgba(16,185,129,0.18); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); font-weight: 700; }
-.pa-live-dot { display: flex; align-items: center; gap: 6px; font-size: 0.74rem; color: #6ee7b7; }
+.pa-title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pa-title { font-weight: 800; font-size: 0.98rem; color: #f8fafc; }
+.pa-badge { font-size: 0.72rem; padding: 2px 9px; border-radius: 999px; background: rgba(59,130,246,0.2); color: #93c5fd; border: 1px solid rgba(59,130,246,0.35); }
+.pa-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pa-filter-group, .pa-zoom-group { display: flex; align-items: center; gap: 4px; }
+.pa-pill-btn { padding: 3px 9px; border-radius: 999px; border: 1px solid rgba(148,163,184,0.3); background: rgba(30,41,59,0.75); color: #cbd5e1; font-size: 0.72rem; cursor: pointer; }
+.pa-pill-btn--on { background: rgba(59,130,246,0.32); border-color: #60a5fa; color: #f8fafc; font-weight: 700; }
+.pa-zoom-val { font-family: monospace; font-size: 0.72rem; min-width: 38px; text-align: center; color: #cbd5e1; }
+.pa-subbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.pa-proj-list { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.pa-proj-pill { font-family: monospace; font-size: 0.71rem; padding: 2px 7px; border-radius: 999px; background: rgba(16,185,129,0.18); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); font-weight: 700; }
+.pa-live-dot { display: flex; align-items: center; gap: 6px; font-size: 0.73rem; color: #6ee7b7; }
 .dot-pulse { width: 8px; height: 8px; border-radius: 999px; background: #10b981; display: inline-block; box-shadow: 0 0 8px #10b981; }
-.pa-stage { position: relative; overflow-x: auto; border-radius: 10px; border: 1px solid rgba(148,163,184,0.28); background: #0f172a; user-select: none; }
-.pa-canvas { display: block; width: 100%; max-width: 912px; height: auto; margin: 0 auto; cursor: pointer; image-rendering: pixelated; }
-.pa-canvas--dragging { cursor: grabbing; }
-.pa-tooltip { position: absolute; pointer-events: none; z-index: 10; min-width: 200px; max-width: 280px; padding: 8px 10px; border-radius: 8px; background: rgba(15,23,42,0.96); border: 1px solid rgba(56,189,248,0.6); box-shadow: 0 8px 24px rgba(0,0,0,0.45); font-size: 0.76rem; color: #f8fafc; }
-.pa-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+.pa-stage { position: relative; overflow: hidden; border-radius: 12px; border: 1px solid rgba(148,163,184,0.28); background: #0b1120; user-select: none; }
+.pa-canvas { display: block; width: 100%; height: auto; margin: 0 auto; cursor: grab; }
+.pa-canvas--dragging, .pa-canvas--panning { cursor: grabbing; }
+.pa-tooltip { position: absolute; pointer-events: none; z-index: 10; min-width: 210px; max-width: 290px; padding: 8px 10px; border-radius: 8px; background: rgba(15,23,42,0.96); border: 1px solid rgba(56,189,248,0.6); box-shadow: 0 8px 24px rgba(0,0,0,0.45); font-size: 0.76rem; color: #f8fafc; }
+.pa-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 3px; }
 .pa-tt-proj { font-family: monospace; font-size: 0.7rem; color: #6ee7b7; font-weight: 700; }
+.pa-tt-zone { font-size: 0.7rem; color: #fde68a; margin-bottom: 3px; }
 .pa-tt-id { margin-bottom: 3px; word-break: break-all; }
 .pa-tt-id code { color: #fde68a; font-size: 0.72rem; }
 .pa-tt-task { opacity: 0.8; font-size: 0.72rem; }

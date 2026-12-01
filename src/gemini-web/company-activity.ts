@@ -6,6 +6,7 @@ import type {BossRole, CompanyDebugEvent, CompanyState} from './company-router.j
 import {bossDisplayName, bossRoleToCodexTwin, normalizeBossRole} from './boss-roles.js';
 import {readCompany} from './company-roster.js';
 import type {CodexTwin} from './codex-twins.js';
+import {NativeWorkflow} from './native-workflow.js';
 import {classifyRegistrationBossRole} from './session-router.js';
 import {discoverMeetingFiles} from './meeting-watch.js';
 
@@ -206,23 +207,94 @@ export function collectLiveOfficeState(opts: {
     } catch { /* Ignore unreadable worker status. */ }
   }
 
-  // 2.5 Rostered Gemini bosses: Gemini Task chats run in the web client rather than
-  // registering as MCP registry clients, so surface their configured project chat IDs.
+  // 2.5 Rostered Gemini & Claude bosses from company.json, bound Gemini native_routes,
+  // and claude-reviewer-sessions.json so every project's Gemini and Claude appear in the office.
   const roster = readCompany(opts.runtimeDir);
+  const seenGeminiProjects = new Set<string>();
+  const seenClaudeProjects = new Set<string>();
+  for (const a of agents.values()) {
+    if (a.kind === 'boss' && a.provider === 'gemini') seenGeminiProjects.add(a.projectPath);
+    if (a.kind === 'boss' && a.provider === 'claude') seenClaudeProjects.add(a.projectPath);
+  }
   for (const [path, roles] of Object.entries(roster.projects)) {
     const project = canonicalProject(path);
-    const geminiId = nonempty(roles.gemini) ? roles.gemini.trim() : undefined;
-    if (!project || !geminiId) continue;
+    if (!project) continue;
     const identity = explicitIdentity ?? 'global';
-    track({
-      id: officeId('verified', identity, project, 'gemini', undefined, geminiId),
-      name: bossDisplayName('gemini'), kind: 'boss', provider: 'gemini', bossRole: 'gemini',
-      identity, sessionId: geminiId,
-      roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
-      projectName: projectTag(project), projectPath: project, chatId: geminiId,
-      online: true, resting: resting.has('gemini'), busy: false,
-      currentTask: 'Gemini Task Boss tại ' + projectTag(project),
-    }, [geminiId]);
+    const geminiId = nonempty(roles.gemini) ? roles.gemini.trim() : undefined;
+    if (geminiId) {
+      seenGeminiProjects.add(project);
+      track({
+        id: officeId('verified', identity, project, 'gemini', undefined, geminiId),
+        name: bossDisplayName('gemini'), kind: 'boss', provider: 'gemini', bossRole: 'gemini',
+        identity, sessionId: geminiId,
+        roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
+        projectName: projectTag(project), projectPath: project, chatId: geminiId,
+        online: true, resting: resting.has('gemini'), busy: false,
+        currentTask: 'Gemini Task Boss tại ' + projectTag(project),
+      }, [geminiId]);
+    }
+    const claudeId = nonempty(roles.claude) ? roles.claude.trim() : undefined;
+    if (claudeId) {
+      seenClaudeProjects.add(project);
+      track({
+        id: officeId('verified', identity, project, 'claude', undefined, claudeId),
+        name: bossDisplayName('claude'), kind: 'boss', provider: 'claude', bossRole: 'claude',
+        identity, sessionId: claudeId,
+        roleLabel: resting.has('claude') ? 'Nghỉ' : 'Boss',
+        projectName: projectTag(project), projectPath: project, chatId: claudeId,
+        online: false, resting: resting.has('claude'), busy: false,
+        currentTask: resting.has('claude') ? 'Claude đang nghỉ tại ' + projectTag(project) : 'Claude Boss tại ' + projectTag(project),
+      }, [claudeId]);
+    }
+  }
+  // Bound Gemini Task routes across all projects (gemini-web.sqlite.native.sqlite)
+  const nativeDbPath = join(opts.runtimeDir, 'gemini-web.sqlite.native.sqlite');
+  if (existsSync(nativeDbPath)) {
+    try {
+      const nw = new NativeWorkflow(nativeDbPath);
+      try {
+        for (const r of nw.routes()) {
+          if (r.status !== 'active') continue;
+          const project = canonicalProject(r.folder || r.project);
+          if (!project || seenGeminiProjects.has(project)) continue;
+          seenGeminiProjects.add(project);
+          const identity = explicitIdentity ?? 'global';
+          const routeId = nonempty(r.title) ? r.title.trim() : basename(project);
+          track({
+            id: officeId('verified', identity, project, 'gemini', undefined, routeId),
+            name: bossDisplayName('gemini'), kind: 'boss', provider: 'gemini', bossRole: 'gemini',
+            identity, sessionId: routeId,
+            roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
+            projectName: projectTag(project), projectPath: project, chatId: routeId,
+            online: true, resting: resting.has('gemini'), busy: false,
+            currentTask: 'Gemini Task (' + routeId + ') tại ' + projectTag(project),
+          }, [routeId]);
+        }
+      } finally { nw.close(); }
+    } catch { /* Ignore unreadable native routes DB. */ }
+  }
+  // Saved Claude reviewer sessions (claude-reviewer-sessions.json)
+  const claudeSessionsPath = join(opts.runtimeDir, 'claude-reviewer-sessions.json');
+  if (existsSync(claudeSessionsPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(claudeSessionsPath, 'utf8')) as Record<string, unknown>;
+      for (const [path, sess] of Object.entries(raw)) {
+        const project = canonicalProject(path);
+        const claudeId = nonempty(sess) ? sess.trim() : undefined;
+        if (!project || !claudeId || seenClaudeProjects.has(project)) continue;
+        seenClaudeProjects.add(project);
+        const identity = explicitIdentity ?? 'global';
+        track({
+          id: officeId('verified', identity, project, 'claude', undefined, claudeId),
+          name: bossDisplayName('claude'), kind: 'boss', provider: 'claude', bossRole: 'claude',
+          identity, sessionId: claudeId,
+          roleLabel: resting.has('claude') ? 'Nghỉ' : 'Boss',
+          projectName: projectTag(project), projectPath: project, chatId: claudeId,
+          online: false, resting: resting.has('claude'), busy: false,
+          currentTask: resting.has('claude') ? 'Claude đang nghỉ (resting) · ' + projectTag(project) : 'Claude Reviewer · ' + projectTag(project),
+        }, [claudeId]);
+      }
+    } catch { /* Ignore unreadable claude-reviewer-sessions.json. */ }
   }
 
   // 3. Configuration placeholders: a chair assignment lacks a verified
