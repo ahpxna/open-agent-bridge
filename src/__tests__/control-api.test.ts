@@ -11,7 +11,6 @@ import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
 import {SessionRouter, sourcePath} from '../gemini-web/session-router.js';
 import {ArgonJobs} from '../gemini-web/jobs.js';
-import {GeminiWebWake, requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {CONTROL_HEADER, publicValue} from '../registry/control-security.js';
 import {SERVICE_NAMES} from '../registry/control-services.js';
 import type {AgentRegistration, ChannelMessage} from '../types/messages.js';
@@ -274,37 +273,19 @@ describe('native workflow and real stores', () => {
     expect((await f.request('/chats/route', {...f.native.routes()[0], account: 'other@example.com', confirm: true})).status).toBe(400);
     expect((await f.request('/chats/route', {...f.native.routes()[0], title: 'Fresh chat', confirm: true})).status).toBe(200);
   });
-  it('rejects Gemini dashboard prompts without a private exact-session inbox and preserves ordinary wakes', async () => {
-    const f = await fixture(), selected = 'c_0123456789abcdef', other = 'c_fedcba9876543210';
-    const roster = {default: {gemini: other}, projects: {[f.project]: {gemini: selected}}};
-    const rosterPath = join(f.runtime, 'company.json'), queue = join(f.runtime, 'gemini-wake-requests.jsonl');
-    writeFileSync(rosterPath, JSON.stringify(roster));
-    writeFileSync(join(f.runtime, 'company-state.json'), JSON.stringify({projectChairs: {[f.project]: {role: 'gemini', id: other}}}));
+  it('rejects Gemini direct messages before role fallback without writing or waking', async () => {
+    const f = await fixture(), selected = 'c_0123456789abcdef';
     const meeting = join(f.project, 'gemini.md'), before = '## TASK company-desk · status: open\n### Log\n';
     writeFileSync(meeting, before);
-    const input = {provider: 'gemini', bossRole: 'gemini', sessionId: selected, chatId: selected, identity: 'global', projectPath: f.project, prompt: 'Inspect @Codex without notifying another chat'};
-    for (const bad of [{sessionId: other, chatId: other}, {identity: 'other'}, {projectPath: f.runtime}, {chatId: other}, {sessionId: undefined}, {agentId: f.codex.agentId}, {bossRole: 'claude'}, {projectPath: 'project'}]) {
-      expect((await f.request('/company/chat-agent', {...input, ...bad})).body.ok).not.toBe(true);
-      expect(existsSync(queue)).toBe(false);
-      expect(readFileSync(meeting, 'utf8')).toBe(before);
+    const input = {provider: 'gemini', bossRole: 'gemini', sessionId: selected, identity: 'global', projectPath: f.project, prompt: 'Private @Codex prompt'};
+    const unavailable = {ok: false, error: 'Gemini direct send unavailable: use a regular TASK with the exact Gemini chat.'};
+    for (const target of [input, {provider: 'gemini', prompt: input.prompt},
+      {...input, bossRole: 'claude', agentId: f.claude.agentId, sessionId: f.claude.sessionContext!.sessionId}]) {
+      expect((await f.request('/company/chat-agent', target)).body).toEqual(unavailable);
     }
-    writeFileSync(rosterPath, JSON.stringify({...roster, projects: {...roster.projects, [f.runtime]: {gemini: selected}}}));
-    expect((await f.request('/company/chat-agent', input)).body.ok).not.toBe(true);
-    expect(existsSync(queue)).toBe(false);
-    writeFileSync(rosterPath, JSON.stringify(roster));
-    const unavailable = {ok: false, error: 'Gemini direct send unavailable: no private inbox bound to the exact session and project.'};
-    expect((await f.request('/company/chat-agent', input)).body).toMatchObject(unavailable);
-    expect((await f.request('/company/chat-agent', {...input, prompt: 'Second direct prompt'})).body).toMatchObject(unavailable);
-    expect(existsSync(queue)).toBe(false);
-    expect(existsSync(join(f.runtime, 'gemini-web-wake.json'))).toBe(false);
-    // A stale direct request from the superseded implementation must not become an ordinary wake.
-    const stale = {chat: selected.slice(2), file: meeting, task: 'dashboard-direct', direct: {id: 'old', chat: selected.slice(2), prompt: input.prompt}};
-    writeFileSync(queue, JSON.stringify(stale) + '\n');
-    expect(requestGeminiWake(f.runtime, f.project).chat).toBe(other.slice(2));
-    await new GeminiWebWake(f.runtime, () => 0).flush(); // no browser profile in this fixture
-    const due = JSON.parse(readFileSync(join(f.runtime, 'gemini-web-wake.json'), 'utf8')).due;
-    expect(Object.keys(due)).toEqual([other.slice(2)]);
     expect(readFileSync(meeting, 'utf8')).toBe(before);
+    expect(existsSync(join(f.runtime, 'gemini-wake-requests.jsonl'))).toBe(false);
+    expect(existsSync(join(f.runtime, 'gemini-web-wake.json'))).toBe(false);
     expect(f.post).not.toHaveBeenCalled();
   });
   it('pairs an existing thread only in the exact folder, restores conversations, and refuses undo once a job pins the pair', async () => {

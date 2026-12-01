@@ -1,6 +1,6 @@
 import express, {type Express, type Request, type Response} from 'express';
 import {homedir} from 'node:os';
-import {isAbsolute, join, resolve} from 'node:path';
+import {join, resolve} from 'node:path';
 import {existsSync, readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -14,7 +14,7 @@ import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.j
 import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
-import {verifyDirectGeminiTarget, requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
+import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
@@ -671,18 +671,11 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       projectPath: z.string().max(1024).optional(),
       prompt: text,
     }).parse(req.body ?? {});
+    if (input.provider === 'gemini') {
+      return {ok: false, error: 'Gemini direct send unavailable: use a regular TASK with the exact Gemini chat.'};
+    }
     const projDir = input.projectPath?.trim() ? resolve(input.projectPath.trim()) : join(home, 'AgentBridge');
     const normalizedRole = normalizeBossRole(input.bossRole ?? input.provider);
-    if (input.provider === 'gemini') {
-      if (!input.projectPath?.trim() || !isAbsolute(input.projectPath.trim()) || normalizedRole !== 'gemini' ||
-          input.identity !== 'global' || input.agentId !== undefined ||
-          input.codexTwin !== undefined || input.codexHome !== undefined ||
-          !input.sessionId || (input.chatId !== undefined && input.chatId !== input.sessionId)) {
-        return {ok: false, error: 'Gemini direct send requires an exact project, global identity and session ID.'};
-      }
-      verifyDirectGeminiTarget(runtime, projDir, input.sessionId);
-      return {ok: false, error: 'Gemini direct send unavailable: no private inbox bound to the exact session and project.'};
-    }
     if (normalizedRole === 'claude' || normalizedRole === 'codex' || normalizedRole === 'codex-cli') {
       const all = await clients();
       const cid = (input.sessionId ?? input.chatId ?? '').trim();

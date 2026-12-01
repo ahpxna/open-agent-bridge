@@ -1,12 +1,12 @@
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
-import {dirname, isAbsolute, join, resolve} from 'node:path';
+import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
 import {type Locator, type Page} from 'playwright-core';
 import {GeminiBrowser, profileInUse} from './gemini-browser.js';
 import {writeEvent} from '../shared/events.js';
 import {macDialog} from './codex-accounts.js';
-import {companyBoss, normalizeBossId, readCompany, setCompanyBoss} from './company-roster.js';
+import {companyBoss, readCompany, setCompanyBoss} from './company-roster.js';
 import {CompanyRouter} from './company-router.js';
 import {nonGeminiContent} from './gemini-file-watch.js';
 import {readRegularMeetingFile} from './meeting-file.js';
@@ -338,25 +338,6 @@ export function requestGeminiWake(
   return {chat, project: projectDir, file};
 }
 
-/** The Gemini roster is project-scoped and belongs to the dashboard's global namespace.
- * A default, cached wake, native route title or unverified chair is not an exact binding. */
-export function verifyDirectGeminiTarget(stateDir: string, projectDir: string, sessionId: string): string {
-  if (!/^c_[0-9a-f]{16}$/.test(sessionId) || !isAbsolute(projectDir)) throw Error('Invalid Gemini session or project');
-  const project = realpathSync(projectDir);
-  if (!statSync(project).isDirectory()) throw Error('Gemini project is not a directory');
-  const bindings = Object.entries(readCompany(stateDir).projects).flatMap(([path, roles]) => {
-    if (!roles.gemini || !isAbsolute(path)) return [];
-    let canonical: string;
-    try { canonical = realpathSync(path); } catch { canonical = resolve(path); }
-    return [{project: canonical, id: normalizeBossId('gemini', roles.gemini)}];
-  });
-  if (!bindings.some(b => b.project === project && b.id === sessionId) ||
-      bindings.some(b => (b.id === sessionId && b.project !== project) || (b.project === project && b.id !== sessionId))) {
-    throw Error('Gemini session is not uniquely bound to the selected project');
-  }
-  return project;
-}
-
 /** A reply belongs to its TASK's explicit chair, never a project-wide or latest-chat guess. */
 export function requestTaskChairWake(stateDir: string, file: string, id: string): void {
   const read = readRegularMeetingFile(file);
@@ -387,12 +368,11 @@ export class GeminiWebWake {
       const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as Partial<WakeState>;
       this.state = {
         files: parsed.files ?? {},
-        // Never replay requests persisted by the superseded direct-prompt implementation.
-        due: Object.fromEntries(Object.entries(parsed.due ?? {}).filter(([key, entry]) => !key.startsWith('direct:') && !('direct' in entry))),
+        due: parsed.due ?? {},
         sentAt: parsed.sentAt ?? {},
         quotaUntil: parsed.quotaUntil ?? {},
         projectChats: parsed.projectChats ?? {},
-        ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused.entry && 'direct' in parsed.paused.entry ? {...parsed.paused, entry: undefined} : parsed.paused} : {}),
+        ...(parsed.paused && isPauseReason(parsed.paused.reason) ? {paused: parsed.paused} : {}),
       };
     } catch {
       // Fresh state: first scan establishes baseline without waking.
@@ -457,7 +437,7 @@ export class GeminiWebWake {
       if (!line.trim()) continue;
       try {
         const req = JSON.parse(line) as {chat?: string; task?: string; file?: string; hash?: string; taskWake?: true};
-        if (!req.chat || !req.file || 'direct' in req) continue;
+        if (!req.chat || !req.file) continue;
         if (req.taskWake && req.task && req.hash) {
           // A direct answer wake consumes the same snapshot as scan(), without hiding later edits.
           const read = readRegularMeetingFile(req.file);
