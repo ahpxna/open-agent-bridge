@@ -9,6 +9,7 @@ import {TRACKER_BATCH_MS} from '../client/channel-client-runtime.js';
 import {SessionRouter} from '../gemini-web/session-router.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
+import {CodexResumeQueue} from '../gemini-web/codex-run.js';
 import type {AgentRegistration,ChannelMessage} from '../types/messages.js';
 
 const liveDaemon=vi.hoisted(()=>vi.fn(async()=>false));
@@ -80,15 +81,26 @@ describe('codex dispatch gate',()=>{
         sessionContext:{provider:'codex' as const,sessionId:match==='other thread'?other:thread}},{healthy:match!=='unhealthy'}));
       liveDaemon.mockResolvedValue(true);
       let attempts=0;const deliver=async(t:string)=>{attempts++;throw new CodexBusy(t);};
-      const options={registryUrl,codexBinary:'unused',instructionsPath:join(h.dir,'guide'),bridgeHolds:()=>false};
+      const statePath=join(h.dir,'state'),q=new CodexResumeQueue(statePath);
+      const resume={thread,cwd:'/project',home:join(h.dir,'codex'),binary:'unused',args:['exec','resume',thread,'-'],env:{OAB_CODEX_PROGRESS:'/project/progress.md'},due:Date.now()+60_000,identity:'global',reason:'quota'};
+      const continuation=q.enqueue(resume),independent=q.enqueue({...resume,start:{prompt:'separately queued task'}});
+      expect(q.continuations(thread)).toHaveLength(1);
+      q.close();
+      const options={registryUrl,codexBinary:'unused',instructionsPath:join(h.dir,'guide'),statePath,bridgeHolds:()=>false};
       h.snapshots[0].messages.push({fromAgentId:'claude-a',toAgentId:'astra-audit',conversationId:'conv-a',messageId:'live',kind:'task_request',content:'live audit',createdAt:1});
       await new AstraDispatcher(h.journal,h.router,options,deliver).tick();
       await new AstraDispatcher(h.journal,h.router,options,deliver).tick();
       if(match==='matching'){
         expect(liveDaemon).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('THIS existing chat'),expect.objectContaining({threadId:thread,cwd:'/project',rejectAmbiguous:true}));expect(attempts).toBe(1);
         expect(h.journal.state('astra:live')).toBe('accepted');expect(h.notices).toHaveLength(0);
+        expect(liveDaemon).toHaveBeenCalledWith(expect.stringContaining('/project/progress.md'),expect.anything());
         expect(h.acks).toContainEqual(expect.objectContaining({messageId:'live',state:'delivered_to_bridge'}));
       }else{expect(liveDaemon).not.toHaveBeenCalled();expect(h.journal.has('astra:live')).toBe(false);expect(h.notices).toHaveLength(1);}
+      const saved=new CodexResumeQueue(statePath);
+      try{
+        expect(saved.list().find(r=>r.id===continuation)?.state).toBe(match==='matching'?'superseded':'pending');
+        expect(saved.list().find(r=>r.id===independent)?.state).toBe('pending');
+      }finally{saved.close();}
       expect(h.created()).toBe(1);
     }finally{await h.close();}
   });
@@ -120,11 +132,14 @@ describe('codex dispatch gate',()=>{
       const registryUrl=await h.start(),thread=await h.router.route(h.claude,'conv-a');
       h.clients.push({...h.claude,agentId:'codex-live',clientInfo:{clientName:'codex-mcp-client',clientVersion:'test'},sessionContext:{provider:'codex',sessionId:thread}});
       if(outcome==='uncertain')liveDaemon.mockRejectedValue(Error('turn/start acceptance is uncertain'));
-      let attempts=0;const d=new AstraDispatcher(h.journal,h.router,{registryUrl,codexBinary:'unused',instructionsPath:join(h.dir,'guide'),bridgeHolds:()=>false},async t=>{attempts++;throw new CodexBusy(t);});
+      const statePath=join(h.dir,'state'),q=new CodexResumeQueue(statePath);
+      q.enqueue({thread,cwd:'/project',home:join(h.dir,'codex'),binary:'unused',args:['exec','resume',thread,'-'],env:{},due:Date.now(),identity:'global',reason:'quota'});q.close();
+      let attempts=0;const d=new AstraDispatcher(h.journal,h.router,{registryUrl,codexBinary:'unused',instructionsPath:join(h.dir,'guide'),statePath,bridgeHolds:()=>false},async t=>{attempts++;throw new CodexBusy(t);});
       h.snapshots[0].messages.push({fromAgentId:'claude-a',toAgentId:'astra-audit',conversationId:'conv-a',messageId:'refusal',kind:'task_request',content:'audit',createdAt:1});
       await d.tick();await d.tick();
       expect(attempts).toBe(1);expect(liveDaemon).toHaveBeenCalledTimes(1);expect(h.created()).toBe(1);expect(h.acks).toHaveLength(0);expect(h.notices).toHaveLength(1);
       expect(h.journal.state('astra:refusal')).toBe(outcome==='uncertain'?'uncertain':undefined);
+      const saved=new CodexResumeQueue(statePath);try{expect(saved.list()[0].state).toBe(outcome==='uncertain'?'uncertain':'pending');}finally{saved.close();}
       if(outcome==='uncertain'){(d as any).busyUntil.clear();await d.tick();expect(attempts).toBe(1);expect(h.notices).toHaveLength(1);}
     }finally{await h.close();}
   });

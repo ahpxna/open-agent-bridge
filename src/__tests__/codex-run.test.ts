@@ -73,6 +73,7 @@ describe('oab codex run', () => {
         const secondId=q.enqueue({...saved,home:otherHome,thread:'03a15bb4-3b98-70f3-87f2-90680fd71911',due:f.now-1,binary:process.execPath,args:['-e',`console.log('{"type":"turn.completed"}')`]});
         const attempt=()=>q.list().find(r=>r.id===fixtureId)!;
         await q.tick(f.now);
+        expect(q.held('02a15bb4-3b98-70f3-87f2-90680fd71911')).toBe(true);
         await vi.waitFor(async()=>{await q.tick(f.now);expect(attempt().state).toBe('pending');},{timeout:5000});
         expect(q.list().find(r=>r.id===secondId)!.state).toBe('pending'); // FIFO retains retry position.
         expect(q.list()[0].state).toBe('pending'); // The other account's future reset does not block this account.
@@ -82,7 +83,7 @@ describe('oab codex run', () => {
         const row=attempt(),output=JSON.parse(readFileSync(row.log!,'utf8').trim());
         expect(row.log).not.toBe(refusedLog);expect(readFileSync(refusedLog!,'utf8')).toContain('active writer');
         expect(output.home).toBe(otherHome);expect(output.prompt).toContain(saved.env.OAB_CODEX_PROGRESS);expect(output.prompt).toContain('channel_inbox(pendingOnly=true)');
-        expect(q.held(thread)).toBe(true);expect(q.cancel(first.id)).toBe(true);expect(q.held(thread)).toBe(false);
+        expect(q.held(thread)).toBe(false);expect(q.cancel(first.id)).toBe(true);expect(q.held(thread)).toBe(false);
         // Reopen a persisted interrupted launch with a reused PID from a different boot.
         const recovered='04a15bb4-3b98-70f3-87f2-90680fd71911',log=join(f.root,'reboot.jsonl');
         const rebootId=q.enqueue({...saved,thread:'queued:reboot',due:f.now,args:['exec','--json','-'],start:{prompt:'original task'}});
@@ -93,7 +94,7 @@ describe('oab codex run', () => {
         q=new CodexResumeQueue(f.statePath);await q.tick(f.now);
         const recoveredRow=q.list().find(r=>r.id===rebootId)!;
         expect(recoveredRow.state).toBe('pending');expect(JSON.parse(recoveredRow.body)).toMatchObject({thread:recovered,args:['exec','--json','resume',recovered,'-']});
-        expect(q.held(recovered)).toBe(true);expect(q.cancel(rebootId)).toBe(true);
+        expect(q.held(recovered)).toBe(false);expect(q.cancel(rebootId)).toBe(true);
       } finally {q.close();}
     } finally {write.mockRestore();}
   });

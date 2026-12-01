@@ -297,7 +297,18 @@ export class CodexResumeQueue {
       :createHash('sha256').update(JSON.stringify([r.thread,r.home,r.due,r.args,r.start?.prompt??null])).digest('hex');
     this.db.prepare("INSERT INTO codex_resumes(id,thread,home,due,body,state,pid,log,created,lane_key) VALUES(?,?,?,?,?,'pending',NULL,NULL,?,?) ON CONFLICT(id) DO UPDATE SET thread=excluded.thread,due=excluded.due,body=excluded.body,state='pending',pid=NULL,log=NULL,created=excluded.created,lane_key=excluded.lane_key WHERE codex_resumes.state IN ('cancelled','failed','stopped')").run(id,r.thread,r.home,r.due,JSON.stringify(r),Date.now(),r.laneKey??null);return id;
   }
-  held(thread:string):boolean{return !!this.db.prepare(`SELECT 1 FROM codex_resumes WHERE thread=? AND state IN ${activeQueueStates}`).get(thread);}
+  /** Pending quota recovery owns no writer. It must not prevent a wake into the live app. */
+  held(thread:string):boolean{return !!this.db.prepare("SELECT 1 FROM codex_resumes WHERE thread=? AND state IN ('launching','running')").get(thread);}
+  continuations(thread:string):ResumeRow[]{
+    return (this.db.prepare("SELECT * FROM codex_resumes WHERE thread=? AND state='pending' ORDER BY created,rowid").all(thread) as unknown as ResumeRow[])
+      .filter(row=>!(JSON.parse(row.body) as CodexResume).start);
+  }
+  /** Retire a continuation only after its replacement wake is accepted; quarantine an
+   * ambiguous wake instead of replaying it. Never cancel a launch that won the race. */
+  settleContinuations(rows:ResumeRow[],state:'superseded'|'uncertain'):void{
+    const update=this.db.prepare("UPDATE codex_resumes SET state=? WHERE id=? AND thread=? AND state='pending'");
+    for(const row of rows)update.run(state,row.id,row.thread);
+  }
   heldLane(laneKey:string):{id:string;thread:string;state:string;due:number}|undefined{
     return this.db.prepare(`SELECT id,thread,state,due FROM codex_resumes WHERE lane_key=? AND state IN ${activeQueueStates} ORDER BY created,rowid LIMIT 1`).get(laneKey) as any;
   }
