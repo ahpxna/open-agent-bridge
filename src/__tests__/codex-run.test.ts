@@ -4,6 +4,7 @@ import {basename, join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {CODEX_PREFLIGHT, CODEX_PREFLIGHT_EXIT, CodexResumeQueue, codexLimitLine, codexResumeArgs, execShape, runCodex, shortCodexReset, type CodexRunOptions} from '../gemini-web/codex-run.js';
+import {canonicalCodexHome} from '../gemini-web/codex-twins.js';
 import type {CodexRateReading} from '../gemini-web/codex-quota.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 
@@ -89,7 +90,7 @@ describe('oab codex run', () => {
         await vi.waitFor(async()=>{await q.tick(f.now+60_000);expect(attempt().state).toBe('completed');expect(q.list().find(r=>r.id===secondId)!.state).toBe('completed');},{timeout:5000});
         const row=attempt(),output=JSON.parse(readFileSync(row.log!,'utf8').trim());
         expect(row.log).not.toBe(refusedLog);expect(readFileSync(refusedLog!,'utf8')).toContain('active writer');
-        expect(output.home).toBe(otherHome);expect(output.prompt).toContain(saved.env.OAB_CODEX_PROGRESS);expect(output.prompt).toContain('channel_inbox(pendingOnly=true)');
+        expect(output.home).toBe(canonicalCodexHome(otherHome));expect(output.prompt).toBe('first queued task');
         expect(q.held(thread)).toBe(false);expect(q.cancel(first.id)).toBe(true);expect(q.held(thread)).toBe(false);
         // Reopen a persisted interrupted launch with a reused PID from a different boot.
         const recovered='04a15bb4-3b98-70f3-87f2-90680fd71911',log=join(f.root,'reboot.jsonl');
@@ -123,9 +124,13 @@ describe('oab codex run', () => {
       const recorded = f.run(0, 'done', ['--json', 'fix it'], {reading: () => null});
       expect(await recorded.done).toBe(CODEX_PREFLIGHT_EXIT);expect(recorded.exec).not.toHaveBeenCalled();
       let q=new CodexResumeQueue(f.statePath);
-      try{const saved=JSON.parse(q.list()[0].body);expect(saved).toMatchObject({cwd:realpathSync(f.root),home:join(f.root,'codex'),due:f.now+61*60_000,start:{prompt:expect.stringContaining('fix it')}});expect(saved.args.at(-1)).toBe('-');expect(saved.args).not.toContain('resume');}finally{q.close();}
+      try{const saved=JSON.parse(q.list()[0].body);expect(saved).toMatchObject({cwd:realpathSync(f.root),home:canonicalCodexHome(join(f.root,'codex')),due:f.now+61*60_000,start:{prompt:expect.stringContaining('fix it')}});expect(saved.args.at(-1)).toBe('-');expect(saved.args).not.toContain('resume');}finally{q.close();}
+      // Ambiguous `resume --last` is rejected fail-closed without queueing; explicit verified thread UUID is queued.
       expect(await f.run(0,'done',['exec','resume','--last','continue'],{reading:()=>null}).done).toBe(CODEX_PREFLIGHT_EXIT);
-      q=new CodexResumeQueue(f.statePath);try{const saved=JSON.parse(q.list()[1].body);expect(saved.args.slice(-3)).toEqual(['resume','--last','-']);expect(saved.start.prompt).toContain('continue');}finally{q.close();}
+      const resumeThread='05a15bb4-3b98-70f3-87f2-90680fd71915';
+      writeRollout(f.root,resumeThread);
+      expect(await f.run(0,'done',['exec','resume',resumeThread,'continue'],{reading:()=>null}).done).toBe(CODEX_PREFLIGHT_EXIT);
+      q=new CodexResumeQueue(f.statePath);try{expect(q.list()).toHaveLength(2);const saved=JSON.parse(q.list()[1].body);expect(saved.args.slice(-3)).toEqual(['resume',resumeThread,'-']);expect(saved.start.prompt).toContain('continue');}finally{q.close();}
       // A known weekly reset is queued too when a new task was refused before launch.
       const weeklyRoot=join(f.root,'weekly');mkdirSync(weeklyRoot);
       const weeklyQueued=f.run(0,'done',['--json','weekly task'],{statePath:join(weeklyRoot,'queue'),reading:()=>reading(10,100,{secondaryResetsAt:f.now+24*3_600_000})});

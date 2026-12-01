@@ -192,6 +192,7 @@ export class GeminiWebRelay {
     const runtime = dirname(statePath), roster = readCompany(runtime);
     const routed = (_file: string, line: string) => bossTags(line).some(role => role !== 'gemini' || !!companyBoss(roster, dirname(_file), role));
     const bell = new CompanyBell(runtime);
+    const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
         try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
@@ -230,7 +231,6 @@ export class GeminiWebRelay {
         } catch (error) {console.error('[company bell] pin ' + event.event + ': ' + String(error));}
       }
 
-      const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
       for (const event of active) {
         try {
           const role = normalizeBossRole(event.role);

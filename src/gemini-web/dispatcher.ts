@@ -15,14 +15,30 @@ import { NativeWorkflow, type CodexProvider } from './native-workflow.js';
 import { codexAllowed, codexEffort, codexPolicyLoader, normalizeEffort, type CodexEffort, type CodexPolicyLoader, type CodexTaskKind } from './codex-policy.js';
 import {CODEX_MAX_OUTAGE_MS, codexCliHome, codexDesktopHome, codexReadingReset, latestCodexRateReading} from './codex-quota.js';
 import {findRollout, writeCodexHandoff} from './codex-handoff.js';
-import {CodexResumeQueue, codexResumeArgs, recordCodexStop, shortCodexReset, type CodexResume} from './codex-run.js';
+import {CodexResumeQueue, codexResumeArgs, recordCodexStop, shortCodexReset, type CodexResume, type CodexResumeScope} from './codex-run.js';
+import {validateCodexTwinHome} from './codex-twins.js';
 import {TRACKER_BATCH_MS, quietNotice, trackerImmediate} from '../client/channel-client-runtime.js';
 
 /** A chat of the Codex CLI twin (headless `oab codex run`) lives in its own home: it resumes
  * there, and the desktop app-server cannot load it ("thread not loaded"). */
-const cliThread=(thread:string)=>!findRollout(thread,codexDesktopHome())&&!!findRollout(thread,codexCliHome());
+const cliThread=(thread:string,meta?:Record<string,unknown>)=>{
+  if(meta?.codexTwin==='cli'||meta?.bossRole==='codex-cli')return true;
+  if(meta?.codexTwin==='desktop'||meta?.bossRole==='codex')return false;
+  return !findRollout(thread,codexDesktopHome())&&!!findRollout(thread,codexCliHome());
+};
 /** The account whose quota a delivery into this chat spends. */
-const codexAccount=(thread?:string):CodexProvider=>thread&&cliThread(thread)?'codex-cli':'codex';
+const codexAccount=(thread?:string,meta?:Record<string,unknown>):CodexProvider=>{
+  if(meta?.codexTwin==='cli'||meta?.bossRole==='codex-cli')return 'codex-cli';
+  if(meta?.codexTwin==='desktop'||meta?.bossRole==='codex')return 'codex';
+  return thread&&cliThread(thread)?'codex-cli':'codex';
+};
+const codexHomeFor=(thread:string,meta?:Record<string,unknown>):string=>{
+  if(typeof meta?.codexHome==='string'||typeof meta?.codexTwin==='string'){
+    const v=validateCodexTwinHome(meta?.codexTwin as 'desktop'|'cli'|undefined,typeof meta?.codexHome==='string'?meta.codexHome:undefined);
+    if(v.ok&&v.home)return v.home;
+  }
+  return cliThread(thread,meta)?codexCliHome():codexDesktopHome();
+};
 import {deliverViaCodexDaemon} from '../client/codex-daemon-socket.js';
 
 const exec = promisify(execFile);
@@ -313,8 +329,8 @@ export class AstraDispatcher {
   }
   private holdStore?:GeminiWebStore;
   private resumeQueue?:CodexResumeQueue;
-  private bridgeHolds(thread:string):boolean{
-    if(this.options.statePath&&(this.resumeQueue??=new CodexResumeQueue(this.options.statePath)).held(thread))return true;
+  private bridgeHolds(thread:string,scope?:CodexResumeScope):boolean{
+    if(this.options.statePath&&(this.resumeQueue??=new CodexResumeQueue(this.options.statePath)).held(thread,scope))return true;
     if(this.options.bridgeHolds)return this.options.bridgeHolds(thread);
     const runDir=join(dirname(this.options.instructionsPath),'astra-runs'),tag=thread.slice(0,8),now=Date.now();
     for(const [,m] of runMetas(runDir,r=>r.thread===tag||r.thread===thread||r.thread==='new-'+tag)){
@@ -412,16 +428,21 @@ export class AstraDispatcher {
     else await this.notifyHold(m,id,identity,source?.agentId,quota?'outage':'run failed',`Codex run failed (${evidence}); it was NOT reviewed by Codex; ${quota?'delivery resumes after quota reset or verified account recovery; continue with the labelled Claude self-review':'inspect the exact chat and failure evidence before retrying'}`,source?.projectPath);
   }
   private async send(thread:string,id:string,prompt:string,source?:ChannelMessage,geminiReply=false):Promise<void>{
-    const outage=this.codexOutage(source?.identity??this.options.identity??'global',undefined,[],codexAccount(thread));
+    const identity=source?.identity??this.options.identity??'global';
+    const home=codexHomeFor(thread,source?.meta);
+    const account=codexAccount(thread,source?.meta);
+    const outage=this.codexOutage(identity,undefined,[],account);
     if(outage)throw Object.assign(new CodexQuota(thread,outage.evidence),{retryable:true});
     const effort=codexEffort(this.policy(),codexTaskKind(source,geminiReply));
     // Keep large peer content out of argv (macOS ARG_MAX) and out of daemon logs.
     const file=this.journal.payload(id,prompt),started=Date.now();
     const cwd=this.router.cwdOf(thread)??this.directCwd.get(thread)??(source?.meta?.nativeRoute as any)?.project??(typeof source?.meta?.project==='string'?source.meta.project:undefined)??process.cwd();
+    const scope:CodexResumeScope={home,identity,cwd};
     const folder=basename(cwd);
     const firstLine=(prompt||source?.content||'').trim().split('\n')[0].replace(/\s+/g,' ').trim().slice(0,60);
     const title=`${folder}: ${firstLine}`;
-    const continuations=this.resumeQueue?.continuations(thread)??[];
+    if(this.options.statePath)this.resumeQueue??=new CodexResumeQueue(this.options.statePath);
+    const continuations=this.resumeQueue?.continuations(thread,scope)??[];
     const recovery=continuations.map(row=>{
       const r=JSON.parse(row.body) as CodexResume;
       return `Continue the same task from your progress file ${JSON.stringify(r.env.OAB_CODEX_PROGRESS??'(use the saved rollout and last task envelope)')}; if absent, use the saved rollout and last task envelope. Preserve completed work and validation. Read channel_inbox(pendingOnly=true), preserving each reply route.`;
@@ -436,10 +457,9 @@ export class AstraDispatcher {
         throw err;
       }
       // A headless CLI run takes no new turn mid-run: busy, so the message goes once the run ends.
-      if(this.bridgeHolds(thread)||cliThread(thread))throw err;
-      const identity=source?.identity??this.options.identity??'global';
-      const live=(await this.registry.listAgents({healthy:true}).catch(()=>[])).find(a=>a.healthy!==false&&a.entryType==='client'&&(a.identity??'global')===identity&&a.clientInfo?.clientName==='codex-mcp-client'&&a.sessionContext?.provider==='codex'&&a.sessionContext.sessionId===thread);
-      if(!live||!await deliverViaCodexDaemon(wake,{cwd:live.projectPath,threadId:thread,idleWaitMs:1000,discoveryTimeoutMs:1000,rejectAmbiguous:true}).catch(failure=>{
+      if(this.bridgeHolds(thread,scope)||cliThread(thread,source?.meta))throw err;
+      const live=(await this.registry.listAgents({healthy:true}).catch(()=>[])).find(a=>a.healthy!==false&&a.entryType==='client'&&(a.identity??'global')===identity&&a.clientInfo?.clientName==='codex-mcp-client'&&a.sessionContext?.provider==='codex'&&a.sessionContext.sessionId===thread&&(!a.sessionContext.codexTwin||a.sessionContext.codexTwin==='desktop'));
+      if(!live||!await deliverViaCodexDaemon(wake,{cwd:live.projectPath,threadId:thread,codexHome:home,idleWaitMs:1000,discoveryTimeoutMs:1000,rejectAmbiguous:true}).catch(failure=>{
         this.resumeQueue?.settleContinuations(continuations,'uncertain');throw failure;
       }))throw err;
     }
