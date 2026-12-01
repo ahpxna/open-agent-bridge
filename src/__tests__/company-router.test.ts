@@ -207,7 +207,7 @@ describe('CompanyRouter black-box routing', () => {
     });
     expect(delegated.tools).toContain('@github');
     const logs = router.recentDebug(10);
-    expect(logs[0].action).toBe('delegate');
+    expect(logs[0]?.action).toBe('delegate');
     expect(logs.filter(log => log.action === 'chair_set')).toHaveLength(4);
     expect(logs.filter(log => log.action === 'chair_rest')).toHaveLength(4);
   });
