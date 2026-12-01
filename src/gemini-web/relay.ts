@@ -221,7 +221,12 @@ export class GeminiWebRelay {
         if (role !== 'codex' && role !== 'codex-cli') continue;
         try {
           const resolved = bell.pin(event, clients);
-          if (resolved) pinned.set(event.event, resolved);
+          const destination = resolved?.event.destination;
+          if (resolved && destination && destination.agentId === resolved.target.agentId &&
+              destination.identity === o.identity && destination.bossRole === role &&
+              destination.provider === 'codex' && destination.codexTwin && destination.codexHome) {
+            pinned.set(event.event, resolved);
+          }
         } catch (error) {console.error('[company bell] pin ' + event.event + ': ' + String(error));}
       }
 
