@@ -22,10 +22,9 @@ export function codexLoginStamp(home:string):CodexLoginStamp|null{
 export function loginChanged(recorded:CodexLoginStamp|undefined,reportedAt:number,current:CodexLoginStamp|null):boolean{
   return !!current&&(recorded?recorded.mtimeMs!==current.mtimeMs||recorded.size!==current.size||recorded.ino!==current.ino:current.mtimeMs>reportedAt);
 }
-/** Normalize path spelling without changing the selected home or its symlink layout. */
 const stampKey=(stamp:CodexLoginStamp|null)=>JSON.stringify(stamp);
 const validSessionDay=(year:string,month:string,day:string,today:string)=>{
-  if(!/^\\d{4}$/.test(year)||!/^\\d{2}$/.test(month)||!/^\\d{2}$/.test(day))return false;
+  if(!/^\d{4}$/.test(year)||!/^\d{2}$/.test(month)||!/^\d{2}$/.test(day))return false;
   const iso=`${year}-${month}-${day}`,key=`${year}${month}${day}`,time=Date.parse(`${iso}T00:00:00.000Z`);
   return key<=today&&Number.isFinite(time)&&new Date(time).toISOString().slice(0,10)===iso;
 };
@@ -44,8 +43,8 @@ export function latestCodexRateReading(since:number,home=codexDesktopHome()):Cod
   const today=new Date(now).toISOString().slice(0,10).replaceAll('-',''),root=join(home,'sessions'),files:Array<{path:string;mtime:number}>=[];
   // Session folder dates identify rollout creation, not recent activity; include every valid
   // non-future date and use file mtime plus event timestamps to select fresh readings.
-  for(const y of dirs(root).filter(y=>/^\\d{4}$/.test(y)&&y<=today.slice(0,4)))
-    for(const m of dirs(join(root,y)).filter(m=>/^\\d{2}$/.test(m)&&`${y}${m}`<=today.slice(0,6)))
+  for(const y of dirs(root).filter(y=>/^\d{4}$/.test(y)&&y<=today.slice(0,4)))
+    for(const m of dirs(join(root,y)).filter(m=>/^\d{2}$/.test(m)&&`${y}${m}`<=today.slice(0,6)))
       for(const d of dirs(join(root,y,m)).filter(d=>validSessionDay(y,m,d,today))){
     try{for(const f of readdirSync(join(root,y,m,d),{withFileTypes:true}))if(f.isFile()&&f.name.endsWith('.jsonl')){
       const path=join(root,y,m,d,f.name),s=statSync(path);if(s.mtimeMs>since)files.push({path,mtime:s.mtimeMs});
