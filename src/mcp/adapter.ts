@@ -21,6 +21,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { createHash } from "node:crypto";
 import { sessionContext, localThreads, resolveCodexThreadOrigin, worktreeOrigin } from '../gemini-web/session-router.js';
 import { canonicalize } from '../gemini-web/codex-policy.js';
+import { validateCodexTwinHome } from '../gemini-web/codex-twins.js';
 import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -532,6 +533,30 @@ export class McpAgentBridge {
   private clientRegistration?: AgentRegistration;
   private requestBinding?: Promise<void>;
 
+  /** Native transport must use the registered chat, never the adapter's ambient home. */
+  private verifiedCodexDelivery(): { cwd: string; threadId: string; codexHome: string } | undefined {
+    const registration = this.clientRegistration;
+    const ctx = registration?.sessionContext;
+    if (!registration || registration.agentId !== this.clientAgentId || ctx?.provider !== "codex" ||
+        !ctx.codexTwin || !ctx.codexHome || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.sessionId)) return;
+    try {
+      const checked = validateCodexTwinHome(ctx.codexTwin, ctx.codexHome);
+      if (!checked.ok || !checked.twin || !checked.home) return;
+      const origin = resolveCodexThreadOrigin(ctx.sessionId);
+      if (origin.status !== "resolved" || origin.twin !== checked.twin || origin.home !== checked.home ||
+          origin.id !== ctx.sessionId || canonicalize(origin.cwd) !== canonicalize(registration.projectPath) ||
+          canonicalize(this.resolvedProjectPath) !== canonicalize(registration.projectPath)) return;
+      return { cwd: registration.projectPath, threadId: ctx.sessionId, codexHome: checked.home };
+    } catch {
+      return;
+    }
+  }
+
+  private hasVerifiedCodexDaemon(): boolean {
+    const binding = this.verifiedCodexDelivery();
+    return !!binding && codexDaemonSocketPath(binding.codexHome) !== null;
+  }
+
   private async bindRequestSession(meta: Record<string, unknown> | undefined): Promise<void> {
     if(this.clientProfile.id==='claude'){
       const exact=sessionContext(process.env,'claude');
@@ -828,14 +853,23 @@ export class McpAgentBridge {
       // Persistent per-chat dispatcher owns queue delivery (also while this MCP disconnects).
       return;
     }
-    if (this.clientProfile.id === "codex" && !ownedBySiblingBridge && codexDaemonSocketPath()) {
+    if (this.clientProfile.id === "codex" && !ownedBySiblingBridge) {
+      // Headless callers consume replies inline. Missing provenance or daemon
+      // leaves native messages pending rather than acknowledging a log line.
+      if (codexHeadlessParent()) return;
+      const binding = this.verifiedCodexDelivery();
+      if (!binding || !codexDaemonSocketPath(binding.codexHome)) return;
+      const registration = this.clientRegistration;
       injectTurn(
         (prompt) => {
-          // One at a time: two messages waiting on the same busy thread would
-          // both see it go idle and race for the same turn.
-          const delivery = this.codexDeliveries.then(() =>
-            deliverViaCodexDaemon(prompt, { cwd: this.resolvedProjectPath, threadId: process.env.CODEX_THREAD_ID ?? process.env.AGENT_BRIDGE_CODEX_THREAD_ID }),
-          );
+          // Revalidate the exact binding after waiting behind earlier deliveries.
+          const delivery = this.codexDeliveries.then(() => {
+            const current = this.verifiedCodexDelivery();
+            if (this.clientRegistration !== registration || !current ||
+                current.threadId !== binding.threadId || current.codexHome !== binding.codexHome ||
+                current.cwd !== binding.cwd) return false;
+            return deliverViaCodexDaemon(prompt, current);
+          });
           this.codexDeliveries = delivery;
           return delivery;
         },
@@ -2190,7 +2224,7 @@ export class McpAgentBridge {
       const isPushClient =
         this.clientProfile.id === "claude" ||
         this.clientProfile.id === "opencode" ||
-        (this.clientProfile.id === "codex" && !headlessCodex && codexDaemonSocketPath() !== null) ||
+        (this.clientProfile.id === "codex" && !headlessCodex && this.hasVerifiedCodexDaemon()) ||
         (HOST_INBOX_CLIENTS.has(this.clientProfile.id) && parentHostInboxSocket(process.env, this.resolvedProjectPath) !== null) ||
         (this.clientProfile.id === "antigravity" && !headlessAgy && readAgyConversation(process.ppid) !== undefined);
 
