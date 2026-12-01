@@ -25,12 +25,11 @@ function canonicalProjectKey(entry: { projectPath?: unknown; originPath?: unknow
     catch { return resolved; }
   };
   const project = canonicalPath(entry.projectPath);
+  if (typeof entry.originPath !== "string" || !entry.originPath.trim()) return project;
   const verifiedOrigin = worktreeOrigin(project);
   if (!verifiedOrigin) return project;
   const origin = canonicalPath(verifiedOrigin);
-  if (typeof entry.originPath === "string" && entry.originPath.trim() &&
-    canonicalPath(entry.originPath) !== origin) return project;
-  return origin;
+  return canonicalPath(entry.originPath) === origin ? origin : project;
 }
 
 export interface ClientDirectoryOptions extends ChatDiscoveryOptions {
@@ -537,6 +536,26 @@ export class ClientDirectory {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  /** Drop queue rows for conversations the channel store has independently determined are
+   *  terminal and old enough to expire. A queue row is removed only while its channel message
+   *  still exists as evidence; missing messages remain held rather than guessed expired. */
+  pruneOfflineMessagesForConversations(conversationIds: readonly string[]): number {
+    if (conversationIds.length === 0) return 0;
+    const remove = this.db.prepare(`
+      DELETE FROM offline_messages
+      WHERE conversation_id = ?
+        AND EXISTS (
+          SELECT 1 FROM channel_messages
+          WHERE message_id = offline_messages.message_id
+        )
+    `);
+    let removed = 0;
+    for (const conversationId of conversationIds) {
+      removed += Number(remove.run(conversationId).changes);
+    }
+    return removed;
   }
 
   /** Forget chats not seen since `before`, and clients with no session (nothing can wake or
