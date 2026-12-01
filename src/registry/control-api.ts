@@ -442,14 +442,8 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     });
     const projects = [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])];
     const debug = company.recentDebug(20);
-    const officeState = {...state, projectChairs: {...state.projectChairs}};
-    for (const [path, roles] of Object.entries(roster.projects)) {
-      if (roles.gemini && !officeState.projectChairs[path]) {
-        officeState.projectChairs[path] = {role: 'gemini', id: normalizeBossId('gemini', roles.gemini)};
-      }
-    }
     const {liveAgents, liveActivity, activeProjects} = collectLiveOfficeState({
-      home, runtimeDir: runtime, state: officeState, clients: allClients, debugEvents: debug, identity: 'global',
+      home, runtimeDir: runtime, state, clients: allClients, debugEvents: debug, identity: 'global',
     } as Parameters<typeof collectLiveOfficeState>[0] & {identity?: string});
     const homes = configuredCodexHomes(codexEnv);
     type OfficeAgent = (typeof liveAgents)[number] & {
