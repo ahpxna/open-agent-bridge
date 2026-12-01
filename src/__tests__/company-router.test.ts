@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
@@ -61,7 +61,7 @@ describe('CompanyRouter black-box routing', () => {
   });
 
   it('keeps exact Desktop/CLI chair bindings and independent rest state without fallback', () => {
-    dir = mkdtempSync(join(tmpdir(), 'company-router-'));
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'company-router-')));
     previousHomeEnv = {
       HOME: process.env.HOME,
       CODEX_HOME: process.env.CODEX_HOME,
@@ -69,15 +69,23 @@ describe('CompanyRouter black-box routing', () => {
     };
     process.env.HOME = dir;
 
-    const desktopHome = join(dir, '.codex');
-    const cliHome = join(dir, '.codex-cli');
-    const projectDesktop = join(dir, 'projects', 'desktop');
-    const projectCli = join(dir, 'projects', 'cli');
-    const projectClaude = join(dir, 'projects', 'claude');
-    const projectDefault = join(dir, 'projects', 'default');
-    for (const path of [desktopHome, cliHome, projectDesktop, projectCli, projectClaude, projectDefault]) {
+    const desktopHomePath = join(dir, '.codex');
+    const cliHomePath = join(dir, '.codex-cli');
+    const projectDesktopPath = join(dir, 'projects', 'desktop');
+    const projectCliPath = join(dir, 'projects', 'cli');
+    const projectClaudePath = join(dir, 'projects', 'claude');
+    const projectDefaultPath = join(dir, 'projects', 'default');
+    for (const path of [
+      desktopHomePath, cliHomePath, projectDesktopPath, projectCliPath, projectClaudePath, projectDefaultPath,
+    ]) {
       mkdirSync(path, {recursive: true});
     }
+    const desktopHome = realpathSync(desktopHomePath);
+    const cliHome = realpathSync(cliHomePath);
+    const projectDesktop = realpathSync(projectDesktopPath);
+    const projectCli = realpathSync(projectCliPath);
+    const projectClaude = realpathSync(projectClaudePath);
+    const projectDefault = realpathSync(projectDefaultPath);
     process.env.CODEX_HOME = desktopHome;
     process.env.OAB_CODEX_CLI_HOME = cliHome;
 
