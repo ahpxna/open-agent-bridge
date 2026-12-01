@@ -439,6 +439,51 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     }
     return {ok: true, state: company.setResting(role, input.action === 'rest')};
   });
+  write('/company/claim-chair', async req => {
+    const input = z.object({
+      secret: text.max(128),
+      role: bossRoleSchema,
+      id: z.string().max(128).optional(),
+      sessionId: z.string().max(128).optional(),
+      project: z.string().max(512).optional(),
+      projectPath: z.string().max(1024).optional(),
+      restPrevious: z.boolean().optional(),
+    }).parse(req.body);
+    const role = normalizeBossRole(input.role)!;
+    const targetId = (input.sessionId ?? input.id ?? '').trim();
+    const targetProject = (input.project ?? input.projectPath)?.trim();
+    const claimed = company.claimChair({
+      secret: input.secret,
+      role,
+      id: targetId,
+      project: targetProject,
+      restPrevious: input.restPrevious,
+    });
+    let handoverSent = false;
+    if (claimed.previousChair.id !== claimed.newChair.id || claimed.previousChair.role !== claimed.newChair.role) {
+      const all = await clients();
+      const oldTarget = all.find(a =>
+        !('offline' in a && a.offline) &&
+        a.sessionContext?.sessionId?.toLowerCase() === claimed.previousChair.id.toLowerCase(),
+      );
+      if (oldTarget) {
+        await post({
+          messageId: randomUUID(),
+          conversationId: `chair-handover-${claimed.previousChair.id}`,
+          fromAgentId: 'user-ui',
+          fromAgentName: 'Chủ tịch (Chair Handover)',
+          toAgentId: oldTarget.agentId,
+          identity: oldTarget.identity ?? 'global',
+          kind: 'chat',
+          content: `[CHAIR HANDOVER] Quyền Chair${targetProject && targetProject !== 'all' ? ` (${targetProject})` : ''} đã bàn giao sang ${claimed.newChair.role} (${claimed.newChair.id}) bằng mã xác thực của Chủ tịch. Hãy chốt ngắn trạng thái hiện tại nếu cần rồi nghỉ.`,
+          createdAt: Date.now(),
+          requiresAck: false,
+          expectsResponse: false,
+        }).then(() => { handoverSent = true; }).catch(() => { /* best effort */ });
+      }
+    }
+    return {ok: true, ...claimed, handoverSent};
+  });
   write('/company/delegate', async req => {
     const input = z.object({
       project: text,

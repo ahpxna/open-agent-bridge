@@ -294,7 +294,7 @@ export class ChatGPTBridgeService {
         defaultInputModes: ["text"], defaultOutputModes: ["text"], skills: [] },
     });
     if (this.stopped) throw new Error("ChatGPT worker stopped during registration");
-    this.timer = setInterval(() => this.kick(), 15_000);
+    this.timer = setInterval(() => this.kick(), 5_000);
     this.kick();
   }
   private kick(): void {

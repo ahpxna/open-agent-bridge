@@ -210,5 +210,15 @@ describe('CompanyRouter black-box routing', () => {
     expect(logs[0].action).toBe('delegate');
     expect(logs.filter(log => log.action === 'chair_set')).toHaveLength(4);
     expect(logs.filter(log => log.action === 'chair_rest')).toHaveLength(4);
+
+    // Secret-code chair takeover (default 0112): rejects wrong code, switches chair and rests previous role.
+    expect(() => router.claimChair({secret: '9999', role: 'codex-cli', id: cliId, project: projectCli})).toThrow('Mã bí mật Chair không đúng');
+    const claimed = router.claimChair({secret: '0112', role: 'codex-cli', id: cliId, project: projectCli});
+    expect(claimed.newChair).toEqual({role: 'codex-cli', id: cliId});
+    expect(claimed.previousChair).toEqual({role: 'codex-cli', id: cliId});
+    const claimedGlobal = router.claimChair({secret: '0112', role: 'claude', id: claudeId, project: 'all'});
+    expect(claimedGlobal.previousChair).toEqual({role: 'gemini', id: 'c_d49651caadc65d24'});
+    expect(claimedGlobal.state.resting).toContain('gemini');
+    expect(router.resolveChair(projectDefault)).toEqual({role: 'claude', id: claudeId});
   });
 });

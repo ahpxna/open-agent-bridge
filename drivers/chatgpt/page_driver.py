@@ -59,9 +59,9 @@ FORBIDDEN_FILE = re.compile(r"(^|/)(\.env[^/]*|secrets|browser-profiles|\.codex|
 MAX_TYPED_CHARS = env_int("JOBOS_CHATGPT_MAX_TYPED_CHARS", 90000, minimum=2000, maximum=400000)
 #: Files attached in one message (ChatGPT accepts about ten).
 FILES_PER_MESSAGE = env_int("JOBOS_CHATGPT_FILES_PER_MESSAGE", 8, minimum=1, maximum=20)
-POLL_SECONDS = 2.0
+POLL_SECONDS = 1.0
 #: A finished reply must read the same for this long before it is taken.
-STABLE_SECONDS = 4.0
+STABLE_SECONDS = 2.5
 #: With nothing streaming and no new reply for this long, nothing started.
 NO_START_SECONDS = env_int("JOBOS_CHATGPT_NO_START_SECONDS", 600, minimum=60, maximum=3600)
 #: A streaming reply unchanged for this long is reported (never stopped).
@@ -71,7 +71,7 @@ UPLOAD_SECONDS = env_int("JOBOS_CHATGPT_UPLOAD_SECONDS", 300, minimum=30, maximu
 #: upgrade offer: the plan's file-upload limit) before it tries again.
 UPLOAD_CAP_MINUTES = env_int("JOBOS_CHATGPT_UPLOAD_CAP_MINUTES", 60, minimum=5, maximum=1440)
 UPLOAD_REFUSED = re.compile(r"upload failed|upload limit|file limit|too many files|upgrade your plan", re.I)
-PAGE_READY_SECONDS = 120
+PAGE_READY_SECONDS = env_int("JOBOS_CHATGPT_PAGE_READY_SECONDS", 45, minimum=15, maximum=180)
 #: A reopened conversation counts as gone only after ChatGPT has shown a ready
 #: page without it this long (messages load after the composer).
 LOADED_ELSEWHERE_SECONDS = 10
@@ -199,13 +199,14 @@ PAGE_STATE_FN = r"""() => {
   const full = /maximum (?:length|context)[^\n]{0,40}(?:conversation|chat)|conversation is too long|start a new chat to continue/i.test(tail);
   const notFound = /conversation not found|unable to load conversation|this conversation (?:was|has been) deleted|can[’']t load (?:this )?conversation/i.test(body.slice(0, 8000));
   const hasComposer = !!composer && visible(composer);
+  const temporaryLimit = !hasComposer && /temporary limit is preventing this chat from loading|too many requests in 1 hour/i.test(body.slice(0, 6000));
   const cfFrame = qa('iframe[src*="challenges.cloudflare.com"]').some((f) => {
     if (!visible(f)) return false;
     const r = f.getBoundingClientRect();
     return r.width > 10 && r.height > 10;
   });
   const loggedOut = !hasComposer && !!(byText(/^log in$/i) && byText(/^sign up/i));
-  const challenge = !hasComposer && (
+  const challenge = !hasComposer && !temporaryLimit && (
     /just a moment/i.test(document.title || '') || cfFrame
     || /verify you are human/i.test(body.slice(0, 4000))
   );
@@ -235,7 +236,7 @@ PAGE_STATE_FN = r"""() => {
     lastRole: lastMsg ? roleOf(lastMsg) : '',
     lastUserHead: lastUser ? txt(lastUser).slice(0, 200) : '',
     lastText: lastText.slice(0, 400000), blocks: blocks.slice(-12),
-    limit: limit, downgrade: downgrade, error: error || (/no response from chatgpt/i.test(notice) ? notice : null), full: full, notFound: notFound, loggedOut: loggedOut, challenge: challenge,
+    limit: limit, temporaryLimit: temporaryLimit, downgrade: downgrade, error: error || (/no response from chatgpt/i.test(notice) ? notice : null), full: full, notFound: notFound, loggedOut: loggedOut, challenge: challenge,
     continueButton: !!byText(/^continue generating$/i), retryButton: !!byText(/^(retry|regenerate|try again)$/i),
     attachments: chips.length, uploading: uploading, notice: notice, formButtons: formButtons,
   };
@@ -742,11 +743,13 @@ class ChatGPTPage:
         return str(getattr(self.t, "WHERE", "the JobOS Chrome"))
 
     def check_blockers(self, state: dict[str, Any]) -> None:
+        if state.get("temporaryLimit"):
+            raise ChatBlocked("temporary_limit", "ChatGPT reports a temporary limit preventing this chat from loading")
         if state.get("challenge"):
             raise ChatBlocked("challenge", f"ChatGPT shows a human-verification page; solve it in {self.where}")
         if state.get("loggedOut"):
             raise ChatBlocked("login_required", f"ChatGPT is signed out in {self.where}; sign in there once")
-        if state.get("limit"):
+        if state.get("limit"): 
             raise ChatBlocked("usage_cap", str(state["limit"])[:200], retry_at=parse_retry_at(state["limit"]))
         if state.get("downgrade"):
             raise ChatBlocked("usage_cap", f"ChatGPT downgraded the model: {str(state['downgrade'])[:180]}")

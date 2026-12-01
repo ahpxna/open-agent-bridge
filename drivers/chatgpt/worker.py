@@ -27,9 +27,9 @@ TARGET = "bridge-owned-page"
 MAX_THREAD_TURNS = 40
 BIND_URL_WAIT_SECONDS = 600
 SIDEBAR_SCAN_LIMIT = 5
-SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "3.0")))
+SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "1.5")))
 CLOSE_TAB_AFTER_SEND = os.getenv("OAB_CHATGPT_CLOSE_TAB_AFTER_SEND", "0").strip().lower() in {"1", "true", "yes", "on"}
-REOPEN_POLL_SECONDS = max(5.0, float(os.getenv("OAB_CHATGPT_REOPEN_POLL_SECONDS", "20.0")))
+REOPEN_POLL_SECONDS = max(5.0, float(os.getenv("OAB_CHATGPT_REOPEN_POLL_SECONDS", "12.0")))
 AUTH_FAILURES = frozenset({"login_required", "challenge"})
 
 SIDEBAR_LINKS_FN = r"""() => {
