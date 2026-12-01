@@ -1,8 +1,7 @@
 import { ChannelTransport } from '../client/channel-transport.js';
 import { RegistryClient } from '../client/registry-client.js';
 import type { AgentRegistration, ChannelMessage } from '../types/messages.js';
-import {appendFileSync, readdirSync, realpathSync, statSync} from 'node:fs';
-import {homedir} from 'node:os';
+import {appendFileSync, realpathSync, statSync} from 'node:fs';
 import {dirname, join, sep} from 'node:path';
 import {digest, NativeWorkflow, type AvailabilityNotice} from './native-workflow.js';
 import {codexAllowed, codexPolicyLoader, type CodexPolicy, type CodexPolicyLoader} from './codex-policy.js';
@@ -12,8 +11,11 @@ import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
 import {archiveDone} from './meeting-file.js';
 import {bellTarget, CompanyBell} from './company-bell.js';
 import {CompanyRouter} from './company-router.js';
-import {bossTags, companyBoss, readCompany} from './company-roster.js';
-import {chairTarget, discoverMeetingFiles, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
+import {bossTags, companyBoss, normalizeBossId, readCompany} from './company-roster.js';
+import {normalizeBossRole, type BossRole} from './boss-roles.js';
+import {classifyRegistrationBossRole} from './session-router.js';
+import {findRollout, firstLine} from './codex-handoff.js';
+import {chairTarget, discoverMeetingFiles, meetingRoom, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
 import {codexLiveRateLimits} from './codex-quota.js';
 import {CodexResumeQueue} from './codex-run.js';
 import {writeWorkerStatus} from './worker-status.js';
@@ -38,6 +40,16 @@ export function localRegistry(value: string): string {
 }
 type LiveClient=AgentRegistration&{healthy?:boolean};
 const liveClients=(clients:LiveClient[],identity:string)=>clients.filter(a=>a.entryType==='client'&&a.healthy!==false&&(a.identity??'global')===identity);
+/** Classify the actual registration, not its wire provider or display name. */
+const wakeBinding=(a:AgentRegistration,role:BossRole)=>{
+  const binding=classifyRegistrationBossRole(a);
+  if(!binding.ok||binding.role!==role||!a.projectPath)return undefined;
+  return {bossRole:binding.role,targetProvider:binding.provider,targetSessionId:binding.sessionId,
+    targetProject:a.projectPath,...(binding.twin&&binding.home?{codexTwin:binding.twin,codexHome:binding.home}:{})};
+};
+const wakePool=(clients:LiveClient[],identity:string,role:BossRole,file?:string)=>clients.filter(a=>
+  a.entryType==='client'&&(a.identity??'global')===identity&&a.agentId!=='codex-progress-tracker'&&
+  (!file||(!!a.projectPath&&meetingRoom(a.projectPath)===file))&&!!wakeBinding(a,role));
 const oncePerSession=()=>{const seen=new Set<string>();return (a:AgentRegistration)=>{const session=a.sessionContext?.sessionId??a.agentId;if(seen.has(session))return false;seen.add(session);return true;};};
 /** The user's tracker chat (one client per session). */
 export function trackerTargets(clients:LiveClient[],identity:string,policy:CodexPolicy){
@@ -97,7 +109,6 @@ export class GeminiWebRelay {
   private webWakeRun?:Promise<void>;
   private gptWake?:ChatGPTTaskWake;
   private gptWakeRun?:Promise<void>;
-  private codexTranscriptCache=new Map<string,string|null>();
   /** The review the last tick started, if any. */
   reviewInFlight:Promise<void>|null=null;
   constructor(private store: GeminiWebStore, private options: RelayOptions) {
@@ -148,27 +159,25 @@ export class GeminiWebRelay {
       throw error;
     }
   }
-  private findCodexTranscript(threadId:string):string|undefined{
-    if(this.codexTranscriptCache.has(threadId))return this.codexTranscriptCache.get(threadId)??undefined;
-    const search=(dir:string):string|undefined=>{
-      let entries;
-      try{entries=readdirSync(dir,{withFileTypes:true});}catch{return undefined;}
-      for(const e of entries){
-        const full=join(dir,e.name);
-        if(e.isDirectory()){const hit=search(full);if(hit)return hit;}
-        else if(e.isFile()&&e.name.includes(threadId))return full;
+  private chairTranscriptSize(chair:LiveClient,role:BossRole):number|undefined{
+    const binding=wakeBinding(chair,role);
+    if(!binding)return undefined;
+    try{
+      if(binding.targetProvider==='codex'){
+        if(!binding.codexHome)return undefined;
+        // Never search the other twin's sessions or share a session-only transcript cache.
+        const path=chair.sessionContext?.transcriptPath??findRollout(binding.targetSessionId,binding.codexHome);
+        if(!path)return undefined;
+        const real=realpathSync(path),root=realpathSync(join(binding.codexHome,'sessions'));
+        if(!real.startsWith(root+sep))return undefined;
+        const meta=JSON.parse(firstLine(real))?.payload;
+        if(typeof meta?.id!=='string'||meta.id.toLowerCase()!==binding.targetSessionId.toLowerCase()||
+          typeof meta.cwd!=='string'||projectRoot(meta.cwd)!==projectRoot(chair.projectPath))return undefined;
+        return statSync(real).size;
       }
-      return undefined;
-    };
-    const found=search(join(homedir(),'.codex','sessions'))??search(join(homedir(),'.codex-cli','sessions'))??null;
-    this.codexTranscriptCache.set(threadId,found);
-    return found??undefined;
-  }
-  private chairTranscriptSize(chair:LiveClient):number|undefined{
-    const s=chair.sessionContext;
-    const path=s?.provider==='codex'?(s.transcriptPath??(s.sessionId?this.findCodexTranscript(s.sessionId):undefined)):transcriptOf(chair);
-    if(!path)return undefined;
-    try{return statSync(path).size;}catch{return undefined;}
+      const path=transcriptOf(chair);
+      return path?statSync(path).size:undefined;
+    }catch{return undefined;}
   }
   /** Gemini works from gemini.md files, not bridge messages: when it writes in a TASK's Log, wake
    * that TASK's chair the same way Gemini results used to reach chats. Chats list refreshes each minute. */
@@ -181,14 +190,15 @@ export class GeminiWebRelay {
     const candidates=[...new Set([...MeetingWatch.candidates(liveClients(this.meetingClients.list,o.identity)),...this.discoveredMeetings.list])];
     const runtime = dirname(statePath), roster = readCompany(runtime);
     const routed = (_file: string, line: string) => bossTags(line).some(role => role !== 'gemini' || !!companyBoss(roster, dirname(_file), role));
-    const resting = new Set(new CompanyRouter(runtime).readState().resting);
+    const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
     const bell = new CompanyBell(runtime);
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
         try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
       }
       const events = bell.pending(o.identity);
-      const offline = events.some(e => e.role === 'claude' || e.role === 'codex') ? await this.registry.listOfflineClients(o.identity) : [];
+      const offline = events.some(e => {const role=normalizeBossRole(e.role);return role==='claude'||role==='codex'||role==='codex-cli';})
+        ? await this.registry.listOfflineClients(o.identity) : [];
       for (const event of events) {
         try {
           if (Date.now() - event.since >= 24 * 3_600_000) {
@@ -196,29 +206,30 @@ export class GeminiWebRelay {
             console.error(`[company bell] expired undelivered event ${event.event} (${event.role}: ${event.target ?? 'unregistered'})`);
             continue;
           }
-          if (event.role !== 'tracker' && resting.has(event.role)) continue;
-          if (event.role === 'gemini' && event.target && event.file && event.task) {
-            this.webWake ??= new GeminiWebWake(runtime);
-            this.webWake.enqueueCompanyWake(event.target.replace(/^c_/, ''), event.task, event.file);
-          } else {
-            const livePool = this.meetingClients.list.filter(a => a.entryType === 'client' && a.healthy !== false && (a.identity ?? 'global') === o.identity);
-            const offPool = offline.filter(a => (a.identity ?? 'global') === o.identity);
-            const currentTarget = event.target ?? (event.file && event.role !== 'tracker' ? companyBoss(roster, dirname(event.file), event.role) : undefined);
-            const resolved = bellTarget({...event, target: currentTarget}, [...livePool, ...offPool]);
-            const live = resolved && livePool.find(a => a.agentId === resolved.agentId);
-            const sleeping = !live ? resolved : undefined;
-            const target = event.role === 'tracker' ? 'codex-progress-tracker' : (live ?? sleeping)?.agentId;
-            if (!target) {
-              // Keep pending (up to 24h TTL above) instead of dropping immediately so Codex/Claude wakes as soon as available.
-              continue;
-            }
-            const resolvedSession = (live ?? sleeping)?.sessionContext?.sessionId ?? event.target;
-            await this.deliver({messageId: 'company-' + event.event, conversationId: 'company-' + event.event,
-              fromAgentId: o.agentId, fromAgentName: 'Agent Bridge (company)', toAgentId: target, identity: o.identity,
-              kind: 'chat', createdAt: event.since, requiresAck: false, expectsResponse: false,
-              content: event.file ? 'gemini.md TASK ' + event.task + ' (' + event.file + '): ' + event.line : event.line,
-              meta: {meetingWatch: true, file: event.file, taskId: event.task,
-                ...(sleeping ? {targetProvider: event.role, targetSessionId: resolvedSession, targetProject: sleeping.projectPath, wakeIfOffline: true} : {})}});
+          const role=normalizeBossRole(event.role);
+          if(event.role!=='tracker'&&(!role||resting.has(role)))continue;
+          if(role==='gemini'){
+            if(!event.target||!event.file||!event.task)continue;
+            this.geminiWebWake().enqueueCompanyWake(normalizeBossId(role,event.target).slice(2),event.task,event.file);
+          }else{
+            const livePool=liveClients(this.meetingClients.list,o.identity);
+            const offPool=offline.filter(a=>!livePool.some(l=>l.agentId===a.agentId));
+            const currentTarget=event.target??(event.file&&role?companyBoss(roster,dirname(event.file),role):undefined);
+            const pool=role?wakePool([...livePool,...offPool],o.identity,role,event.file):[];
+            // The shared resolver owns chair selection. Restrict its candidates to exact role first;
+            // no provider-only fallback, including when a CLI target is not yet resolvable.
+            const resolved=role?bellTarget({...event,role,target:currentTarget},pool):undefined;
+            const binding=resolved&&role?wakeBinding(resolved,role):undefined;
+            if(role&&(!resolved||!binding||pool.filter(a=>
+              a.sessionContext?.sessionId.toLowerCase()===binding.targetSessionId.toLowerCase()).length!==1))continue;
+            const target=event.role==='tracker'?'codex-progress-tracker':resolved?.agentId;
+            if(!target)continue;
+            const sleeping=!!resolved&&!livePool.some(a=>a.agentId===resolved.agentId);
+            await this.deliver({messageId:'company-'+event.event,conversationId:'company-'+event.event,
+              fromAgentId:o.agentId,fromAgentName:'Agent Bridge (company)',toAgentId:target,identity:o.identity,
+              kind:'chat',createdAt:event.since,requiresAck:false,expectsResponse:false,
+              content:event.file?'gemini.md TASK '+event.task+' ('+event.file+'): '+event.line:event.line,
+              meta:{meetingWatch:true,file:event.file,taskId:event.task,...binding,...(sleeping?{wakeIfOffline:true}:{})}});
           }
           bell.done(event);
         } catch (error) {console.error('[company bell] ' + String(error));}
@@ -243,9 +254,13 @@ export class GeminiWebRelay {
       for(const w of waiting){
         if(watch.expired(w)){writeEvent({component:'relay',step:'meeting-watch',event:'wake_expired',outcome:'skip',message:`${w.file} TASK ${w.id}`,duration_ms:0});watch.done(w);continue;}
         if(!watch.current(w)){watch.done(w);continue;}
-        if(resting.has(w.provider))continue;
-        const chair=chairTarget(clients,o.identity,w.file,w);
-        if(!chair){
+        const role=normalizeBossRole(w.provider);
+        if(!role||role==='gemini'||resting.has(role))continue;
+        const pool=wakePool(clients.filter(a=>a.healthy!==false),o.identity,role,w.file);
+        const selected=chairTarget(pool,o.identity,w.file,w);
+        const binding=selected?wakeBinding(selected,role):undefined;
+        const chair=binding&&pool.filter(a=>a.sessionContext?.sessionId.toLowerCase()===binding.targetSessionId.toLowerCase()).length===1?selected:undefined;
+        if(!chair||!binding){
           // Said once per wake: a TASK whose From line lacks `session <chat id>` and whose chat can't be told apart.
           if(!this.chairless.has(w.event)){this.chairless.add(w.event);writeEvent({component:'relay',step:'meeting-watch',event:'no_chair',outcome:'skip',message:`${w.file} TASK ${w.id}: no live ${w.provider} chat matches (add session <chat id> to From)`,duration_ms:0});console.error(`[gemini.md watch] ${w.file} TASK ${w.id}: no chair chat found; waiting`);}
           continue;
@@ -254,11 +269,11 @@ export class GeminiWebRelay {
         try{
           let content=meetingWakeText(w);
           const threshold=Number(process.env.OAB_BRANCH_BYTES)||3_000_000;
-          const chatKey=chair.sessionContext?.sessionId??chair.agentId;
-          const bytes=this.chairTranscriptSize(chair);
+          const chatKey=JSON.stringify([o.identity,binding.targetProject,role,binding.codexHome??null,binding.targetSessionId]);
+          const bytes=this.chairTranscriptSize(chair,role);
           const hintMb=bytes!==undefined&&bytes>=threshold&&watch.branchHintDue(chatKey)?Math.max(1,Math.round(bytes/1_000_000)):undefined;
           if(hintMb!==undefined)content+=`\nYour chat is long (~${hintMb} MB): branch now per policy (handoff in the TASK, fresh chat, new id in From).`;
-          await this.deliver({messageId:'meeting-wake-'+digest(w.event).slice(0,12),conversationId:'meeting-watch',fromAgentId:o.agentId,fromAgentName:'Agent Bridge (gemini.md)',toAgentId:chair.agentId,identity:o.identity,kind:'chat',createdAt:w.since,requiresAck:false,expectsResponse:false,meta:{meetingWatch:true,file:w.file,taskId:w.id},content});
+          await this.deliver({messageId:'meeting-wake-'+digest(w.event).slice(0,12),conversationId:'meeting-watch',fromAgentId:o.agentId,fromAgentName:'Agent Bridge (gemini.md)',toAgentId:chair.agentId,identity:o.identity,kind:'chat',createdAt:w.since,requiresAck:false,expectsResponse:false,meta:{meetingWatch:true,file:w.file,taskId:w.id,...binding},content});
           if(hintMb!==undefined){watch.markBranchHint(chatKey);writeEvent({component:'relay',step:'meeting-watch',event:'branch_hint',outcome:'ok',message:`${w.file} TASK ${w.id} (${chatKey}, ~${hintMb} MB)`,duration_ms:0});}
           watch.done(w);
         }catch(e){console.error(`[gemini.md watch] ${w.file} TASK ${w.id}: ${String(e)}`);}
@@ -267,9 +282,11 @@ export class GeminiWebRelay {
     // A headless send can take a minute: it runs beside the relay tick, one at a time.
     const webErr=(e:unknown)=>{if(!this.webWakeErrored){this.webWakeErrored=true;console.error(`[gemini-web-wake] ${String(e)}`);}};
     try{
+      if(!resting.has('gemini')){
       const wake = this.geminiWebWake();
       wake.scan(candidates, routed);
       this.webWakeRun??=wake.flush().catch(webErr).finally(()=>{this.webWakeRun=undefined;});
+      }
     }catch(e){webErr(e);}
     // A TASK with a `ChatGPT:` line hands its new Log lines to the ChatGPT peer; the answer is logged and wakes the chair.
     const gptErr=(e:unknown)=>console.error(`[chatgpt-task-wake] ${String(e)}`);
