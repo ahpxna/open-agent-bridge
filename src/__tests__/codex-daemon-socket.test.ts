@@ -275,6 +275,10 @@ describe("codexDaemonSocketPath", () => {
     expect(codexDaemonSocketPath(env, home)).toBe(
       join(home, "app-server-control", "app-server-control.sock"),
     );
+
+    const cliRuntime = join(cliHome, "app-server-control");
+    mkdirSync(cliRuntime, { mode: 0o700 });
+    symlinkSync(daemon.socketPath, join(cliRuntime, "app-server-control.sock"));
     expect(codexDaemonSocketPath(env, cliHome)).toBeNull();
   });
 });
