@@ -104,7 +104,7 @@ describe('Codex desktop and CLI twins', () => {
       const refused = result(0, 'done');
       expect(await runCodex(['--json', 'go'], {cwd: h.root, statePath, now: () => now, exec: refused, claudeContact: async () => null, progressDir: join(h.root, 'p'), twin: 'cli', reading: () => null})).toBe(75);
       expect(refused).not.toHaveBeenCalled();
-    } finally { quiet.forEach(s => s.mockRestore()); }
+    } finally { for (const spy of quiet) spy.mockRestore(); }
     expect(existsSync(join(h.cli, 'auth.json'))).toBe(true);
   });
 
