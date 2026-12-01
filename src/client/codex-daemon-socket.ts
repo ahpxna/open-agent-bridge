@@ -15,8 +15,8 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 
@@ -39,6 +39,9 @@ export interface CodexDaemonOptions {
   cwd: string;
   /** Exact existing thread. With no binding, only an unambiguous single candidate is accepted. */
   threadId?: string;
+  /** Explicit, server-selected canonical Codex home. Required for delivery. */
+  codexHome?: string;
+  /** An optional assertion of the selected home\'s socket path, never an override. */
   socketPath?: string | null;
   /** How long to wait for a busy thread to go idle before giving up. */
   idleWaitMs?: number;
@@ -99,11 +102,123 @@ export function codexHeadlessParent(ppid: number = process.ppid): boolean {
   return result;
 }
 
-/** The daemon's control socket, or null when no Codex daemon is running. */
-export function codexDaemonSocketPath(env: NodeJS.ProcessEnv = process.env): string | null {
-  const home = env.CODEX_HOME ?? join(homedir(), ".codex");
-  const path = join(home, "app-server-control", "app-server-control.sock");
-  return existsSync(path) ? path : null;
+const CONTROL_DIRECTORY = "app-server-control";
+const CONTROL_SOCKET = "app-server-control.sock";
+const INSPECTION_TIMEOUT_MS = 2000;
+
+/** An owned, non-aliased directory that other users cannot replace entries in. */
+function ownedDirectory(path: string, uid: number): boolean {
+  const stat = lstatSync(path);
+  return stat.isDirectory() && stat.uid === uid && (stat.mode & 0o022) === 0 &&
+    realpathSync(path) === path;
+}
+
+/**
+ * Obtain the PID from the OS's open Unix-socket inventory, not from a guessed
+ * process name, pidfile, or whichever Codex process happens to be newest.
+ * Require a unique Codex owner of this exact bound pathname and UID.
+ */
+function socketOwner(path: string, uid: number): number | null {
+  const output = execFileSync("lsof", ["-nP", "-a", "-U", "-u", String(uid), "-Fpcufn"], {
+    encoding: "utf8", timeout: INSPECTION_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const owners = new Map<number, { uid: string; command: string }>();
+  let pid = 0;
+  let command = "";
+  let owner = "";
+  for (const line of output.split("\n")) {
+    const value = line.slice(1);
+    switch (line[0]) {
+      case "p": pid = Number(value); command = ""; owner = ""; break;
+      case "c": command = value; break;
+      case "u": owner = value; break;
+      case "n":
+        // Linux lsof may append the Unix socket type/listening state.
+        // Do not accept connected endpoints or paths with arbitrary suffixes.
+        if (Number.isSafeInteger(pid) && pid > 0 &&
+            (value === path || value === path + " type=STREAM" ||
+             value === path + " type=STREAM (LISTEN)")) {
+          owners.set(pid, { uid: owner, command });
+        }
+        break;
+    }
+  }
+  if (owners.size !== 1) return null;
+  const [entry] = owners;
+  return entry[1].uid === String(uid) &&
+    /^(codex|codex-app-server)$/.test(entry[1].command) ? entry[0] : null;
+}
+
+/** Cross-check the discovered process's home; unavailable evidence is not a match. */
+function processMatchesHome(pid: number, selectedHome: string, accountHome: string): boolean {
+  let entries: string[];
+  if (process.platform === "linux") {
+    entries = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+  } else if (process.platform === "darwin") {
+    // BSD ps exposes argv + environment as text. Reject ambiguous values
+    // rather than attempting to infer a home from a partial pathname.
+    if (/\s/.test(selectedHome) || /\s/.test(accountHome)) return false;
+    const output = execFileSync("ps", ["eww", "-p", String(pid), "-o", "command="], {
+      encoding: "utf8", timeout: INSPECTION_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    entries = output.trim().split(/\s+/);
+  } else {
+    return false;
+  }
+  const codexHomes = entries.filter(entry => entry.startsWith("CODEX_HOME="));
+  const homes = entries.filter(entry => entry.startsWith("HOME="));
+  if (codexHomes.length > 1 || homes.length > 1) return false;
+  if (codexHomes.length === 1) {
+    const value = codexHomes[0].slice("CODEX_HOME=".length);
+    return value === selectedHome || value === join(accountHome, selectedHome.endsWith("/.codex-cli") ? ".codex-cli" : ".codex");
+  }
+  // Only Desktop can use Codex's implicit default. HOME must be observable.
+  return selectedHome === join(realpathSync(accountHome), ".codex") &&
+    homes.length === 1 && (homes[0] === `HOME=${accountHome}` ||
+      homes[0] === `HOME=${realpathSync(accountHome)}`);
+}
+
+/**
+ * The daemon's verified control socket, or null for unavailable provenance.
+ * No argument means Desktop for legacy management calls only. An old env
+ * argument remains source-compatible but cannot select a daemon; use an
+ * explicit home string (or the second argument for old env callers).
+ */
+export function codexDaemonSocketPath(
+  envOrHome: NodeJS.ProcessEnv | string = process.env,
+  selectedHome?: string,
+): string | null {
+  try {
+    if (typeof envOrHome === "string" && selectedHome !== undefined && envOrHome !== selectedHome) return null;
+    const account = userInfo();
+    const uid = process.getuid?.();
+    if (uid === undefined || uid < 0 || uid !== account.uid) return null;
+    const parent = realpathSync(account.homedir);
+    const requested = typeof envOrHome === "string" ? envOrHome : selectedHome;
+    const desktop = join(parent, ".codex");
+    const cli = join(parent, ".codex-cli");
+    const home = requested === undefined || requested === desktop || requested === join(account.homedir, ".codex")
+      ? desktop
+      : requested === cli || requested === join(account.homedir, ".codex-cli") ? cli : null;
+    if (!home || !ownedDirectory(home, uid)) return null;
+    const runtime = join(home, CONTROL_DIRECTORY);
+    if (!ownedDirectory(runtime, uid)) return null;
+    const path = join(runtime, CONTROL_SOCKET);
+    const before = lstatSync(path);
+    if (!before.isSocket() || before.uid !== uid || realpathSync(path) !== path) return null;
+    const pid = socketOwner(path, uid);
+    if (pid === null || !processMatchesHome(pid, home, account.homedir)) return null;
+    // Detect replacement during inspection. This is a pathname check, not
+    // kernel peer authentication; never treat absent evidence as success.
+    const after = lstatSync(path);
+    if (!after.isSocket() || after.uid !== uid || before.dev !== after.dev || before.ino !== after.ino ||
+        !ownedDirectory(home, uid) || !ownedDirectory(runtime, uid) || realpathSync(path) !== path) return null;
+    return path;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -115,8 +230,12 @@ export function codexDaemonSocketPath(env: NodeJS.ProcessEnv = process.env): str
  * turn/start acknowledgement rejects instead, so journaled callers retain it.
  */
 export function deliverViaCodexDaemon(content: string, options: CodexDaemonOptions): Promise<boolean> {
-  const socketPath = options.socketPath === undefined ? codexDaemonSocketPath() : options.socketPath;
-  if (!socketPath) return Promise.resolve(false);
+  // A management default or caller-supplied socket path is not delivery authority.
+  if (!options.codexHome) return Promise.resolve(false);
+  const socketPath = codexDaemonSocketPath(options.codexHome);
+  if (!socketPath || (options.socketPath !== undefined && options.socketPath !== socketPath)) {
+    return Promise.resolve(false);
+  }
 
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws+unix://${socketPath}:/`);
