@@ -112,16 +112,27 @@ const alive=(pid:number|undefined|null)=>{try{if(pid){process.kill(pid,0);return
 type HomeLease={home:string;token:string;pid:number;child_pid:number|null};
 export interface CodexResumeScope {home:string;identity:string;cwd:string;}
 function queueScopeMatches(row:ResumeRow,scope:CodexResumeScope):boolean{
-  const r=JSON.parse(row.body) as CodexResume;
-  return canonicalCodexHome(row.home)===canonicalCodexHome(scope.home)&&canonicalCodexHome(r.home)===canonicalCodexHome(scope.home)
-    &&r.thread===row.thread&&r.identity===scope.identity&&canonicalCodexHome(r.cwd)===canonicalCodexHome(scope.cwd);
+  try{
+    const r=JSON.parse(row.body) as CodexResume;
+    return canonicalCodexHome(row.home)===canonicalCodexHome(scope.home)&&canonicalCodexHome(r.home)===canonicalCodexHome(scope.home)
+      &&r.thread===row.thread&&r.identity===scope.identity&&canonicalCodexHome(r.cwd)===canonicalCodexHome(scope.cwd);
+  }catch{return false;}
 }
 function checkedResume(r:CodexResume):CodexResume{
   const binding=validateCodexTwinHome(r.codexTwin,r.home);
   if(!binding.ok||!binding.home||!binding.twin)throw Error(binding.ok?'Unresolved Codex resume home':binding.detail);
   if(!r.identity?.trim()||!r.cwd?.trim())throw Error('Unresolved Codex resume identity or project');
-  const cwd=canonicalCodexHome(r.cwd);
+  const cwd=canonicalCodexHome(r.cwd),shape=execShape(r.args);
+  if(r.args.includes('--last')||(UUID_RE.test(r.thread)?shape.thread!==r.thread:!r.start||!r.thread.startsWith('queued:')||!!shape.thread))
+    throw Error('Unresolved or mismatched Codex resume thread');
   return {...r,home:binding.home,codexTwin:binding.twin,cwd,env:{...r.env,CODEX_HOME:binding.home,AGENT_BRIDGE_IDENTITY:r.identity,AGENT_BRIDGE_PROJECT:cwd}};
+}
+function verifiedRollout(thread:string,cwd:string,home:string):boolean{
+  try{
+    const rollout=UUID_RE.test(thread)?findRollout(thread,home):null;
+    const meta=rollout?JSON.parse(firstLine(rollout))?.payload:null;
+    return meta?.id===thread&&typeof meta.cwd==='string'&&canonicalCodexHome(meta.cwd)===cwd;
+  }catch{return false;}
 }
 function activeHomeLease(db:DatabaseSync,home:string):boolean{
   const lease=db.prepare('SELECT * FROM codex_home_runs WHERE home=?').get(home) as HomeLease|undefined;
@@ -340,9 +351,20 @@ export class CodexResumeQueue {
    * stopped makes it pending again at the back of its account's queue. */
   enqueue(r:CodexResume):string{
     r=checkedResume(r);
-    const id=r.laneKey
+    let id=r.laneKey
       ?createHash('sha256').update(JSON.stringify(['lane',r.laneKey,r.taskId??null,r.thread.startsWith('queued:')?'init':r.thread,r.home])).digest('hex')
       :createHash('sha256').update(JSON.stringify([r.identity,r.cwd,r.thread,r.home,r.due,r.args,r.start?.prompt??null])).digest('hex');
+    // Adopt an old deduplication key only after verifying its exact scope. Do not
+    // duplicate pending recovery created before identity/project joined the key.
+    if(!r.laneKey){
+      const candidates=this.db.prepare('SELECT * FROM codex_resumes WHERE thread=? AND due=? AND lane_key IS NULL').all(r.thread,r.due) as unknown as ResumeRow[];
+      const previous=candidates.find(row=>{
+        if(!queueScopeMatches(row,r))return false;
+        const saved=JSON.parse(row.body) as CodexResume;
+        return JSON.stringify(saved.args)===JSON.stringify(r.args)&&(saved.start?.prompt??null)===(r.start?.prompt??null);
+      });
+      if(previous)id=previous.id;
+    }
     this.db.prepare("INSERT INTO codex_resumes(id,thread,home,due,body,state,pid,log,created,lane_key) VALUES(?,?,?,?,?,'pending',NULL,NULL,?,?) ON CONFLICT(id) DO UPDATE SET thread=excluded.thread,due=excluded.due,body=excluded.body,state='pending',pid=NULL,log=NULL,created=excluded.created,lane_key=excluded.lane_key WHERE codex_resumes.state IN ('cancelled','failed','stopped')").run(id,r.thread,r.home,r.due,JSON.stringify(r),Date.now(),r.laneKey??null);return id;
   }
   /** Pending quota recovery owns no writer. It must not prevent a wake into the live app. */
@@ -380,18 +402,19 @@ export class CodexResumeQueue {
       if(row.state==='running'||row.state==='launching'){
         const log=queueLog(row.log);
         const thread=/"type"\s*:\s*"thread.started"[^\n]*?"thread_id"\s*:\s*"([0-9a-f-]{36})"/.exec(log)?.[1];
-        if(thread&&!r.thread.startsWith('queued:')&&thread!==r.thread){
-          this.db.prepare("UPDATE codex_resumes SET state='uncertain' WHERE id=? AND state IN ('launching','running')").run(row.id);
-          continue;
-        }
-        if(thread&&r.start){r.thread=thread;r.args=codexResumeArgs(r.args,thread);delete r.start;this.db.prepare('UPDATE codex_resumes SET thread=?,body=? WHERE id=?').run(thread,JSON.stringify(r),row.id);}
-        if(thread&&r.laneKey){const ls=new CodexLaneStore(this.statePath);try{ls.bindThread(r.laneKey,thread,now);}catch{/* lane retired */}finally{ls.close();}}
+        const threadMismatch=!!thread&&!r.thread.startsWith('queued:')&&thread!==r.thread;
+        if(thread&&!threadMismatch&&r.start){r.thread=thread;r.args=codexResumeArgs(r.args,thread);delete r.start;this.db.prepare('UPDATE codex_resumes SET thread=?,body=? WHERE id=?').run(thread,JSON.stringify(r),row.id);}
+        if(thread&&!threadMismatch&&r.laneKey){const ls=new CodexLaneStore(this.statePath);try{ls.bindThread(r.laneKey,thread,now);}catch{/* lane retired */}finally{ls.close();}}
         let receipt:{pid?:number;childPid?:number;boot?:number|null}|null=null,finished=false;
         try{receipt=JSON.parse(readFileSync(row.log+'.pid','utf8'));}catch{/* legacy launch or interrupted before receipt */}
         try{const exit=JSON.parse(readFileSync(row.log+'.exit','utf8'));finished=!exit?.signal;}catch{/* in progress */}
         const sameBoot=receipt&&(receipt.boot===null||Math.abs((receipt.boot??0)-(bootTime()??Number.POSITIVE_INFINITY))<5000);
         if(!finished&&(sameBoot&&(alive(receipt?.pid)||alive(receipt?.childPid))||!receipt&&alive(row.pid??undefined)))continue;
         if(row.state==='launching'&&!receipt&&Date.now()-row.due<60_000)continue;
+        if(threadMismatch){
+          this.db.prepare("UPDATE codex_resumes SET state='uncertain',pid=NULL WHERE id=? AND state IN ('launching','running')").run(row.id);
+          continue;
+        }
         if(/already has an active writer/i.test(log)){
           this.db.prepare("UPDATE codex_resumes SET state='pending',due=?,pid=NULL WHERE id=?").run(now+60_000,row.id);
           continue;
@@ -414,6 +437,10 @@ export class CodexResumeQueue {
         continue;
       }
       if(row.state!=='pending'||row.due>now||held(r.cwd,{home:r.home,identity:r.identity,cwd:r.cwd}))continue;
+      if(UUID_RE.test(r.thread)&&!verifiedRollout(r.thread,r.cwd,r.home)){
+        this.db.prepare("UPDATE codex_resumes SET state='uncertain' WHERE id=? AND state='pending'").run(row.id);
+        continue;
+      }
       // Reserve only the head of this account, even when a later entry is due sooner.
       const dir=join(dirname(this.statePath),'codex-resumes');mkdirSync(dir,{recursive:true,mode:0o700});
       const base=join(dir,row.id),logPath=base+'.'+randomUUID()+'.jsonl';
@@ -462,7 +489,8 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
   if(!home){process.stderr.write('oab codex run: unresolved Codex twin\n');return CODEX_PREFLIGHT_EXIT;}
   const statePath=o.statePath??process.env.OAB_GEMINI_STATE??join(homedir(),'AgentBridge/runtime/gemini-web.sqlite');
   const runLock=new CodexResumeQueue(statePath);
-  const token=runLock.acquireHomeRun(home);
+  let token:string|null;
+  try{token=runLock.acquireHomeRun(home);}catch(e){runLock.close();throw e;}
   if(!token){runLock.close();process.stderr.write(`oab codex run: ${who} already has an active writer\n`);return CODEX_PREFLIGHT_EXIT;}
   try{
     if(twin==='cli'){
@@ -473,11 +501,12 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
     // `oab codex run --oab-force -- exec …` keeps commander's `--` in front of the exec arguments.
     if(args[0]==='--')args.shift();
     const runtimeDir=dirname(statePath),identity=o.identity??process.env.AGENT_BRIDGE_IDENTITY??'global';
-    const reporter=codexRunReporter(cwd,identity,now());
+    if(!identity.trim()){process.stderr.write('oab codex run: unresolved identity\n');return CODEX_PREFLIGHT_EXIT;}
     let execArgs=args[0]==='exec'?[...args]:['exec',...args];
     if(!execArgs.some(a=>a.includes(`${MCP_SERVER_NAME}.tool_timeout_sec`)))execArgs.splice(1,0,'-c',`mcp_servers.${MCP_SERVER_NAME}.tool_timeout_sec=${CODEX_ASK_TIMEOUT_S}.0`);
     let shape=execShape(execArgs),runCwd=canonicalCodexHome(shape.cd?resolve(cwd,shape.cd):cwd);
-    if(execArgs.includes('--last')){process.stderr.write('oab codex run: resume --last is ambiguous; specify an exact thread ID\n');return CODEX_PREFLIGHT_EXIT;}
+    const reporter=codexRunReporter(runCwd,identity,now());
+    if(execArgs.includes('--last')||(execArgs.includes('resume')&&!shape.thread)){process.stderr.write('oab codex run: resume --last is ambiguous; specify an exact thread ID\n');return CODEX_PREFLIGHT_EXIT;}
     const laneKey=laneName?codexLaneKey(identity,runCwd,home,laneName):undefined;
     let existingLane:CodexLane|null=null;
     if(laneName&&laneKey){
@@ -502,14 +531,8 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
         catch(e){process.stderr.write(`oab codex run: ${e instanceof Error?e.message:String(e)}\n`);return CODEX_PREFLIGHT_EXIT;}
       }
     }
-    if(shape.thread){
-      let matches=false;
-      try{
-        const rollout=UUID_RE.test(shape.thread)?findRollout(shape.thread,home):null;
-        const meta=rollout?JSON.parse(firstLine(rollout))?.payload:null;
-        matches=meta?.id===shape.thread&&typeof meta.cwd==='string'&&canonicalCodexHome(meta.cwd)===runCwd;
-      }catch{/* unresolved */}
-      if(!matches){process.stderr.write(`oab codex run: thread ${shape.thread} has no verified rollout in ${home} for ${runCwd}\n`);return CODEX_PREFLIGHT_EXIT;}
+    if(shape.thread&&!verifiedRollout(shape.thread,runCwd,home)){
+      process.stderr.write(`oab codex run: thread ${shape.thread} has no verified rollout in ${home} for ${runCwd}\n`);return CODEX_PREFLIGHT_EXIT;
     }
     const start=now(),progressDir=o.progressDir??join(tmpdir(),'oab-codex-runs');
     const progressFile=o.progressFile??parsed.progressFile??existingLane?.progress_file??(laneKey
@@ -626,6 +649,7 @@ function passThrough(binary:string,args:string[],cwd:string,env:Record<string,st
   const child=spawn(binary,args,{cwd,env:{...process.env,...env},stdio:['inherit','pipe','pipe']});
   child.stdout.on('data',(c:Buffer)=>{process.stdout.write(c);keep(c);});
   child.stderr.on('data',(c:Buffer)=>{process.stderr.write(c);keep(c);});
-  if(child.pid)onSpawn(child.pid);
-  child.on('error',reject);child.on('close',code=>resolve({code:code??1,tail,thread}));
+  let leaseError:unknown;
+  try{if(child.pid)onSpawn(child.pid);}catch(e){leaseError=e;child.kill();}
+  child.on('error',reject);child.on('close',code=>leaseError?reject(leaseError):resolve({code:code??1,tail,thread}));
 });}
