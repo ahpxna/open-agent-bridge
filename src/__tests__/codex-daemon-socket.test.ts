@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
+import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon, isCodexExecCommand } from "../client/codex-daemon-socket.js";
 
 const daemonSocketTest = vi.hoisted(() => ({
   uid: 0,
@@ -43,8 +45,6 @@ vi.mock("node:fs", async (importOriginal) => {
     }) as typeof actual.readFileSync,
   };
 });
-import { WebSocketServer, type WebSocket } from "ws";
-import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon, isCodexExecCommand } from "../client/codex-daemon-socket.js";
 
 // A fake app-server daemon on a socket we own — never the user's real one.
 const T0 = Date.UTC(2026, 9, 15, 21, 0, 0);
@@ -145,6 +145,13 @@ describe("deliverViaCodexDaemon", () => {
     const ok = await deliverViaCodexDaemon("hello codex", { cwd: "/proj", codexHome });
     expect(ok).toBe(true);
     expect(daemon.turnStarts).toEqual([{ threadId: MINE, input: [{ type: "text", text: "hello codex" }] }]);
+  });
+
+  it("rejects a caller-supplied socket outside the selected home", async () => {
+    daemon = await fakeDaemon(dir, [{ id: MINE, cwd: "/proj", status: "idle" }]);
+    const ok = await deliverViaCodexDaemon("x", { cwd: "/proj", codexHome, socketPath: daemon.socketPath });
+    expect(ok).toBe(false);
+    expect(daemon.turnStarts).toHaveLength(0);
   });
 
   it("uses an explicit thread when several sessions share the project", async () => {
