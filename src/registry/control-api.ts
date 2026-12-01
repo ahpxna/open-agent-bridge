@@ -38,10 +38,11 @@ export interface ControlOptions {
 }
 const text = z.string().trim().min(1).max(4000);
 type ScopedRpcContext = {codexTwin: CodexTwin; codexHome: string};
+type CodexRpcContext = {codexTwin?: CodexTwin; codexHome?: string};
 type ContextThreadApi = {
-  read(id: string, context?: ScopedRpcContext): Promise<{id: string; cwd: string}>;
-  create(cwd: string, context?: ScopedRpcContext): Promise<string>;
-  name(id: string, title: string, context?: ScopedRpcContext): Promise<void>;
+  read(id: string, context?: CodexRpcContext): Promise<{id: string; cwd: string}>;
+  create(cwd: string, context?: CodexRpcContext): Promise<string>;
+  name(id: string, title: string, context?: CodexRpcContext): Promise<void>;
 };
 const jsonEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -127,15 +128,20 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       : 'No verified Codex registration owns this thread ID');
     return {codexTwin: matches[0]!.codexTwin!, codexHome: matches[0]!.codexHome!};
   }
+  function completeRpcContext(context?: CodexRpcContext): ScopedRpcContext | undefined {
+    if (!context || (!context.codexTwin && !context.codexHome)) return undefined;
+    if (!context.codexTwin || !context.codexHome) throw Error('Codex RPC requires both verified twin and home');
+    return {codexTwin: context.codexTwin, codexHome: context.codexHome};
+  }
   const threadApi = localThreads() as ContextThreadApi;
   const contextualThreadApi: ContextThreadApi = {
-    read: async (id, context) => threadApi.read(id, context ?? rpcContexts.getStore() ?? await verifiedThreadContext(id)),
+    read: async (id, context) => threadApi.read(id, completeRpcContext(context) ?? rpcContexts.getStore() ?? await verifiedThreadContext(id)),
     create: async (cwd, context) => {
-      const selected = context ?? rpcContexts.getStore();
+      const selected = completeRpcContext(context) ?? rpcContexts.getStore();
       if (!selected) throw Error('Codex thread creation requires an explicit verified twin/home context');
       return threadApi.create(cwd, selected);
     },
-    name: async (id, title, context) => threadApi.name(id, title, context ?? rpcContexts.getStore() ?? await verifiedThreadContext(id)),
+    name: async (id, title, context) => threadApi.name(id, title, completeRpcContext(context) ?? rpcContexts.getStore() ?? await verifiedThreadContext(id)),
   };
   router = options.router ?? new SessionRouter(statePath + '.routes.sqlite', contextualThreadApi);
   const twinSelection = z.object({role: bossRole.optional(), bossRole: bossRole.optional(), codexTwin: z.enum(['desktop', 'cli']).optional(), codexHome: z.never().optional()});
