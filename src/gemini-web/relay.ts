@@ -2,6 +2,8 @@ import { ChannelTransport } from '../client/channel-transport.js';
 import { RegistryClient } from '../client/registry-client.js';
 import type { AgentRegistration, ChannelMessage } from '../types/messages.js';
 import {appendFileSync, realpathSync, statSync} from 'node:fs';
+import {randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import {dirname, join, sep} from 'node:path';
 import {digest, NativeWorkflow, type AvailabilityNotice} from './native-workflow.js';
 import {codexAllowed, codexPolicyLoader, type CodexPolicy, type CodexPolicyLoader} from './codex-policy.js';
@@ -9,7 +11,7 @@ import {hasActiveMeetingWaiter} from './gemini-file-watch.js';
 import {GeminiWebWake} from './gemini-web-wake.js';
 import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
 import {archiveDone} from './meeting-file.js';
-import {CompanyBell} from './company-bell.js';
+import {CompanyBell, type BellEvent} from './company-bell.js';
 import {CompanyRouter} from './company-router.js';
 import {bossTags, companyBoss, normalizeBossId, readCompany} from './company-roster.js';
 import {normalizeBossRole, type BossRole} from './boss-roles.js';
@@ -56,6 +58,35 @@ export function trackerTargets(clients:LiveClient[],identity:string,policy:Codex
   return liveClients(clients,identity).filter(a=>!!policy.trackerProject&&a.projectPath===policy.trackerProject&&(a.sessionContext?.provider==='codex'||(!a.sessionContext&&/codex/i.test(a.clientInfo?.clientName??'')))).filter(oncePerSession());
 }
 const sameProject=(a:string,b:string)=>{const x=projectRoot(a),y=projectRoot(b);return x===y||x.startsWith(y+sep)||y.startsWith(x+sep);};
+
+/** Claim the fixed tracker destination in the same durable bell row. The shared
+ * boss resolver intentionally excludes this service ID, so it cannot use pin(). */
+function beginTrackerDelivery(runtime: string, event: BellEvent): BellEvent | undefined {
+  const db = new DatabaseSync(join(runtime, 'company-bell.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    try {
+      const row = db.prepare('SELECT body FROM events WHERE id=?').get(event.event);
+      if (!row) {db.exec('ROLLBACK'); return undefined;}
+      const body = String(row.body), current = JSON.parse(body) as BellEvent;
+      if (current.identity !== event.identity || current.role !== 'tracker' ||
+          (current.delivery !== undefined && current.delivery !== 'queued')) {
+        db.exec('ROLLBACK');
+        return undefined;
+      }
+      const attempt: BellEvent = {...current, delivery: 'uncertain', attempt: randomUUID()};
+      const changed = db.prepare('UPDATE events SET body=? WHERE id=? AND body=?')
+        .run(JSON.stringify(attempt), event.event, body).changes;
+      if (Number(changed) !== 1) {db.exec('ROLLBACK'); return undefined;}
+      db.exec('COMMIT');
+      return attempt;
+    } catch (error) {
+      try {db.exec('ROLLBACK');} catch {/* transaction already closed */}
+      throw error;
+    }
+  } finally {db.close();}
+}
+
 /** Who hears about a provider outage or recovery: the tracker, and the Claude chats of the
  * project that hit it (worktrees included). A Codex outage seen with no reporting project
  * goes to the Codex-allowed projects. Every other chat reads the live worker status on its
@@ -191,6 +222,7 @@ export class GeminiWebRelay {
     const candidates=[...new Set([...MeetingWatch.candidates(liveClients(this.meetingClients.list,o.identity)),...this.discoveredMeetings.list])];
     const runtime = dirname(statePath), roster = readCompany(runtime);
     const routed = (_file: string, line: string) => bossTags(line).some(role => role !== 'gemini' || !!companyBoss(roster, dirname(_file), role));
+    const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
     const bell = new CompanyBell(runtime);
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
@@ -230,9 +262,34 @@ export class GeminiWebRelay {
         } catch (error) {console.error('[company bell] pin ' + event.event + ': ' + String(error));}
       }
 
-      const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
       for (const event of active) {
         try {
+          if (event.role === 'tracker') {
+            const attempt = beginTrackerDelivery(runtime, event);
+            if (!attempt) continue;
+            try {
+              await this.deliver({
+                messageId: 'company-' + attempt.event,
+                conversationId: 'company-' + attempt.event,
+                fromAgentId: o.agentId,
+                fromAgentName: 'Agent Bridge (company)',
+                toAgentId: 'codex-progress-tracker',
+                identity: attempt.identity,
+                kind: 'chat',
+                createdAt: attempt.since,
+                requiresAck: false,
+                expectsResponse: false,
+                content: attempt.file
+                  ? 'gemini.md TASK ' + attempt.task + ' (' + attempt.file + '): ' + attempt.line
+                  : attempt.line,
+                meta: {meetingWatch: true, file: attempt.file, taskId: attempt.task, tracker: true},
+              });
+              bell.done(attempt);
+            } catch (error) {
+              console.error('[company bell] uncertain tracker delivery ' + attempt.event + ': ' + String(error));
+            }
+            continue;
+          }
           const role = normalizeBossRole(event.role);
           if (role === 'gemini') {
             if (resting.has(role) || !event.target || !event.file || !event.task) continue;
