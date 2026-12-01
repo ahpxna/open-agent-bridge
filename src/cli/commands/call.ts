@@ -2,7 +2,7 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import type {Command} from 'commander';
 import {registerGptCommand} from './gpt.js';
-import {waitChatGPT, type ChatGPTPoll} from '../../client/chatgpt-ask.js';
+import {pollChatGPT, type ChatGPTPoll} from '../../client/chatgpt-ask.js';
 import {appendLog} from '../../gemini-web/meeting-file.js';
 import {CALL_TARGETS, cliCaller, dispatchBatchCall, dispatchCall, type BatchCallItem} from '../../gemini-web/company-call.js';
 import {companyRuntime} from '../../gemini-web/company-roster.js';
@@ -44,13 +44,18 @@ export function registerCallCommand(program: Command): void {
         const deadline = Date.now() + Math.max(1, Number(opts.timeoutMin) || 50) * 60_000;
         const results = new Map<string, ChatGPTPoll>();
         while (results.size < m.items.length && Date.now() < deadline) {
-          for (const item of m.items) {
-            if (results.has(item.messageId)) continue;
-            const poll = await waitChatGPT(m.registryUrl, {conversationId: item.conversationId, messageId: item.messageId}, 2_000);
+          const remaining = m.items.filter(item => !results.has(item.messageId));
+          const polled = await Promise.all(
+            remaining.map(async item => ({
+              item,
+              poll: await pollChatGPT(m.registryUrl, {conversationId: item.conversationId, messageId: item.messageId}),
+            })),
+          );
+          for (const {item, poll} of polled) {
             if (poll.state !== 'pending') results.set(item.messageId, poll);
           }
           if (results.size < m.items.length && Date.now() < deadline) {
-            await new Promise(r => setTimeout(r, 5_000));
+            await new Promise(r => setTimeout(r, 2_000));
           }
         }
         const outDir = join(dirname(m.meetingFile), 'runtime', 'chatgpt-answers');

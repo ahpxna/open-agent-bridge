@@ -15,7 +15,7 @@ import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../ge
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
-import {COMPANY_DESK} from '../gemini-web/company-roster.js';
+import {COMPANY_DESK, readCompany} from '../gemini-web/company-roster.js';
 import {appendLog} from '../gemini-web/meeting-file.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
@@ -396,6 +396,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
         isDefaultChair: state.defaultChair.role === b.role,
       })),
       codexHomes,
+      roster: readCompany(runtime),
       state,
       chatgptOnline,
       projects,

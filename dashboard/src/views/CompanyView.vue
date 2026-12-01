@@ -146,6 +146,40 @@
       </div>
     </section>
 
+    <!-- TIER 2.5: DIRECT PRIVATE CHAT WITH ANY SPECIFIC BOSS OR STAFF -->
+    <section class="section panel">
+      <div class="section-head">
+        <h2>Chat Riêng Với 1 Sếp / Nhân Viên Cụ Thể</h2>
+        <span class="muted">Chọn trực tiếp đúng Sếp (Claude / Codex Desktop / Codex CLI / Gemini) hoặc Nhân viên (ChatGPT / Gemini Chat) theo Chat ID</span>
+      </div>
+      <div class="delegate-form">
+        <div class="form-row">
+          <label class="field">
+            <span>Chọn Agent đích (Sếp hoặc Nhân viên)</span>
+            <select v-model="directAgentId" class="input">
+              <option value="" disabled>-- Chọn 1 Sếp hoặc Nhân viên --</option>
+              <option v-for="a in chatableAgents" :key="a.id" :value="a.id">
+                {{ a.kind === 'boss' ? '[SẾP]' : '[NV]' }} {{ a.name }} · {{ a.projectName }} · {{ a.chatId }}
+              </option>
+            </select>
+          </label>
+        </div>
+        <div class="escalate-row">
+          <input
+            v-model="directPrompt"
+            class="input input--sm"
+            placeholder="Nhập tin nhắn gửi thẳng tới đúng Sếp / Nhân viên đã chọn…"
+            :disabled="chatSending || !selectedDirectAgent"
+            @keydown.enter.prevent="sendDirectChat"
+          />
+          <button class="btn btn--primary" :disabled="chatSending || !selectedDirectAgent || !directPrompt.trim()" @click="sendDirectChat">
+            {{ chatSending ? "Đang gửi…" : "Gửi riêng" }}
+          </button>
+        </div>
+        <div v-if="chatFeedback" class="muted">{{ chatFeedback }}</div>
+      </div>
+    </section>
+
     <!-- TIER 3: BLACK-BOX DELEGATION BOX -->
     <section class="section panel">
       <div class="section-head">
@@ -292,6 +326,8 @@ const escalateText = ref("");
 const chatSending = ref(false);
 const chatFeedback = ref("");
 const chairFeedback = ref("");
+const directAgentId = ref("");
+const directPrompt = ref("");
 
 const form = reactive({
   project: "/Users/phanan/AgentBridge",
@@ -306,6 +342,13 @@ const projectOptions = computed(() => {
   return list.length ? list : ["/Users/phanan/AgentBridge", "/Users/phanan/job-apply-os", "/Users/phanan/HackPrinceton"];
 });
 
+const chatableAgents = computed(() => {
+  const list = (data.value?.liveAgents ?? []) as Array<any>;
+  return list.filter(a => a.kind !== "owner" && a.chatId && a.chatId !== "—" && a.roleLabel !== "Unresolved");
+});
+
+const selectedDirectAgent = computed(() => chatableAgents.value.find(a => a.id === directAgentId.value));
+
 function shortPath(p: string) {
   return p.replace(/^\/Users\/[^/]+\//, "~/");
 }
@@ -316,12 +359,34 @@ function bestBossTarget(role: string): { id: string; codexTwin?: string; codexHo
   if (exact.length === 1) return { id: exact[0].sessionId, codexTwin: exact[0].codexTwin, codexHome: exact[0].codexHome, projectPath: exact[0].projectPath };
   const byProj = exact.filter(a => a.projectPath === form.project);
   if (byProj.length === 1) return { id: byProj[0].sessionId, codexTwin: byProj[0].codexTwin, codexHome: byProj[0].codexHome, projectPath: byProj[0].projectPath };
+  const rosterProj = data.value?.roster?.projects?.[form.project]?.[role];
+  if (rosterProj) return { id: rosterProj, projectPath: form.project };
+  const rosterDefault = data.value?.roster?.default?.[role];
+  if (rosterDefault) return { id: rosterDefault };
   const chair = data.value?.state?.projectChairs?.[form.project];
   if (chair && chair.role === role && chair.id) return { id: chair.id, projectPath: form.project };
   if (data.value?.state?.defaultChair?.role === role && data.value?.state?.defaultChair?.id) {
     return { id: data.value.state.defaultChair.id };
   }
   return undefined;
+}
+
+async function sendDirectChat() {
+  const a = selectedDirectAgent.value;
+  if (!a || !directPrompt.value.trim()) return;
+  await onOfficeChatAgent({
+    provider: a.provider,
+    bossRole: a.bossRole,
+    codexTwin: a.codexTwin,
+    codexHome: a.codexHome,
+    agentId: a.agentId,
+    sessionId: a.sessionId ?? a.chatId,
+    identity: a.identity ?? "global",
+    chatId: a.chatId,
+    projectPath: a.projectPath,
+    prompt: directPrompt.value.trim(),
+  });
+  if (!error.value) directPrompt.value = "";
 }
 
 function botCellClass(idx: number) {

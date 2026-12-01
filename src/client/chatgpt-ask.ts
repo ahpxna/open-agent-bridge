@@ -64,6 +64,6 @@ export async function waitChatGPT(registryUrl: string, ask: Pick<ChatGPTAsk, "co
   for (;;) {
     const r = await pollChatGPT(registryUrl, ask);
     if (r.state !== "pending" || Date.now() >= end) return r;
-    await new Promise(ok => setTimeout(ok, Math.min(3000, Math.max(0, end - Date.now()))));
+    await new Promise(ok => setTimeout(ok, Math.min(1000, Math.max(0, end - Date.now()))));
   }
 }

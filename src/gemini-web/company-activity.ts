@@ -4,6 +4,7 @@ import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import type {AgentRegistration} from '../types/messages.js';
 import type {BossRole, CompanyDebugEvent, CompanyState} from './company-router.js';
 import {bossDisplayName, bossRoleToCodexTwin, normalizeBossRole} from './boss-roles.js';
+import {readCompany} from './company-roster.js';
 import type {CodexTwin} from './codex-twins.js';
 import {classifyRegistrationBossRole} from './session-router.js';
 import {discoverMeetingFiles} from './meeting-watch.js';
@@ -205,6 +206,25 @@ export function collectLiveOfficeState(opts: {
     } catch { /* Ignore unreadable worker status. */ }
   }
 
+  // 2.5 Rostered Gemini bosses: Gemini Task chats run in the web client rather than
+  // registering as MCP registry clients, so surface their configured project chat IDs.
+  const roster = readCompany(opts.runtimeDir);
+  for (const [path, roles] of Object.entries(roster.projects)) {
+    const project = canonicalProject(path);
+    const geminiId = nonempty(roles.gemini) ? roles.gemini.trim() : undefined;
+    if (!project || !geminiId) continue;
+    const identity = explicitIdentity ?? 'global';
+    track({
+      id: officeId('verified', identity, project, 'gemini', undefined, geminiId),
+      name: bossDisplayName('gemini'), kind: 'boss', provider: 'gemini', bossRole: 'gemini',
+      identity, sessionId: geminiId,
+      roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
+      projectName: projectTag(project), projectPath: project, chatId: geminiId,
+      online: true, resting: resting.has('gemini'), busy: false,
+      currentTask: 'Gemini Task Boss tại ' + projectTag(project),
+    }, [geminiId]);
+  }
+
   // 3. Configuration placeholders: a chair assignment lacks a verified
   // namespace/home. Never promote it to live or merge it by role or chat ID alone.
   const chairs = new Map<string, CompanyState['defaultChair']>();
@@ -214,8 +234,9 @@ export function collectLiveOfficeState(opts: {
     if (!project || !role) continue;
     chairs.set(project, {...chair, role});
     const exactId = chair.id || '—';
-    const matching = explicitIdentity && nonempty(chair.id)
-      ? [...agents.values()].filter(a => aliases.has(a.id) && a.identity === explicitIdentity
+    const chairIdentity = explicitIdentity ?? (role === 'gemini' ? 'global' : undefined);
+    const matching = chairIdentity && nonempty(chair.id)
+      ? [...agents.values()].filter(a => aliases.has(a.id) && a.identity === chairIdentity
         && a.projectPath === project && a.bossRole === role && a.sessionId === chair.id
         && (a.provider !== 'codex' || (a.codexTwin === bossRoleToCodexTwin(role) && a.codexHome)))
       : [];
@@ -236,14 +257,17 @@ export function collectLiveOfficeState(opts: {
   for (const s of opts.state.staff) {
     const project = canonicalProject(s.project);
     if (!project || !nonempty(s.staffId)) continue;
+    const staffIdentity = explicitIdentity ?? 'global';
+    const staffSession = nonempty(s.thread) ? s.thread : s.staffId;
     track({
-      id: officeId('configured-staff', explicitIdentity, project, s.provider, undefined, s.staffId),
-      name: s.staffId, kind: 'staff', provider: s.provider, identity: explicitIdentity,
+      id: officeId('configured-staff', staffIdentity, project, s.provider, undefined, s.staffId),
+      name: s.staffId, kind: 'staff', provider: s.provider, identity: staffIdentity,
+      sessionId: staffSession,
       roleLabel: s.provider === 'chatgpt' ? 'ChatGPT Staff' : 'Gemini Staff',
       projectName: projectTag(project), projectPath: project,
       chatId: s.chatUrl || s.thread || s.staffId, online: false, resting: false, busy: false,
       currentTask: s.lastTask || 'Configured staff (offline)',
-    });
+    }, [staffSession, s.staffId]);
   }
 
   // Resolve exact IDs before names. A legacy exact session/agent ID may establish
