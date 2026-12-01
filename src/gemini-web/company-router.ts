@@ -1,3 +1,4 @@
+import {timingSafeEqual} from 'node:crypto';
 import {appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync} from 'node:fs';
 import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {CompanyInstincts, type InstinctHint} from './company-instincts.js';
@@ -29,6 +30,7 @@ export interface StaffSlot {
 export interface CompanyState {
   version: 1;
   poolSize: number;
+  chairSecret?: string;
   defaultChair: ChairAssignment;
   projectChairs: Record<string, ChairAssignment>;
   resting: BossRole[];
@@ -37,7 +39,7 @@ export interface CompanyState {
 
 export interface CompanyDebugEvent {
   ts: string;
-  action: 'chair_set' | 'chair_rest' | 'delegate' | 'escalate';
+  action: 'chair_set' | 'chair_claim' | 'chair_rest' | 'delegate' | 'escalate';
   project?: string;
   detail: string;
 }
@@ -313,6 +315,7 @@ export class CompanyRouter {
     return {
       version: 1,
       poolSize: parsed.poolSize ?? 100,
+      ...(typeof parsed.chairSecret === 'string' && parsed.chairSecret.trim() ? {chairSecret: parsed.chairSecret.trim()} : {}),
       defaultChair: requireChairAssignment(parsed.defaultChair ?? DEFAULT_STATE.defaultChair, 'default'),
       projectChairs,
       resting: Array.isArray(parsed.resting)
@@ -394,6 +397,40 @@ export class CompanyRouter {
     this.writeState(state);
     this.logDebug('chair_rest', `${role} → ${resting ? 'resting' : 'active'}`);
     return state;
+  }
+
+  /** Verify the owner's secret code (default 0112), hand over Chair to the caller, and optionally rest the old chair role. */
+  claimChair(opts: {
+    secret: string;
+    role: BossRoleAlias;
+    id: string;
+    project?: string;
+    restPrevious?: boolean;
+  }): {state: CompanyState; previousChair: ChairAssignment; newChair: ChairAssignment} {
+    const provided = (opts.secret ?? '').trim();
+    const current = this.readState();
+    const expected = (current.chairSecret ?? process.env.OAB_CHAIR_SECRET ?? '0112').trim();
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (!provided || a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw Error('Mã bí mật Chair không đúng');
+    }
+    const scope = opts.project && opts.project !== 'all' ? opts.project : undefined;
+    const previousChair = scope && Object.prototype.hasOwnProperty.call(current.projectChairs, scope)
+      ? current.projectChairs[scope]!
+      : current.defaultChair;
+    const role = requireBossRole(opts.role);
+    const id = normalizeChairId(role, opts.id);
+    const newChair: ChairAssignment = {role, id};
+    requireChairTarget(newChair, scope);
+    const nextState = this.setChair(role, id, opts.project);
+    if (opts.restPrevious !== false && previousChair.role !== role) {
+      const rested = this.setResting(previousChair.role, true);
+      this.logDebug('chair_claim', `${previousChair.role} (${previousChair.id}) → ${role} (${id}); old chair rested`, opts.project ?? 'all');
+      return {state: rested, previousChair, newChair};
+    }
+    this.logDebug('chair_claim', `${previousChair.role} (${previousChair.id}) → ${role} (${id})`, opts.project ?? 'all');
+    return {state: nextState, previousChair, newChair};
   }
 
   /** Preview or commit a black-box delegation decision (auto chat-ID match + auto tools). */

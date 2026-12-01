@@ -10,6 +10,9 @@ import {SessionRouter} from '../gemini-web/session-router.js';
 import {takeOver, giveBack} from '../gemini-web/takeover.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
 import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, enrichPromptWithAutoTool, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
+import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.js';
+import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
+import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {COMPANY_DESK} from '../gemini-web/company-roster.js';
@@ -17,7 +20,7 @@ import {appendLog} from '../gemini-web/meeting-file.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
-import {latestCodexRateReading, codexLiveRateLimits} from '../gemini-web/codex-quota.js';
+import {latestCodexRateReading, codexLiveRateLimits, cachedCodexLiveRateLimits} from '../gemini-web/codex-quota.js';
 import {readAgyUsageCache, fetchAgyUsage, findAgyBinary} from '../gemini-web/antigravity-run.js';
 import {RegistryClient} from '../client/registry-client.js';
 import {ChannelTransport} from '../client/channel-transport.js';
@@ -96,11 +99,28 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   }
   function confirm(req: Request) { if (req.body.confirm !== true) throw Error('Cần xác nhận thao tác'); }
 
-  get('/workers', async () => ({routes: native.routes(), status: buildWorkerStatus(native.availabilityStatus()),
-    clients: (await clients()).filter(a => a.sessionContext && ['claude','codex'].includes(a.sessionContext.provider)).map(a => ({agentId:a.agentId, name:a.name, projectPath:a.projectPath})),
-    outages: native.userAvailability().map(({key, body}) => ({key, ...body, login: undefined})),
-    holds: jobs.holds(), codexAccounts: savedCodexAccounts(join(home, '.codex')).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt})),
-    codexReading: latestCodexRateReading(0, join(home, '.codex')), antigravity: readAgyUsageCache(join(runtime, 'antigravity-usage.json'))}));
+  const safeCodexHomes = () => {
+    try { return configuredCodexHomes(); }
+    catch { return {desktop: join(home, '.codex'), cli: join(home, '.codex-cli')}; }
+  };
+  get('/workers', async () => {
+    const homes = safeCodexHomes();
+    return {
+      routes: native.routes(),
+      status: buildWorkerStatus(native.availabilityStatus()),
+      clients: (await clients()).filter(a => a.sessionContext && ['claude','codex'].includes(a.sessionContext.provider)).map(a => {
+        const cls = classifyRegistrationBossRole(a);
+        return {agentId: a.agentId, name: a.name, projectPath: a.projectPath, ...(cls.ok ? {bossRole: cls.role, codexTwin: cls.twin, codexHome: cls.home} : {})};
+      }),
+      outages: native.userAvailability().map(({key, body}) => ({key, ...body, login: undefined})),
+      holds: jobs.holds(),
+      codexAccounts: savedCodexAccounts(homes.desktop).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt})),
+      codexReading: cachedCodexLiveRateLimits(homes.desktop) ?? latestCodexRateReading(0, homes.desktop),
+      codexCliAccounts: savedCodexAccounts(homes.cli).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt})),
+      codexCliReading: cachedCodexLiveRateLimits(homes.cli) ?? latestCodexRateReading(0, homes.cli),
+      antigravity: readAgyUsageCache(join(runtime, 'antigravity-usage.json')),
+    };
+  });
   write('/workers/availability', async req => {
     const input = z.object({project: text, provider, action: z.enum(['report', 'clear']), agentId: text.optional(), reason: z.enum(['quota', 'tools', 'login', 'permission']).optional(), evidence: text.max(2000), expiresAt: z.number().int().optional()}).parse(req.body);
     const path = project(input.project);
@@ -123,9 +143,15 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   });
   write('/workers/quota', () => journal.run('quota', 'workers', readAgyUsageCache(join(runtime, 'antigravity-usage.json')), false, async () => {
     if (options.quota) return options.quota();
-    const binary = process.env.OAB_CODEX_BINARY ?? 'codex', agy = findAgyBinary();
-    const [codex, accounts, antigravity] = await Promise.all([codexLiveRateLimits(binary), codexAccountQuotas(binary, join(home, '.codex')), agy ? fetchAgyUsage(agy, runtime) : null]);
-    return {codex, accounts, antigravity};
+    const binary = process.env.OAB_CODEX_BINARY ?? 'codex', agy = findAgyBinary(), homes = safeCodexHomes();
+    const [codex, codexCli, accounts, cliAccounts, antigravity] = await Promise.all([
+      codexLiveRateLimits(binary, 20_000, {home: homes.desktop}),
+      codexLiveRateLimits(binary, 20_000, {home: homes.cli}),
+      codexAccountQuotas(binary, homes.desktop),
+      codexAccountQuotas(binary, homes.cli),
+      agy ? fetchAgyUsage(agy, runtime) : null,
+    ]);
+    return {codex, codexCli, accounts, cliAccounts, antigravity};
   }, () => readAgyUsageCache(join(runtime, 'antigravity-usage.json'))));
   get('/jobs', req => ({plans: native.userPlans().filter(p => !req.query.project || p.route.project === req.query.project).map(planView),
     jobs: jobs.list().map(j => jobView(j.id)).filter(j => !req.query.project || j.project === req.query.project)}));
@@ -279,10 +305,74 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     }
     throw Error('Thao tác bên ngoài đã gửi không thể thu hồi');
   }
+  const bossRoleSchema = z.enum(['claude', 'codex', 'codex-desktop', 'codex-cli', 'gemini']);
+  const codexTwinSchema = z.enum(['desktop', 'cli']);
+  const matchVerifiedClient = (
+    all: AgentRegistration[],
+    selector: {
+      bossRole?: BossRole;
+      codexTwin?: CodexTwin;
+      codexHome?: string;
+      agentId?: string;
+      sessionId?: string;
+      identity?: string;
+      projectPath?: string;
+    },
+  ): {target?: AgentRegistration; error?: string} => {
+    const expectedRole = selector.bossRole;
+    const expectedTwin = selector.codexTwin ?? (expectedRole ? bossRoleToCodexTwin(expectedRole) : undefined);
+    let expectedHome: string | undefined;
+    if (expectedTwin || selector.codexHome !== undefined) {
+      const checked = validateCodexTwinHome(expectedTwin, selector.codexHome);
+      if (!checked.ok) return {error: checked.detail};
+      expectedHome = checked.home;
+    }
+    const wantProject = selector.projectPath ? resolve(selector.projectPath) : undefined;
+    const candidates = all.filter(a => {
+      if (selector.agentId && a.agentId !== selector.agentId) return false;
+      if (selector.identity && (a.identity ?? 'global') !== selector.identity) return false;
+      if (wantProject && resolve(a.projectPath) !== wantProject) return false;
+      const cls = classifyRegistrationBossRole(a);
+      if (!cls.ok) return false;
+      if (expectedRole && cls.role !== expectedRole) return false;
+      if (expectedTwin && cls.twin !== expectedTwin) return false;
+      if (expectedHome && cls.home !== expectedHome) return false;
+      if (selector.sessionId && cls.sessionId !== selector.sessionId) return false;
+      return true;
+    });
+    if (candidates.length === 1) return {target: candidates[0]};
+    if (candidates.length > 1) {
+      const onlineOnly = candidates.filter(c => !('offline' in c && c.offline));
+      if (onlineOnly.length === 1) return {target: onlineOnly[0]};
+      return {error: `Mục tiêu không duy nhất (${candidates.length} phiên khớp); cần chọn chính xác Chat ID.`};
+    }
+    return {error: `Không tìm thấy phiên ${expectedRole ?? 'agent'} khớp điều kiện đã chọn.`};
+  };
+
   get('/company', async () => {
     const state = company.readState();
     const allClients = await clients();
-    const onlineProviders = new Set<string>(allClients.filter(c => !('offline' in c && c.offline)).map(c => c.sessionContext?.provider ?? (c.agentId.startsWith('client-chatgpt-') ? 'chatgpt' : '')));
+    const onlineRoles = new Set<string>();
+    let chatgptOnline = false;
+    for (const c of allClients) {
+      if ('offline' in c && c.offline) continue;
+      if (c.agentId.startsWith('client-chatgpt-')) chatgptOnline = true;
+      const cls = classifyRegistrationBossRole(c);
+      if (cls.ok) onlineRoles.add(cls.role);
+    }
+    const homes = safeCodexHomes();
+    const codexHomes = {
+      desktop: {
+        home: homes.desktop,
+        accounts: savedCodexAccounts(homes.desktop).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt})),
+        reading: cachedCodexLiveRateLimits(homes.desktop) ?? latestCodexRateReading(0, homes.desktop),
+      },
+      cli: {
+        home: homes.cli,
+        accounts: savedCodexAccounts(homes.cli).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt})),
+        reading: cachedCodexLiveRateLimits(homes.cli) ?? latestCodexRateReading(0, homes.cli),
+      },
+    };
     const projects = [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])];
     const debug = company.recentDebug(20);
     const {liveAgents, liveActivity, activeProjects} = collectLiveOfficeState({
@@ -291,17 +381,23 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       state,
       clients: allClients,
       debugEvents: debug,
+      identity: 'global',
     });
     return {
       owner: {name: 'Chủ tịch (User)', title: 'Chủ công ty · Người ra quyết định tối cao'},
       bosses: BOSS_PROFILES.map(b => ({
         ...b,
-        online: b.role === 'gemini' ? true : onlineProviders.has(b.role),
+        codexTwin: bossRoleToCodexTwin(b.role),
+        codexHome: b.role === 'codex' ? homes.desktop : b.role === 'codex-cli' ? homes.cli : undefined,
+        quotaReading: b.role === 'codex' ? codexHomes.desktop.reading : b.role === 'codex-cli' ? codexHomes.cli.reading : undefined,
+        accountsCount: b.role === 'codex' ? codexHomes.desktop.accounts.length : b.role === 'codex-cli' ? codexHomes.cli.accounts.length : undefined,
+        online: b.role === 'gemini' ? true : onlineRoles.has(b.role),
         resting: state.resting.includes(b.role),
         isDefaultChair: state.defaultChair.role === b.role,
       })),
+      codexHomes,
       state,
-      chatgptOnline: onlineProviders.has('chatgpt'),
+      chatgptOnline,
       projects,
       activeProjects,
       debug,
@@ -313,13 +409,80 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   write('/company/chair', req => {
     const input = z.object({
       action: z.enum(['set', 'rest', 'unrest']),
-      role: z.enum(['claude', 'codex', 'gemini']),
+      role: bossRoleSchema,
+      bossRole: bossRoleSchema.optional(),
+      codexTwin: codexTwinSchema.optional(),
+      codexHome: z.string().max(1024).optional(),
+      agentId: z.string().max(256).optional(),
+      sessionId: z.string().max(128).optional(),
+      identity: z.string().max(128).optional(),
       id: z.string().max(128).optional(),
       project: z.string().max(512).optional(),
+      projectPath: z.string().max(1024).optional(),
     }).parse(req.body);
-    const role = input.role as BossRole;
-    if (input.action === 'set') return {ok: true, state: company.setChair(role, (input.id ?? '').trim(), input.project)};
+    const role = normalizeBossRole(input.bossRole ?? input.role)!;
+    if (input.bossRole && normalizeBossRole(input.bossRole) !== normalizeBossRole(input.role)) {
+      throw Error('role và bossRole không khớp');
+    }
+    const expectedTwin = bossRoleToCodexTwin(role);
+    if (expectedTwin && (input.codexTwin !== undefined || input.codexHome !== undefined)) {
+      if (input.codexTwin && input.codexTwin !== expectedTwin) {
+        throw Error(`codexTwin (${input.codexTwin}) không khớp vai trò ${role}`);
+      }
+      const checked = validateCodexTwinHome(expectedTwin, input.codexHome);
+      if (!checked.ok) throw Error(checked.detail);
+    }
+    if (input.action === 'set') {
+      const targetId = (input.sessionId ?? input.id ?? '').trim();
+      const targetProject = (input.project ?? input.projectPath)?.trim();
+      return {ok: true, state: company.setChair(role, targetId, targetProject)};
+    }
     return {ok: true, state: company.setResting(role, input.action === 'rest')};
+  });
+  write('/company/claim-chair', async req => {
+    const input = z.object({
+      secret: text.max(128),
+      role: bossRoleSchema,
+      id: z.string().max(128).optional(),
+      sessionId: z.string().max(128).optional(),
+      project: z.string().max(512).optional(),
+      projectPath: z.string().max(1024).optional(),
+      restPrevious: z.boolean().optional(),
+    }).parse(req.body);
+    const role = normalizeBossRole(input.role)!;
+    const targetId = (input.sessionId ?? input.id ?? '').trim();
+    const targetProject = (input.project ?? input.projectPath)?.trim();
+    const claimed = company.claimChair({
+      secret: input.secret,
+      role,
+      id: targetId,
+      project: targetProject,
+      restPrevious: input.restPrevious,
+    });
+    let handoverSent = false;
+    if (claimed.previousChair.id !== claimed.newChair.id || claimed.previousChair.role !== claimed.newChair.role) {
+      const all = await clients();
+      const oldTarget = all.find(a =>
+        !('offline' in a && a.offline) &&
+        a.sessionContext?.sessionId?.toLowerCase() === claimed.previousChair.id.toLowerCase(),
+      );
+      if (oldTarget) {
+        await post({
+          messageId: randomUUID(),
+          conversationId: `chair-handover-${claimed.previousChair.id}`,
+          fromAgentId: 'user-ui',
+          fromAgentName: 'Chủ tịch (Chair Handover)',
+          toAgentId: oldTarget.agentId,
+          identity: oldTarget.identity ?? 'global',
+          kind: 'chat',
+          content: `[CHAIR HANDOVER] Quyền Chair${targetProject && targetProject !== 'all' ? ` (${targetProject})` : ''} đã bàn giao sang ${claimed.newChair.role} (${claimed.newChair.id}) bằng mã xác thực của Chủ tịch. Hãy chốt ngắn trạng thái hiện tại nếu cần rồi nghỉ.`,
+          createdAt: Date.now(),
+          requiresAck: false,
+          expectsResponse: false,
+        }).then(() => { handoverSent = true; }).catch(() => { /* best effort */ });
+      }
+    }
+    return {ok: true, ...claimed, handoverSent};
   });
   write('/company/delegate', async req => {
     const input = z.object({
@@ -355,23 +518,52 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     return {ok: !dispatchError, match, dispatch, dispatchError};
   });
   write('/company/escalate', async req => {
-    const input = z.object({from: z.enum(['gemini', 'claude', 'codex']), to: z.enum(['codex', 'claude']), project: text, task: text}).parse(req.body);
-    const target = (await clients()).find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.to && a.projectPath === input.project)
-      ?? (await clients()).find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.to);
-    company.logDebug('escalate', `${input.from} → ${input.to}: ${input.task.slice(0, 120)}`, input.project);
-    if (!target) return {ok: false, error: `Không tìm thấy chat ${input.to} đang online để nhận escalate.`};
+    const input = z.object({
+      from: bossRoleSchema,
+      to: z.enum(['codex', 'codex-desktop', 'codex-cli', 'claude']),
+      project: text,
+      task: text,
+      agentId: z.string().max(256).optional(),
+      sessionId: z.string().max(128).optional(),
+      identity: z.string().max(128).optional(),
+      codexTwin: codexTwinSchema.optional(),
+      codexHome: z.string().max(1024).optional(),
+    }).parse(req.body);
+    const fromRole = normalizeBossRole(input.from)!;
+    const toRole = normalizeBossRole(input.to)!;
+    const onlineClients = (await clients()).filter(a => !('offline' in a && a.offline));
+    const resolvedTarget = matchVerifiedClient(onlineClients, {
+      bossRole: toRole,
+      codexTwin: input.codexTwin,
+      codexHome: input.codexHome,
+      agentId: input.agentId,
+      sessionId: input.sessionId,
+      identity: input.identity,
+      projectPath: input.project,
+    });
+    company.logDebug('escalate', `${fromRole} → ${toRole}: ${input.task.slice(0, 120)}`, input.project);
+    if (!resolvedTarget.target) {
+      return {ok: false, error: resolvedTarget.error ?? `Không tìm thấy chat ${toRole} đang online trong ${input.project} để nhận escalate.`};
+    }
+    const target = resolvedTarget.target;
+    const cls = classifyRegistrationBossRole(target);
     const message: ChannelMessage = {
       messageId: randomUUID(),
-      conversationId: `escalate-${input.from}-${input.to}`,
-      fromAgentId: `company-${input.from}`,
-      fromAgentName: `Company (${input.from})`,
+      conversationId: `escalate-${fromRole}-${toRole}`,
+      fromAgentId: `company-${fromRole}`,
+      fromAgentName: `Company (${fromRole})`,
       toAgentId: target.agentId,
       identity: target.identity ?? 'global',
       kind: 'chat',
-      content: `[ESCALATE ${input.from} → ${input.to}] (${input.project}) ${input.task}`,
+      content: `[ESCALATE ${fromRole} → ${toRole}] (${input.project}) ${input.task}`,
       createdAt: Date.now(),
       requiresAck: true,
       expectsResponse: false,
+      meta: cls.ok ? {
+        bossRole: cls.role,
+        ...(cls.twin ? {codexTwin: cls.twin} : {}),
+        ...(cls.home ? {codexHome: cls.home} : {}),
+      } : undefined,
     };
     await post(message);
     return {ok: true, toAgentId: target.agentId, messageId: message.messageId};
@@ -384,19 +576,36 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   });
   write('/company/chat-agent', async req => {
     const input = z.object({
-      provider: z.enum(['claude', 'codex', 'gemini', 'chatgpt', 'gemini-chat']),
+      provider: z.enum(['claude', 'codex', 'codex-desktop', 'codex-cli', 'gemini', 'chatgpt', 'gemini-chat']),
+      bossRole: bossRoleSchema.optional(),
+      codexTwin: codexTwinSchema.optional(),
+      codexHome: z.string().max(1024).optional(),
+      agentId: z.string().max(256).optional(),
+      sessionId: z.string().max(128).optional(),
+      identity: z.string().max(128).optional(),
       chatId: z.string().max(256).optional(),
       projectPath: z.string().max(1024).optional(),
       prompt: text,
     }).parse(req.body ?? {});
     const projDir = input.projectPath?.trim() ? resolve(input.projectPath.trim()) : join(home, 'AgentBridge');
-    if (input.provider === 'claude' || input.provider === 'codex') {
+    const normalizedRole = normalizeBossRole(input.bossRole ?? input.provider);
+    if (normalizedRole === 'claude' || normalizedRole === 'codex' || normalizedRole === 'codex-cli') {
       const all = await clients();
-      const cid = (input.chatId ?? '').trim();
-      const target = all.find(a => a.sessionContext?.sessionId === cid || a.agentId === cid)
-        ?? all.find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.provider && a.projectPath === projDir)
-        ?? all.find(a => !('offline' in a && a.offline) && a.sessionContext?.provider === input.provider);
-      if (!target) return {ok: false, error: `Không tìm thấy phiên ${input.provider} (${cid || projDir}) trong registry.`};
+      const cid = (input.sessionId ?? input.chatId ?? '').trim();
+      const resolvedTarget = matchVerifiedClient(all, {
+        bossRole: normalizedRole,
+        codexTwin: input.codexTwin,
+        codexHome: input.codexHome,
+        agentId: input.agentId,
+        sessionId: cid && !cid.startsWith('client-') ? cid : undefined,
+        identity: input.identity,
+        projectPath: input.projectPath?.trim() ? projDir : undefined,
+      });
+      if (!resolvedTarget.target) {
+        return {ok: false, error: resolvedTarget.error ?? `Không tìm thấy phiên ${normalizedRole} (${cid || projDir}) trong registry.`};
+      }
+      const target = resolvedTarget.target;
+      const cls = classifyRegistrationBossRole(target);
       const message: ChannelMessage = {
         messageId: randomUUID(),
         conversationId: `owner-chat-${target.agentId}`,
@@ -409,9 +618,14 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
         createdAt: Date.now(),
         requiresAck: true,
         expectsResponse: false,
+        meta: cls.ok ? {
+          bossRole: cls.role,
+          ...(cls.twin ? {codexTwin: cls.twin} : {}),
+          ...(cls.home ? {codexHome: cls.home} : {}),
+        } : undefined,
       };
       await post(message);
-      return {ok: true, detail: `Đã gửi trực tiếp tới ${input.provider.toUpperCase()} (${cid || target.agentId}).`};
+      return {ok: true, detail: `Đã gửi trực tiếp tới ${normalizedRole.toUpperCase()} (${cid || target.agentId}).`};
     }
     if (input.provider === 'gemini') {
       const mFile = join(projDir, 'gemini.md');

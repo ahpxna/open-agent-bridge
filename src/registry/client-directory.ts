@@ -25,12 +25,11 @@ function canonicalProjectKey(entry: { projectPath?: unknown; originPath?: unknow
     catch { return resolved; }
   };
   const project = canonicalPath(entry.projectPath);
+  if (typeof entry.originPath !== "string" || !entry.originPath.trim()) return project;
   const verifiedOrigin = worktreeOrigin(project);
   if (!verifiedOrigin) return project;
   const origin = canonicalPath(verifiedOrigin);
-  if (typeof entry.originPath === "string" && entry.originPath.trim() &&
-    canonicalPath(entry.originPath) !== origin) return project;
-  return origin;
+  return canonicalPath(entry.originPath) === origin ? origin : project;
 }
 
 export interface ClientDirectoryOptions extends ChatDiscoveryOptions {
@@ -147,9 +146,9 @@ export class ClientDirectory {
     return `${ctx.provider}:${ctx.sessionId}`;
   }
 
-  /** Remember a registered chat. A chat that comes back under another id (its folder changed)
-   *  replaces only its own older row (same identity + provider + sessionId + twin + home),
-   *  retaining any old binding that is still referenced by an undelivered message. */
+  /** Remember a registered chat. A chat that comes back under another id replaces only its
+   *  older row with the same identity, provider, session, Codex twin/home and canonical project,
+   *  retaining any old binding still referenced by an undelivered message. */
   record(entry: RegistryEntry, at = Date.now()): void {
     if (!ClientDirectory.isChat(entry)) return;
     const sessionKey = ClientDirectory.scopedSessionKey(entry.sessionContext);
@@ -539,9 +538,29 @@ export class ClientDirectory {
     }
   }
 
-  /** Forget chats not seen since `before`, and clients with no session (nothing can wake or
-   *  resume them, e.g. one per `codex exec` run) not seen since `sessionlessBefore`.
-   *  Returns how many were removed. */
+  /** Drop queue rows for conversations the channel store has independently determined are
+   *  terminal and old enough to expire. A queue row is removed only while its channel message
+   *  still exists as evidence; missing messages remain held rather than guessed expired. */
+  pruneOfflineMessagesForConversations(conversationIds: readonly string[]): number {
+    if (conversationIds.length === 0) return 0;
+    const remove = this.db.prepare(`
+      DELETE FROM offline_messages
+      WHERE conversation_id = ?
+        AND EXISTS (
+          SELECT 1 FROM channel_messages
+          WHERE message_id = offline_messages.message_id
+            AND conversation_id = offline_messages.conversation_id
+        )
+    `);
+    let removed = 0;
+    for (const conversationId of conversationIds) {
+      removed += Number(remove.run(conversationId).changes);
+    }
+    return removed;
+  }
+
+  /** Forget old chats after first retiring queue rows whose channel messages have expired.
+   *  A still-undelivered message keeps its exact target registration available for reconnect. */
   prune(before: number, sessionlessBefore = before): number {
     // Retire queued references only when their channel message is known to have expired:
     // either its explicit expiry passed or its entire conversation reached retention age.
@@ -556,7 +575,8 @@ export class ClientDirectory {
            FROM channel_messages activity
            WHERE activity.conversation_id = om.conversation_id) AS last_activity
         FROM offline_messages om
-        JOIN channel_messages cm ON cm.message_id = om.message_id
+        JOIN channel_messages cm
+          ON cm.message_id = om.message_id AND cm.conversation_id = om.conversation_id
       `).all() as Array<{ message_id: string; payload_json: string; last_activity: number | null }>;
       const removeQueueRow = this.db.prepare("DELETE FROM offline_messages WHERE message_id = ?");
       const now = Date.now();

@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
@@ -69,15 +69,15 @@ describe('CompanyRouter black-box routing', () => {
     };
     process.env.HOME = dir;
 
-    const desktopHome = join(dir, '.codex');
-    const cliHome = join(dir, '.codex-cli');
-    const projectDesktop = join(dir, 'projects', 'desktop');
-    const projectCli = join(dir, 'projects', 'cli');
-    const projectClaude = join(dir, 'projects', 'claude');
-    const projectDefault = join(dir, 'projects', 'default');
-    for (const path of [desktopHome, cliHome, projectDesktop, projectCli, projectClaude, projectDefault]) {
+    for (const path of [join(dir, '.codex'), join(dir, '.codex-cli'), join(dir, 'projects', 'desktop'), join(dir, 'projects', 'cli'), join(dir, 'projects', 'claude'), join(dir, 'projects', 'default')]) {
       mkdirSync(path, {recursive: true});
     }
+    const desktopHome = realpathSync(join(dir, '.codex'));
+    const cliHome = realpathSync(join(dir, '.codex-cli'));
+    const projectDesktop = realpathSync(join(dir, 'projects', 'desktop'));
+    const projectCli = realpathSync(join(dir, 'projects', 'cli'));
+    const projectClaude = realpathSync(join(dir, 'projects', 'claude'));
+    const projectDefault = realpathSync(join(dir, 'projects', 'default'));
     process.env.CODEX_HOME = desktopHome;
     process.env.OAB_CODEX_CLI_HOME = cliHome;
 
@@ -210,5 +210,15 @@ describe('CompanyRouter black-box routing', () => {
     expect(logs[0].action).toBe('delegate');
     expect(logs.filter(log => log.action === 'chair_set')).toHaveLength(4);
     expect(logs.filter(log => log.action === 'chair_rest')).toHaveLength(4);
+
+    // Secret-code chair takeover (default 0112): rejects wrong code, switches chair and rests previous role.
+    expect(() => router.claimChair({secret: '9999', role: 'codex-cli', id: cliId, project: projectCli})).toThrow('Mã bí mật Chair không đúng');
+    const claimed = router.claimChair({secret: '0112', role: 'codex-cli', id: cliId, project: projectCli});
+    expect(claimed.newChair).toEqual({role: 'codex-cli', id: cliId});
+    expect(claimed.previousChair).toEqual({role: 'codex-cli', id: cliId});
+    const claimedGlobal = router.claimChair({secret: '0112', role: 'claude', id: claudeId, project: 'all'});
+    expect(claimedGlobal.previousChair).toEqual({role: 'gemini', id: 'c_d49651caadc65d24'});
+    expect(claimedGlobal.state.resting).toContain('gemini');
+    expect(router.resolveChair(projectDefault)).toEqual({role: 'claude', id: claudeId});
   });
 });

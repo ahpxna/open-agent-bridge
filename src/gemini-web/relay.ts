@@ -192,6 +192,7 @@ export class GeminiWebRelay {
     const runtime = dirname(statePath), roster = readCompany(runtime);
     const routed = (_file: string, line: string) => bossTags(line).some(role => role !== 'gemini' || !!companyBoss(roster, dirname(_file), role));
     const bell = new CompanyBell(runtime);
+    const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
         try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
@@ -230,7 +231,6 @@ export class GeminiWebRelay {
         } catch (error) {console.error('[company bell] pin ' + event.event + ': ' + String(error));}
       }
 
-      const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
       for (const event of active) {
         try {
           const role = normalizeBossRole(event.role);
@@ -306,26 +306,40 @@ export class GeminiWebRelay {
     if(waiting.length){
       // A chair that is offline keeps its wake until it is back; a wake a day old is dropped, sent or not.
       const clients=await this.registry.listAgents();
+      const companyState=new CompanyRouter(runtime).readState();
       for(const w of waiting){
         if(watch.expired(w)){writeEvent({component:'relay',step:'meeting-watch',event:'wake_expired',outcome:'skip',message:`${w.file} TASK ${w.id}`,duration_ms:0});watch.done(w);continue;}
         if(!watch.current(w)){watch.done(w);continue;}
-        const role=normalizeBossRole(w.provider);
-        if(!role||role==='gemini'||role==='claude'||resting.has(role))continue;
-        const pool=wakePool(clients.filter(a=>a.healthy!==false),o.identity,role,w.file);
-        const selected=chairTarget(pool,o.identity,w.file,w);
-        const binding=selected?wakeBinding(selected,role):undefined;
+        // Honor active CompanyRouter project chair automatically so switching Chair via secret code
+        // redirects wakes for all open TASKs without hand-editing From: lines in gemini.md.
+        const projectDir=dirname(w.file);
+        const routerChair=Object.prototype.hasOwnProperty.call(companyState.projectChairs,projectDir)
+          ?companyState.projectChairs[projectDir]:undefined;
+        const effectiveRole=normalizeBossRole(routerChair?.role??w.bossRole??w.provider);
+        if(!effectiveRole||effectiveRole==='claude'||resting.has(effectiveRole))continue;
+        if(effectiveRole==='gemini'){
+          if(routerChair?.id){
+            this.geminiWebWake().enqueueCompanyWake(normalizeBossId('gemini',routerChair.id).slice(2),w.id,w.file);
+            watch.done(w);
+          }
+          continue;
+        }
+        const effectiveWake=routerChair?{...w,provider:'codex' as const,bossRole:effectiveRole,codexTwin:effectiveRole==='codex-cli'?'cli' as const:'desktop' as const,session:routerChair.id,chair:undefined}:w;
+        const pool=wakePool(clients.filter(a=>a.healthy!==false),o.identity,effectiveRole,w.file);
+        const selected=chairTarget(pool,o.identity,w.file,effectiveWake);
+        const binding=selected?wakeBinding(selected,effectiveRole):undefined;
         const chair=binding&&pool.filter(a=>a.sessionContext?.sessionId.toLowerCase()===binding.targetSessionId.toLowerCase()).length===1?selected:undefined;
         if(!chair||!binding){
           // Said once per wake: a TASK whose From line lacks `session <chat id>` and whose chat can't be told apart.
-          if(!this.chairless.has(w.event)){this.chairless.add(w.event);writeEvent({component:'relay',step:'meeting-watch',event:'no_chair',outcome:'skip',message:`${w.file} TASK ${w.id}: no live ${w.provider} chat matches (add session <chat id> to From)`,duration_ms:0});console.error(`[gemini.md watch] ${w.file} TASK ${w.id}: no chair chat found; waiting`);}
+          if(!this.chairless.has(w.event)){this.chairless.add(w.event);writeEvent({component:'relay',step:'meeting-watch',event:'no_chair',outcome:'skip',message:`${w.file} TASK ${w.id}: no live ${effectiveRole} chat matches (add session <chat id> to From or claim chair)`,duration_ms:0});console.error(`[gemini.md watch] ${w.file} TASK ${w.id}: no chair chat found; waiting`);}
           continue;
         }
         // One failed delivery stays queued without holding up the others.
         try{
           let content=meetingWakeText(w);
           const threshold=Number(process.env.OAB_BRANCH_BYTES)||3_000_000;
-          const chatKey=JSON.stringify([o.identity,binding.targetProject,role,binding.codexHome??null,binding.targetSessionId]);
-          const bytes=this.chairTranscriptSize(chair,role);
+          const chatKey=JSON.stringify([o.identity,binding.targetProject,effectiveRole,binding.codexHome??null,binding.targetSessionId]);
+          const bytes=this.chairTranscriptSize(chair,effectiveRole);
           const hintMb=bytes!==undefined&&bytes>=threshold&&watch.branchHintDue(chatKey)?Math.max(1,Math.round(bytes/1_000_000)):undefined;
           if(hintMb!==undefined)content+=`\nYour chat is long (~${hintMb} MB): branch now per policy (handoff in the TASK, fresh chat, new id in From).`;
           await this.deliver({messageId:'meeting-wake-'+digest(w.event).slice(0,12),conversationId:'meeting-watch',fromAgentId:o.agentId,fromAgentName:'Agent Bridge (gemini.md)',toAgentId:chair.agentId,identity:o.identity,kind:'chat',createdAt:w.since,requiresAck:false,expectsResponse:false,meta:{meetingWatch:true,file:w.file,taskId:w.id,...binding},content});

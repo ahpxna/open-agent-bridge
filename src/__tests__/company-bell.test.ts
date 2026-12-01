@@ -1,20 +1,33 @@
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {expect, it} from 'vitest';
+import {afterEach, expect, it, vi} from 'vitest';
 import {dispatchCall, callTargetNames} from '../gemini-web/company-call.js';
 import {bellTarget, CompanyBell} from '../gemini-web/company-bell.js';
 import type {AgentRegistration} from '../types/messages.js';
 import {companyBoss, readCompany, setCompanyBoss} from '../gemini-web/company-roster.js';
 import {appendLog, archiveDone} from '../gemini-web/meeting-file.js';
 
+afterEach(() => { vi.unstubAllEnvs(); });
+
 const claude = '11111111-1111-4111-8111-111111111111';
 const codex = '22222222-2222-4222-8222-222222222222';
-it('both MCP surfaces share the seven targets and the GPT alias', () => {
-  expect(callTargetNames).toEqual(['claude', 'codex', 'gemini', 'chatgpt', 'gemini-chat', 'staff', 'tracker', 'gpt']);
+it('both MCP surfaces share the nine targets and the GPT alias', () => {
+  expect(callTargetNames).toEqual(['claude', 'codex', 'codex-desktop', 'codex-cli', 'gemini', 'chatgpt', 'gemini-chat', 'staff', 'tracker', 'gpt']);
 });
 it('creates one standing desk, queues exact roster targets and never archives the desk', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'company-bell-')), runtime = join(dir, 'runtime'), file = join(dir, 'gemini.md');
+  const desktopHome = join(dir, '.codex'), cliHome = join(dir, '.codex-cli');
+  const writeRollout = (id: string) => {
+    const day = join(desktopHome, 'sessions', '2026', '11', '30');
+    mkdirSync(day, {recursive: true});
+    writeFileSync(join(day, `rollout-2026-11-30-${id}.jsonl`), JSON.stringify({type: 'session_meta', payload: {id, cwd: dir}}) + '\n');
+  };
+  mkdirSync(cliHome, {recursive: true});
+  writeRollout(claude);
+  writeRollout(codex);
+  vi.stubEnv('CODEX_HOME', desktopHome);
+  vi.stubEnv('OAB_CODEX_CLI_HOME', cliHome);
   const context = {author: 'Claude (' + claude + ')', caller: claude, project: dir, identity: 'global', registryUrl: 'http://localhost:4999', runtime};
   try {
     setCompanyBoss('claude', claude, undefined, runtime);

@@ -18,8 +18,8 @@ import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
-import { canonicalCodexHome, configuredCodexHomes } from "../gemini-web/codex-twins.js";
 import { WebSocket } from "ws";
+import { canonicalCodexHome, configuredCodexHomes } from "../gemini-web/codex-twins.js";
 
 interface RpcMessage {
   id?: number;
@@ -42,7 +42,7 @@ export interface CodexDaemonOptions {
   threadId?: string;
   /** Explicit, server-selected canonical Codex home. Required for delivery. */
   codexHome?: string;
-  /** An optional assertion of the selected home\'s socket path, never an override. */
+  /** An optional assertion of the selected home's socket path, never an override. */
   socketPath?: string | null;
   /** How long to wait for a busy thread to go idle before giving up. */
   idleWaitMs?: number;
@@ -239,14 +239,14 @@ function processUidMatches(pid: number, uid: number): boolean {
 }
 
 /** Read only the process environment entries needed to bind the socket to a home. */
-function processEnvironment(pid: number, selectedHome: string, accountHome: string): string[] | null {
+function processEnvironment(pid: number, selectedHome: string): string[] | null {
   if (process.platform === "linux") {
     return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
   }
   if (process.platform === "darwin") {
     // ps renders environment as whitespace-separated KEY=value entries.
     // Paths containing whitespace cannot be verified with this interface.
-    if (/\s/.test(selectedHome) || /\s/.test(accountHome)) return null;
+    if (/\s/.test(selectedHome)) return null;
     return execFileSync("ps", ["eww", "-p", String(pid), "-o", "command="], {
       encoding: "utf8", timeout: INSPECTION_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"],
@@ -264,7 +264,7 @@ function processMatchesHome(
   uid: number,
 ): boolean {
   if (!processUidMatches(pid, uid)) return false;
-  const entries = processEnvironment(pid, selectedHome, accountHome);
+  const entries = processEnvironment(pid, selectedHome);
   if (!entries) return false;
   const codexHomes = entries.filter(entry => entry.startsWith("CODEX_HOME="));
   const homes = entries.filter(entry => entry.startsWith("HOME="));
@@ -295,6 +295,7 @@ export function codexDaemonSocketPath(
         canonicalCodexHome(envOrHome) !== canonicalCodexHome(selectedHome)) return null;
     const env = typeof envOrHome === "string" ? process.env : envOrHome;
     const requested = typeof envOrHome === "string" ? envOrHome : selectedHome;
+    if (requested !== undefined && !requested.trim()) return null;
     const homes = configuredCodexHomes(env);
     const home = requested === undefined ? homes.desktop : canonicalCodexHome(requested);
     if (home !== homes.desktop && home !== homes.cli) return null;

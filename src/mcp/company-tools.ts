@@ -218,6 +218,31 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       return {content: [{type: 'text' as const, text: JSON.stringify(result.dispatched)}]};
     } catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
   });
+  server.registerTool('claim_chair', {
+    description:
+      'Claim Chair authority using the owner secret code (default 0112), automatically resting the previous Chair role and redirecting open TASK wakes to the new Chair.',
+    inputSchema: {
+      secret: z.string().min(1).max(128),
+      role: z.enum(['claude', 'codex', 'codex-desktop', 'codex-cli', 'gemini']),
+      id: z.string().min(1).max(128).describe('Exact session UUID (Claude/Codex) or c_<16-hex> chat ID (Gemini)'),
+      project: z.string().min(1).max(1024).optional().describe('Project path or "all"'),
+      restPrevious: z.boolean().optional(),
+    },
+    annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false},
+  }, async ({secret, role, id, project, restPrevious}) => {
+    try {
+      const router = new CompanyRouter(companyRuntime());
+      const claimed = router.claimChair({secret, role, id, project, restPrevious});
+      return {content: [{type: 'text' as const, text: JSON.stringify({
+        ok: true,
+        previousChair: claimed.previousChair,
+        newChair: claimed.newChair,
+        resting: claimed.state.resting,
+      })}]};
+    } catch (error) {
+      return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};
+    }
+  });
   server.registerTool('bridge_wait', {description: 'Wait up to timeoutSec (default 15, max 20) for GPT.',
     inputSchema: {conversationId: z.string().min(1).max(200), messageId: z.string().min(1).max(100), timeoutSec: z.number().min(1).max(20).optional()},
     annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}},

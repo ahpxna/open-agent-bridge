@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -86,7 +86,7 @@ describe('Codex desktop and CLI twins', () => {
     const quiet = [vi.spyOn(process.stdout, 'write').mockImplementation(() => true), vi.spyOn(process.stderr, 'write').mockImplementation(() => true)];
     try {
       expect(await runCodex(['--json', 'fix it'], {cwd: h.root, statePath, now: () => now, exec, claudeContact: async () => null, progressDir: join(h.root, 'p'), twin: 'cli', reading: () => null})).toBe(1);
-      expect(exec.mock.calls[0][3]).toMatchObject({CODEX_HOME: h.cli});
+      expect(exec.mock.calls[0][3]).toMatchObject({CODEX_HOME: realpathSync(h.cli)});
       const n = native();
       try {
         const out = n.availabilityStatus();
@@ -98,9 +98,9 @@ describe('Codex desktop and CLI twins', () => {
       const desktop = result(0, 'done');
       expect(await runCodex(['--oab-desktop', '--json', 'go'], {cwd: h.root, statePath, now: () => now, exec: desktop, claudeContact: async () => null, progressDir: join(h.root, 'p'), reading: () => null})).toBe(0);
       expect(desktop.mock.calls[0][1]).not.toContain('--oab-desktop');
-      expect(desktop.mock.calls[0][3]).toMatchObject({CODEX_HOME: h.desktop});
+      expect(desktop.mock.calls[0][3]).toMatchObject({CODEX_HOME: realpathSync(h.desktop)});
       // The run linked the CLI twin's shared context to the desktop home first.
-      expect(readlinkSync(join(h.cli, 'AGENTS.md'))).toBe(join(h.desktop, 'AGENTS.md'));
+      expect(readlinkSync(join(h.cli, 'AGENTS.md'))).toBe(realpathSync(join(h.desktop, 'AGENTS.md')));
       const refused = result(0, 'done');
       expect(await runCodex(['--json', 'go'], {cwd: h.root, statePath, now: () => now, exec: refused, claudeContact: async () => null, progressDir: join(h.root, 'p'), twin: 'cli', reading: () => null})).toBe(75);
       expect(refused).not.toHaveBeenCalled();
