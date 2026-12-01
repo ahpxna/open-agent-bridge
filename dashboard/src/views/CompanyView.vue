@@ -98,8 +98,10 @@
             <label class="field">
               <span>Sếp nhận</span>
               <select v-model="escalateTarget" class="input input--sm" :disabled="formBusy">
-                <option value="codex">Codex Desktop</option>
-                <option value="codex-cli">Codex CLI</option>
+                <option value="">Chọn phiên Codex đang online</option>
+                <option v-for="target in escalationTargets" :key="escalationKey(target)" :value="escalationKey(target)">
+                  {{ target.bossRole === "codex" ? "Codex Desktop" : "Codex CLI" }} · {{ target.sessionId }} · {{ target.identity }} · {{ target.agentId }}
+                </option>
               </select>
             </label>
             <label class="field">
@@ -306,7 +308,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useControlStore } from "@/stores/control";
 import CompanyOffice2D from "@/components/company/CompanyOffice2D.vue";
 
@@ -319,7 +321,7 @@ const error = ref("");
 const notice = ref("");
 const data = ref<any>(null);
 const preview = ref<any>(null);
-const escalateTarget = ref<"codex" | "codex-cli">("codex");
+const escalateTarget = ref("");
 const escalateText = ref("");
 const chatSending = ref(false);
 const chatFeedback = ref("");
@@ -350,8 +352,28 @@ const selectedDirectAgent = computed(() => chatableAgents.value.find(a => a.id =
 // UI validation only: routing and request contracts are unchanged.
 const formBusy = computed(() => busy.value || chatSending.value);
 const validProject = computed(() => !!form.project.trim() && projectOptions.value.includes(form.project));
+type EscalationTarget = {
+  kind: string; online: boolean; roleLabel: string; bossRole: "codex" | "codex-cli";
+  agentId: string; sessionId: string; identity: string; projectPath: string;
+  codexTwin: "desktop" | "cli"; codexHome: string;
+};
+function escalationKey(a: EscalationTarget): string {
+  return JSON.stringify([a.agentId, a.sessionId, a.identity, a.projectPath, a.bossRole, a.codexTwin, a.codexHome]);
+}
+const escalationTargets = computed(() => ((data.value?.liveAgents ?? []) as EscalationTarget[]).filter(a =>
+  a.kind === "boss" && a.online === true && a.roleLabel !== "Unresolved" && a.projectPath === form.project &&
+  ((a.bossRole === "codex" && a.codexTwin === "desktop") || (a.bossRole === "codex-cli" && a.codexTwin === "cli")) &&
+  [a.agentId, a.sessionId, a.identity, a.codexHome].every(s => typeof s === "string" && !!s.trim())));
+const selectedEscalationTarget = computed(() => {
+  const matches = escalationTargets.value.filter(a => escalationKey(a) === escalateTarget.value);
+  return matches.length === 1 ? matches[0] : undefined;
+});
+watch(() => form.project, () => { escalateTarget.value = ""; }, { flush: "sync" });
+watch(escalationTargets, () => {
+  if (!selectedEscalationTarget.value) escalateTarget.value = "";
+});
 const canEscalate = computed(() => !formBusy.value && validProject.value &&
-  (escalateTarget.value === "codex" || escalateTarget.value === "codex-cli") && !!escalateText.value.trim());
+  !!selectedEscalationTarget.value && !!escalateText.value.trim());
 const canSendDirectChat = computed(() => !formBusy.value && !!selectedDirectAgent.value && !!directPrompt.value.trim());
 const canDelegate = computed(() => !formBusy.value && validProject.value &&
   (form.prefer === "chatgpt" || form.prefer === "gemini-chat") && !!form.task.trim());
@@ -612,19 +634,25 @@ async function sendDelegate() {
 }
 
 async function escalateToCodex() {
-  if (!canEscalate.value) return;
+  const target = selectedEscalationTarget.value;
+  if (!canEscalate.value || !target) return;
   busy.value = true;
   error.value = "";
   notice.value = "";
   try {
     const res = await control.request("/company/escalate", {
       from: "gemini",
-      to: escalateTarget.value,
-      project: form.project,
+      to: target.bossRole,
+      project: target.projectPath,
       task: escalateText.value.trim(),
+      agentId: target.agentId,
+      sessionId: target.sessionId,
+      identity: target.identity,
+      codexTwin: target.codexTwin,
+      codexHome: target.codexHome,
     });
     if (res.ok) {
-      notice.value = `Đã escalate sang ${escalateTarget.value.toUpperCase()} (${res.toAgentId}).`;
+      notice.value = `Đã escalate sang ${target.bossRole.toUpperCase()} (${res.toAgentId}).`;
       escalateText.value = "";
     } else {
       error.value = res.error ?? "Escalate thất bại";

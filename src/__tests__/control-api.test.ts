@@ -10,6 +10,7 @@ import {RegistryServer} from '../registry/server.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
 import {SessionRouter, sourcePath} from '../gemini-web/session-router.js';
+import {configuredCodexHomes} from '../gemini-web/codex-twins.js';
 import {ArgonJobs} from '../gemini-web/jobs.js';
 import {CONTROL_HEADER, publicValue} from '../registry/control-security.js';
 import {SERVICE_NAMES} from '../registry/control-services.js';
@@ -44,8 +45,9 @@ async function fixture() {
   });
   const schedule = vi.fn(), post = vi.fn(async (_message: ChannelMessage) => ({accepted: true}));
   const app = express();
+  const registrations: AgentRegistration[] = [claude, codex];
   const control = mountControlApi(app, {home: root, runtime, source: project, statePath, native, jobs, router, exec, schedule,
-    clients: async () => [claude, codex], post, quota: async () => ({codex: {primary: 20}, token: 'quota-private-value'}),
+    clients: async () => registrations, post, quota: async () => ({codex: {primary: 20}, token: 'quota-private-value'}),
     gatewayModels: async () => ({models: ['argon', 'chatgpt'], api_key: 'model-private-value'}),
   });
   clean.push(() => { control.close(); router.close(); jobs.close(); native.close(); rmSync(root, {recursive: true, force: true}); });
@@ -79,7 +81,7 @@ async function fixture() {
     native.confirm(p.id, claude, p.hash); return p;
   }
   async function job() { const p = plan(); const j = await new ArgonJobs(jobs, claude, async m => m, native).submit('job-' + sequence, 'Make proposal', undefined, p.id) as any; return {p, j}; }
-  return {root, runtime, project, statePath, native, jobs, router, claude, codex, control, request, undo, plan, job, post, exec, schedule, base, threadRead};
+  return {root, runtime, project, statePath, native, jobs, router, claude, codex, registrations, control, request, undo, plan, job, post, exec, schedule, base, threadRead};
 }
 
 describe('local control boundary', () => {
@@ -272,6 +274,38 @@ describe('native workflow and real stores', () => {
     await f.job();
     expect((await f.request('/chats/route', {...f.native.routes()[0], account: 'other@example.com', confirm: true})).status).toBe(400);
     expect((await f.request('/chats/route', {...f.native.routes()[0], title: 'Fresh chat', confirm: true})).status).toBe(200);
+  });
+  it('escalates only to the exact online project, namespace, session and twin before logging', async () => {
+    const f = await fixture(), homes = configuredCodexHomes();
+    const sessionId = f.codex.sessionContext!.sessionId;
+    Object.assign(f.codex, {offline: false, identity: 'team-a',
+      sessionContext: {provider: 'codex', sessionId, codexTwin: 'desktop', codexHome: homes.desktop}});
+    f.registrations.push({...f.codex, agentId: 'cli-test', identity: 'team-b',
+      sessionContext: {provider: 'codex', sessionId, codexTwin: 'cli', codexHome: homes.cli}});
+    const input = {from: 'gemini', to: 'codex', project: f.project, task: 'Exact request',
+      agentId: f.codex.agentId, sessionId, identity: 'team-a', codexTwin: 'desktop', codexHome: homes.desktop};
+    const log = join(f.runtime, 'logs', 'company-router.jsonl');
+    for (const invalid of [{agentId: undefined}, {sessionId: undefined}, {identity: undefined},
+      {agentId: 'cli-test'}, {identity: 'team-b'}, {sessionId: 'wrong'}, {project: f.runtime},
+      {codexTwin: 'cli'}, {codexHome: homes.cli}, {codexHome: undefined}]) {
+      const result = await f.request('/company/escalate', {...input, ...invalid});
+      expect(result.status === 400 || result.body.ok === false).toBe(true);
+    }
+    Object.assign(f.codex, {offline: true});
+    expect((await f.request('/company/escalate', input)).body.ok).toBe(false);
+    expect(f.post).not.toHaveBeenCalled();
+    expect(existsSync(log)).toBe(false);
+    Object.assign(f.codex, {offline: false});
+    expect((await f.request('/company/escalate', input)).body.ok).toBe(true);
+    expect(f.post.mock.calls[0][0]).toMatchObject({toAgentId: f.codex.agentId, identity: 'team-a',
+      meta: {targetProject: f.project, targetSessionId: sessionId, codexTwin: 'desktop', codexHome: homes.desktop}});
+    expect((await f.request('/company/escalate', {...input, to: 'codex-cli', agentId: 'cli-test',
+      identity: 'team-b', codexTwin: 'cli', codexHome: homes.cli})).body.ok).toBe(true);
+    expect(f.post.mock.calls[1][0]).toMatchObject({toAgentId: 'cli-test', identity: 'team-b', meta: {codexTwin: 'cli'}});
+    expect(f.post.mock.calls[1][0].conversationId).not.toBe(f.post.mock.calls[0][0].conversationId);
+    expect((await f.request('/company/escalate', {...input, to: 'claude', agentId: f.claude.agentId,
+      sessionId: f.claude.sessionContext!.sessionId, identity: 'global', codexTwin: undefined, codexHome: undefined})).body.ok).toBe(true);
+    expect(f.post).toHaveBeenCalledTimes(3);
   });
   it('rejects Gemini direct messages before role fallback without writing or waking', async () => {
     const f = await fixture(), selected = 'c_0123456789abcdef';
