@@ -570,24 +570,35 @@ export class ClientDirectory {
       .get();
     if (hasChannelMessages) {
       const queued = this.db.prepare(`
-        SELECT om.message_id, cm.payload_json,
+        SELECT om.message_id, om.created_at, cm.payload_json,
           (SELECT MAX(activity.created_at)
            FROM channel_messages activity
            WHERE activity.conversation_id = om.conversation_id) AS last_activity
         FROM offline_messages om
-        JOIN channel_messages cm
+        LEFT JOIN channel_messages cm
           ON cm.message_id = om.message_id AND cm.conversation_id = om.conversation_id
-      `).all() as Array<{ message_id: string; payload_json: string; last_activity: number | null }>;
+      `).all() as Array<{
+        message_id: string;
+        created_at: number;
+        payload_json: string | null;
+        last_activity: number | null;
+      }>;
       const removeQueueRow = this.db.prepare("DELETE FROM offline_messages WHERE message_id = ?");
       const now = Date.now();
       for (const row of queued) {
-        let message: ChannelMessage;
-        try { message = JSON.parse(row.payload_json) as ChannelMessage; }
-        catch { continue; }
-        const explicitlyExpired =
-          typeof message.expiresAt === "number" && Number.isFinite(message.expiresAt) && message.expiresAt <= now;
+        let explicitlyExpired = false;
+        if (row.payload_json) {
+          try {
+            const message = JSON.parse(row.payload_json) as ChannelMessage;
+            explicitlyExpired =
+              typeof message.expiresAt === "number" && Number.isFinite(message.expiresAt) && message.expiresAt <= now;
+          } catch { continue; }
+        }
         const conversationExpired = typeof row.last_activity === "number" && row.last_activity < before;
-        if (explicitlyExpired || conversationExpired) removeQueueRow.run(row.message_id);
+        // A deleted conversation leaves no channel rows to inspect. Bound that orphan only
+        // after its own creation time has crossed the same retention horizon.
+        const agedOrphan = row.payload_json === null && row.last_activity === null && row.created_at < before;
+        if (explicitlyExpired || conversationExpired || agedOrphan) removeQueueRow.run(row.message_id);
       }
     }
 
