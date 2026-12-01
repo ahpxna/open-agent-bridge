@@ -4,6 +4,7 @@ import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {CompanyInstincts, type InstinctHint} from './company-instincts.js';
 import {bossRoleToCodexTwin, normalizeBossRole, type BossRole, type BossRoleAlias} from './boss-roles.js';
 import {resolveCodexThreadOrigin, sameRepository} from './session-router.js';
+import {meetingRoom} from './meeting-watch.js';
 
 export type {BossRole};
 export type StaffProvider = 'chatgpt' | 'gemini-chat';
@@ -267,7 +268,9 @@ function requireChairTarget(assignment: ChairAssignment, project?: string): Chai
   if (project && isAbsolute(project)) {
     const expectedProject = canonicalProjectPath(project);
     const targetProject = canonicalProjectPath(origin.cwd);
-    if (targetProject !== expectedProject && !sameRepository(targetProject, expectedProject)) {
+    const room = meetingRoom(targetProject);
+    if (targetProject !== expectedProject && !sameRepository(targetProject, expectedProject) &&
+        (!room || dirname(room) !== expectedProject)) {
       throw Error(`Chair unavailable: ${assignment.role} target belongs to project ${origin.cwd}; expected ${project}`);
     }
   }
