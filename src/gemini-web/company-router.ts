@@ -307,13 +307,13 @@ export class CompanyRouter {
     }
     const parsed = JSON.parse(raw) as Partial<CompanyState>;
     const projectChairs = Object.fromEntries(
-      Object.entries(parsed.projectChairs ?? {}).map(([project, chair]) =>
+      Object.entries(parsed.projectChairs ?? DEFAULT_STATE.projectChairs).map(([project, chair]) =>
         [project, requireChairAssignment(chair, project)]),
     );
     return {
       version: 1,
       poolSize: parsed.poolSize ?? 100,
-      defaultChair: requireChairAssignment(parsed.defaultChair, 'default'),
+      defaultChair: requireChairAssignment(parsed.defaultChair ?? DEFAULT_STATE.defaultChair, 'default'),
       projectChairs,
       resting: Array.isArray(parsed.resting)
         ? [...new Set(parsed.resting.map(requireBossRole))]
