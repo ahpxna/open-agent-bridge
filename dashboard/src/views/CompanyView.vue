@@ -1,7 +1,7 @@
 <template>
   <div class="company-page">
-    <div v-if="error" class="banner banner--error">{{ error }}</div>
-    <div v-if="notice" class="banner banner--ok">{{ notice }}</div>
+    <div v-if="error || loadError" class="banner banner--error" role="alert">{{ error || loadError }}</div>
+    <div v-if="notice" class="banner banner--ok" role="status">{{ notice }}</div>
 
     <!-- TIER 1: OWNER (CHỦ TỊCH) -->
     <section class="owner-card">
@@ -51,16 +51,16 @@
           Ra quyết định tối cao · Các Sếp dùng bridge như <strong>hộp đen (black-box)</strong>, tự khớp đúng chat ID nhân viên &amp; tự gắn tool phù hợp.
         </p>
         <div class="owner-stats">
-          <span class="pill pill--gold">Chair hiện tại: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
+          <span class="pill pill--gold">Chair hiện tại: <strong>{{ data?.state?.defaultChair?.role?.toUpperCase() || "—" }}</strong></span>
           <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
-            ChatGPT Peer: <strong>{{ data?.chatgptOnline ? "Online" : "Offline" }}</strong>
+            ChatGPT Peer: <strong>{{ data?.chatgptOnline === true ? "Online" : data?.chatgptOnline === false ? "Offline" : "Không rõ" }}</strong>
           </span>
           <span class="pill">Nhân viên có context: <strong>{{ data?.state.staff.length ?? 0 }} / {{ data?.state.poolSize ?? 100 }}</strong></span>
         </div>
       </div>
       <div class="owner-actions">
         <button class="btn" @click="showOffice2D = !showOffice2D">{{ showOffice2D ? "Ẩn Office 2D" : "Hiện Office 2D" }}</button>
-        <button class="btn" :disabled="loading" @click="load">{{ loading ? "Đang tải…" : "Tải lại" }}</button>
+        <button class="btn" :disabled="loading || busy || chatSending" @click="load">{{ loading ? "Đang tải…" : "Tải lại" }}</button>
       </div>
     </section>
 
@@ -77,18 +77,19 @@
       />
     </section>
 
-    <!-- TIER 2: 3 BOSSES (BAN GIÁM ĐỐC) -->
-    <section class="section">
+    <!-- TIER 2: FOUR INDEPENDENT BOSS ROLES -->
+    <section class="section" :aria-busy="loading || busy || chatSending">
       <div class="section-head">
-        <h2>Ban Giám Đốc (3 Sếp) — Đổi Chair trong 1 giây</h2>
-        <span class="muted">1 nguồn chân lý duy nhất (<code>runtime/company-state.json</code>) · Không cần sửa tay 10 file</span>
+        <h2>Ban Giám Đốc (4 Sếp) — Đổi Chair</h2>
+        <span class="muted">Chọn đúng phiên, danh tính và dự án trước khi gửi lệnh.</span>
       </div>
+      <p v-if="loading" class="muted" role="status">Đang tải trạng thái từ máy chủ…</p>
       <div class="boss-grid">
         <article
-          v-for="boss in data?.bosses ?? []"
+          v-for="boss in bossCards"
           :key="boss.role"
           class="boss-card"
-          :class="{ 'boss-card--chair': boss.isDefaultChair, 'boss-card--resting': boss.resting }"
+          :class="{ 'boss-card--chair': boss.isDefaultChair, 'boss-card--resting': boss.resting === true }"
         >
           <div class="boss-top">
             <div>
@@ -97,37 +98,62 @@
             </div>
             <div class="boss-badges">
               <span v-if="boss.isDefaultChair" class="badge badge--chair">CHAIR</span>
-              <span v-if="boss.resting" class="badge badge--rest">ĐANG NGHỈ</span>
-              <span v-else class="badge" :class="boss.online ? 'badge--ok' : 'badge--muted'">
-                {{ boss.online ? "Online" : "Chờ lệnh" }}
+              <span v-if="!snapshotReady || !boss.target" class="badge badge--muted">Không khả dụng</span>
+              <span v-else-if="boss.resting === true" class="badge badge--rest">ĐANG NGHỈ</span>
+              <span v-else class="badge" :class="boss.target.online === true ? 'badge--ok' : 'badge--muted'">
+                {{ boss.target.online === true ? "Online" : boss.target.online === false ? "Offline" : "Không rõ" }}
               </span>
             </div>
           </div>
           <p class="boss-duties">{{ boss.duties }}</p>
+          <label v-if="boss.targets.length > 1" class="field">
+            <span>Đích chính xác</span>
+            <select v-model="selectedTargets[boss.role]" class="input" :disabled="controlsLocked">
+              <option value="">Chọn phiên / dự án</option>
+              <option v-for="target in boss.targets" :key="targetKey(target)" :value="targetKey(target)">
+                {{ target.identity }} · {{ target.projectPath }} · {{ target.agentId }} · {{ target.sessionId }}
+              </option>
+            </select>
+          </label>
+          <div v-if="boss.target" class="boss-endpoint muted">
+            <div>Identity: <code>{{ boss.target.identity }}</code></div>
+            <div>Project: <code>{{ boss.target.projectPath }}</code></div>
+            <div>Agent: <code>{{ boss.target.agentId }}</code></div>
+            <div>Session: <code>{{ boss.target.sessionId }}</code></div>
+            <div v-if="boss.target.codexHome">Home: <code>{{ boss.target.codexHome }}</code></div>
+          </div>
+          <p v-else class="muted">Chưa có đích được xác nhận hoặc chưa chọn phiên. Không gửi lệnh.</p>
           <div class="boss-controls">
             <button
               class="btn btn--primary"
-              :disabled="busy || boss.isDefaultChair"
-              @click="setChair(boss.role)"
+              :disabled="controlsLocked || !boss.target || boss.isSelectedChair"
+              @click="setChair(boss.target)"
             >
-              {{ boss.isDefaultChair ? "Đang làm Chair" : "Đặt làm Chair" }}
+              {{ boss.isSelectedChair ? "Đang làm Chair" : "Đặt làm Chair" }}
             </button>
             <button
               class="btn"
-              :disabled="busy"
-              @click="toggleRest(boss.role, !boss.resting)"
+              :disabled="controlsLocked || !boss.target || boss.resting === undefined"
+              @click="toggleRest(boss.target, boss.resting !== true)"
             >
               {{ boss.resting ? "Cho làm lại" : "Cho nghỉ" }}
             </button>
           </div>
+          <div class="escalate-row">
+            <input v-model="bossChatText[boss.role]" class="input input--sm" placeholder="Tin nhắn riêng…" />
+            <button class="btn" :disabled="controlsLocked || !boss.target || !bossChatText[boss.role].trim()" @click="chatBoss(boss.role)">
+              Chat
+            </button>
+          </div>
           <div v-if="boss.role === 'gemini'" class="escalate-row">
-            <input
-              v-model="escalateText"
-              class="input input--sm"
-              placeholder="Việc vướng quyền Mac (vd: launchctl kickstart / git push)…"
-            />
-            <button class="btn btn--warn" :disabled="busy || !escalateText.trim()" @click="escalateToCodex">
-              Escalate → Codex
+            <select v-model="escalateRole" class="input input--sm" aria-label="Sếp nhận escalation" :disabled="controlsLocked">
+              <option value="">Chọn Codex</option>
+              <option value="codex">Codex Desktop</option>
+              <option value="codex-cli">Codex CLI</option>
+            </select>
+            <input v-model="escalateText" class="input input--sm" placeholder="Việc vướng quyền Mac…" />
+            <button class="btn btn--warn" :disabled="controlsLocked || !canEscalate" @click="escalateToCodex">
+              Escalate
             </button>
           </div>
         </article>
@@ -175,8 +201,8 @@
             <span>Ép mở chat nhân viên mới (mặc định tái dùng đúng nhân viên đã có context)</span>
           </label>
           <div class="delegate-btns">
-            <button class="btn" :disabled="busy || !form.task.trim()" @click="previewDelegate">Xem trước định tuyến</button>
-            <button class="btn btn--primary" :disabled="busy || !form.task.trim()" @click="sendDelegate">
+            <button class="btn" :disabled="controlsLocked || !form.task.trim()" @click="previewDelegate">Xem trước định tuyến</button>
+            <button class="btn btn--primary" :disabled="controlsLocked || !form.task.trim()" @click="sendDelegate">
               Giao việc ngay
             </button>
           </div>
@@ -276,8 +302,175 @@ const notice = ref("");
 const data = ref<any>(null);
 const preview = ref<any>(null);
 const escalateText = ref("");
+const loadError = ref("");
+const snapshotReady = ref(false);
+
+const bossRoles = ["claude", "codex", "codex-cli", "gemini"] as const;
+type BossRole = typeof bossRoles[number];
+type CodexTwin = "desktop" | "cli";
+interface BossTarget {
+  bossRole: BossRole;
+  provider: "claude" | "codex" | "gemini";
+  codexTwin?: CodexTwin;
+  codexHome?: string;
+  agentId: string;
+  sessionId: string;
+  identity: string;
+  projectPath: string;
+  online?: boolean;
+}
+interface BossMetadata {
+  role?: unknown;
+  bossRole?: unknown;
+  provider?: unknown;
+  codexTwin?: unknown;
+  codexHome?: unknown;
+  agentId?: unknown;
+  sessionId?: unknown;
+  identity?: unknown;
+  projectPath?: unknown;
+  online?: unknown;
+  resting?: unknown;
+  isDefaultChair?: unknown;
+  title?: unknown;
+  duties?: unknown;
+  kind?: unknown;
+  chatId?: unknown;
+  target?: BossMetadata;
+  targets?: BossMetadata[];
+}
+const bossNames: Record<BossRole, string> = {
+  claude: "Claude", codex: "Codex Desktop", "codex-cli": "Codex CLI", gemini: "Gemini",
+};
+const selectedTargets = reactive<Record<BossRole, string>>({ claude: "", codex: "", "codex-cli": "", gemini: "" });
+const bossChatText = reactive<Record<BossRole, string>>({ claude: "", codex: "", "codex-cli": "", gemini: "" });
+const escalateRole = ref<"" | "codex" | "codex-cli">("");
 const chatSending = ref(false);
 const chatFeedback = ref("");
+const controlsLocked = computed(() => loading.value || busy.value || chatSending.value || !snapshotReady.value);
+
+function canonicalRole(value: unknown): BossRole | undefined {
+  if (value === "codex-desktop") return "codex";
+  return bossRoles.find(role => role === value);
+}
+
+function metadataRole(row: BossMetadata): BossRole | undefined {
+  const role = canonicalRole(row.role);
+  const explicit = canonicalRole(row.bossRole);
+  if ((row.role !== undefined && !role) || (row.bossRole !== undefined && !explicit) || (role && explicit && role !== explicit)) return undefined;
+  const resolved = explicit ?? role;
+  if (!resolved) return undefined;
+  const twin = resolved === "codex" ? "desktop" : resolved === "codex-cli" ? "cli" : undefined;
+  if (row.codexTwin !== twin) return undefined;
+  const provider = twin ? "codex" : resolved;
+  if (row.provider !== undefined && row.provider !== provider) return undefined;
+  return resolved;
+}
+
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value !== "—";
+}
+
+function exactTarget(row: BossMetadata): BossTarget | undefined {
+  const bossRole = metadataRole(row);
+  if (!bossRole || !nonempty(row.agentId) || !nonempty(row.sessionId) ||
+      !nonempty(row.identity) || !nonempty(row.projectPath)) return undefined;
+  const codexTwin = bossRole === "codex" ? "desktop" : bossRole === "codex-cli" ? "cli" : undefined;
+  if (row.chatId !== undefined && row.chatId !== row.sessionId) return undefined;
+  if (codexTwin) {
+    if (!nonempty(row.codexHome)) return undefined;
+    const suffix = codexTwin === "desktop" ? "/.codex" : "/.codex-cli";
+    if (!(row.codexHome.startsWith("/") || row.codexHome.startsWith("~/")) ||
+        !row.codexHome.endsWith(suffix)) return undefined;
+  }
+  return {
+    bossRole, provider: bossRole === "codex-cli" ? "codex" : bossRole,
+    codexTwin, codexHome: codexTwin && nonempty(row.codexHome) ? row.codexHome : undefined,
+    agentId: row.agentId, sessionId: row.sessionId, identity: row.identity,
+    projectPath: row.projectPath, online: typeof row.online === "boolean" ? row.online : undefined,
+  };
+}
+
+function targetKey(target: BossTarget): string {
+  return JSON.stringify([target.bossRole, target.codexTwin, target.codexHome, target.identity,
+    target.projectPath, target.agentId, target.sessionId]);
+}
+
+function records(value: unknown): BossMetadata[] {
+  return Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
+}
+
+const bossCards = computed(() => {
+  const rows = records(data.value?.bosses);
+  const live = records(data.value?.liveAgents).filter(row => row.kind === "boss");
+  return bossRoles.map(role => {
+    const roleRows = rows.filter(row => metadataRole(row) === role);
+    const row = roleRows.length === 1 ? roleRows[0] : undefined;
+    const targets = new Map<string, BossTarget>();
+    for (const candidate of [...roleRows.flatMap(item => [item, ...records(item.targets), ...(item.target ? [item.target] : [])]), ...live]) {
+      const target = exactTarget(candidate);
+      if (!target || target.bossRole !== role) continue;
+      const key = targetKey(target);
+      const prior = targets.get(key);
+      // Conflicting status is unknown rather than arbitrarily choosing a row.
+      if (prior) {
+        targets.set(key, { ...prior, online: prior.online === target.online ? prior.online : undefined });
+      } else {
+        targets.set(key, target);
+      }
+    }
+    const options = [...targets.values()];
+    const selected = selectedTargets[role];
+    const target = selected ? targets.get(selected) : options.length === 1 ? options[0] : undefined;
+    const chair = data.value?.state?.defaultChair;
+    // A role badge is distinct from the exact selected session. Never disable
+    // selecting another session merely because its role already holds Chair.
+    const isSelectedChair = !!target && snapshotReady.value &&
+      canonicalRole(chair?.bossRole ?? chair?.role) === role &&
+      (chair?.sessionId ?? chair?.id) === target.sessionId &&
+      chair?.agentId === target.agentId && chair?.identity === target.identity &&
+      (chair?.projectPath ?? chair?.project) === target.projectPath &&
+      chair?.codexTwin === target.codexTwin && chair?.codexHome === target.codexHome;
+    return {
+      role, name: bossNames[role], title: typeof row?.title === "string" ? row.title : "",
+      duties: typeof row?.duties === "string" ? row.duties : "",
+      isDefaultChair: snapshotReady.value && row?.isDefaultChair === true,
+      isSelectedChair,
+      resting: typeof row?.resting === "boolean" ? row.resting : undefined,
+      targets: options, target,
+    };
+  });
+});
+
+function selectedBoss(role: BossRole): BossTarget | undefined {
+  return bossCards.value.find(card => card.role === role)?.target;
+}
+
+const canEscalate = computed(() => {
+  const from = selectedBoss("gemini");
+  const to = escalateRole.value ? selectedBoss(escalateRole.value) : undefined;
+  return !!from && !!to && from.projectPath === to.projectPath && !!escalateText.value.trim();
+});
+
+// Never turn a stale or unresolved selection into a provider-only request.
+function requireTarget(target: BossTarget | undefined): BossTarget {
+  if (controlsLocked.value || !target || !bossCards.value.some(card =>
+    card.targets.some(item => targetKey(item) === targetKey(target)))) {
+    throw new Error("Đích chưa được xác nhận; hãy tải lại và chọn đúng phiên.");
+  }
+  return target;
+}
+
+function destination(target: BossTarget) {
+  const { online: _online, ...endpoint } = target;
+  return endpoint;
+}
+
+function assertAccepted(result: any) {
+  if (!result || result.ok === false || result.error) {
+    throw new Error(result?.error ?? "Máy chủ chưa xác nhận thao tác.");
+  }
+}
 
 const form = reactive({
   project: "/Users/phanan/AgentBridge",
@@ -309,48 +502,44 @@ function botCellTitle(idx: number) {
 }
 
 async function load() {
+  if (loading.value) return false;
   loading.value = true;
-  error.value = "";
   try {
-    data.value = await control.request("/company");
-    if (data.value?.projects?.length && !data.value.projects.includes(form.project)) {
-      form.project = data.value.projects[0];
+    const snapshot = await control.request("/company");
+    if (!snapshot || !snapshot.state || !Array.isArray(snapshot.bosses)) {
+      throw new Error("Máy chủ chưa trả trạng thái công ty hợp lệ.");
     }
+    data.value = snapshot;
+    snapshotReady.value = true;
+    loadError.value = "";
+    if (snapshot.projects?.length && !snapshot.projects.includes(form.project)) {
+      form.project = snapshot.projects[0];
+    }
+    return true;
   } catch (e: any) {
-    error.value = e?.message ?? String(e);
+    snapshotReady.value = false;
+    loadError.value = e?.message ?? String(e);
+    return false;
   } finally {
     loading.value = false;
   }
 }
 
-async function setChair(role: string) {
-  busy.value = true;
+async function mutateChair(target: BossTarget | undefined, action: "set" | "rest" | "unrest") {
+  if (controlsLocked.value) return;
   error.value = "";
   notice.value = "";
   try {
-    await control.request("/company/chair", { action: "set", role, project: "all" });
-    notice.value = `Đã đổi Chair sang ${role.toUpperCase()} cho toàn công ty.`;
-    await load();
-  } catch (e: any) {
-    error.value = e?.message ?? String(e);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function onOfficeSetChair(payload: { role: string; id: string; project: string }) {
-  busy.value = true;
-  error.value = "";
-  notice.value = "";
-  try {
-    await control.request("/company/chair", {
-      action: "set",
-      role: payload.role,
-      id: payload.id && payload.id !== "—" ? payload.id : undefined,
-      project: payload.project || "all",
+    const exact = requireTarget(target);
+    busy.value = true;
+    const res = await control.request("/company/chair", {
+      ...destination(exact), action, role: exact.bossRole,
+      id: exact.sessionId, project: exact.projectPath,
     });
-    notice.value = `Đã đổi Chair sang ${payload.role.toUpperCase()} (${shortPath(payload.project || "all")}).`;
-    await load();
+    assertAccepted(res);
+    if (await load()) {
+      notice.value = typeof res.detail === "string" ? res.detail : "Đã tải trạng thái Chair từ máy chủ.";
+    }
   } catch (e: any) {
     error.value = e?.message ?? String(e);
   } finally {
@@ -358,44 +547,117 @@ async function onOfficeSetChair(payload: { role: string; id: string; project: st
   }
 }
 
-async function onOfficeChatAgent(payload: { provider: string; chatId: string; projectPath: string; prompt: string }) {
+function setChair(target: BossTarget | undefined) {
+  return mutateChair(target, "set");
+}
+
+function toggleRest(target: BossTarget | undefined, rest: boolean) {
+  return mutateChair(target, rest ? "rest" : "unrest");
+}
+
+// The legacy office component emits only provider/session/project. Resolve
+// against the complete snapshot and refuse collisions, never pick by provider.
+type OfficeEndpoint = {
+  provider: string; chatId: string; projectPath: string;
+  bossRole?: string; codexTwin?: CodexTwin; codexHome?: string;
+  identity?: string; agentId?: string; sessionId?: string;
+};
+
+function resolveOfficeAgent(payload: OfficeEndpoint): BossMetadata {
+  if (controlsLocked.value || !nonempty(payload.chatId) || !nonempty(payload.projectPath)) {
+    throw new Error("Đích Office chưa được xác nhận.");
+  }
+  if (payload.bossRole !== undefined && !canonicalRole(payload.bossRole)) {
+    throw new Error("Vai trò Office không hợp lệ.");
+  }
+  const matches = records(data.value?.liveAgents).filter(row =>
+    row.provider === payload.provider && row.projectPath === payload.projectPath &&
+    (row.chatId ?? row.sessionId) === payload.chatId &&
+    (payload.bossRole === undefined || metadataRole(row) === canonicalRole(payload.bossRole)) &&
+    (payload.codexTwin === undefined || row.codexTwin === payload.codexTwin) &&
+    (payload.codexHome === undefined || row.codexHome === payload.codexHome) &&
+    (payload.identity === undefined || row.identity === payload.identity) &&
+    (payload.agentId === undefined || row.agentId === payload.agentId) &&
+    (payload.sessionId === undefined || row.sessionId === payload.sessionId));
+  if (matches.length !== 1) throw new Error("Đích Office không duy nhất; chọn phiên chính xác trên thẻ Sếp.");
+  return matches[0]!;
+}
+
+async function onOfficeSetChair(payload: { role: string; id: string; project: string } & Partial<OfficeEndpoint>) {
+  if (controlsLocked.value) return;
+  error.value = "";
+  notice.value = "";
+  try {
+    const provider = payload.role === "codex-cli" || payload.role === "codex-desktop" ? "codex" : payload.role;
+    const row = resolveOfficeAgent({
+      ...payload, provider, chatId: payload.id, projectPath: payload.project,
+      bossRole: payload.bossRole ?? (payload.role === "codex-cli" || payload.role === "codex-desktop" ? payload.role : undefined),
+    });
+    if (row.kind !== "boss") throw new Error("Đích Office không phải Sếp.");
+    const target = exactTarget(row);
+    if (!target) throw new Error("Máy chủ chưa cung cấp định danh Sếp chính xác.");
+    await setChair(target);
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  }
+}
+
+async function sendChat(payload: OfficeEndpoint & { prompt: string }) {
+  if (controlsLocked.value) return false;
   chatSending.value = true;
   chatFeedback.value = "";
   error.value = "";
+  notice.value = "";
   try {
     const res = await control.request("/company/chat-agent", payload);
-    if (res?.ok) {
-      chatFeedback.value = res.detail || `Đã gửi tới ${payload.provider.toUpperCase()} (${payload.chatId}).`;
-      notice.value = chatFeedback.value;
-      await load();
-    } else {
-      chatFeedback.value = `Lỗi: ${res?.error ?? "Không gửi được"}`;
-      error.value = res?.error ?? "Không gửi được tin nhắn riêng";
-    }
+    if (res?.ok !== true) throw new Error(res?.error ?? "Không gửi được tin nhắn riêng");
+    chatFeedback.value = res.detail || "Máy chủ đã xác nhận gửi tin nhắn.";
+    notice.value = chatFeedback.value;
+    await load();
+    return true;
   } catch (e: any) {
     chatFeedback.value = `Lỗi: ${e?.message ?? String(e)}`;
     error.value = e?.message ?? String(e);
+    return false;
   } finally {
     chatSending.value = false;
   }
 }
 
-async function toggleRest(role: string, rest: boolean) {
-  busy.value = true;
-  error.value = "";
-  notice.value = "";
+async function chatBoss(role: BossRole) {
+  if (controlsLocked.value) return;
   try {
-    await control.request("/company/chair", { action: rest ? "rest" : "unrest", role });
-    notice.value = rest ? `Đã cho ${role.toUpperCase()} nghỉ (tự bỏ qua khi wake).` : `Đã bật lại ${role.toUpperCase()}.`;
-    await load();
+    const target = requireTarget(selectedBoss(role));
+    const prompt = bossChatText[role].trim();
+    if (prompt && await sendChat({ ...destination(target), chatId: target.sessionId, prompt })) {
+      if (bossChatText[role].trim() === prompt) bossChatText[role] = "";
+    }
   } catch (e: any) {
     error.value = e?.message ?? String(e);
-  } finally {
-    busy.value = false;
+  }
+}
+
+async function onOfficeChatAgent(payload: OfficeEndpoint & { prompt: string }) {
+  if (controlsLocked.value) return;
+  try {
+    const row = resolveOfficeAgent(payload);
+    if (row.kind === "boss") {
+      const target = requireTarget(exactTarget(row));
+      await sendChat({ ...destination(target), chatId: target.sessionId, prompt: payload.prompt });
+    } else if (row.kind === "staff") {
+      // Keep existing staff chat transport; it is not a boss role.
+      await sendChat(payload);
+    } else {
+      throw new Error("Đích Office không hỗ trợ chat.");
+    }
+  } catch (e: any) {
+    chatFeedback.value = `Lỗi: ${e?.message ?? String(e)}`;
+    error.value = e?.message ?? String(e);
   }
 }
 
 async function previewDelegate() {
+  if (controlsLocked.value) return;
   busy.value = true;
   error.value = "";
   try {
@@ -409,6 +671,7 @@ async function previewDelegate() {
 }
 
 async function sendDelegate() {
+  if (controlsLocked.value) return;
   busy.value = true;
   error.value = "";
   notice.value = "";
@@ -428,23 +691,22 @@ async function sendDelegate() {
 }
 
 async function escalateToCodex() {
-  busy.value = true;
+  if (controlsLocked.value || !canEscalate.value || !escalateRole.value) return;
   error.value = "";
   notice.value = "";
   try {
+    const from = requireTarget(selectedBoss("gemini"));
+    const to = requireTarget(selectedBoss(escalateRole.value));
+    if (from.projectPath !== to.projectPath) throw new Error("Hai đích phải cùng dự án.");
+    const task = escalateText.value.trim();
+    busy.value = true;
     const res = await control.request("/company/escalate", {
-      from: "gemini",
-      to: "codex",
-      project: form.project,
-      task: escalateText.value.trim(),
+      from: from.bossRole, to: to.bossRole, project: to.projectPath, task,
+      fromTarget: destination(from), toTarget: destination(to),
     });
-    if (res.ok) {
-      notice.value = `Đã escalate sang Codex (${res.toAgentId}).`;
-      escalateText.value = "";
-    } else {
-      error.value = res.error ?? "Escalate thất bại";
-    }
-    await load();
+    if (res?.ok !== true) throw new Error(res?.error ?? "Escalate thất bại");
+    if (escalateText.value.trim() === task) escalateText.value = "";
+    if (await load()) notice.value = typeof res.detail === "string" ? res.detail : "Máy chủ đã xác nhận escalation.";
   } catch (e: any) {
     error.value = e?.message ?? String(e);
   } finally {
@@ -464,7 +726,7 @@ let pollTimer: number | undefined;
 onMounted(() => {
   void load();
   pollTimer = window.setInterval(() => {
-    if (!document.hidden && !busy.value) void load();
+    if (!document.hidden && !busy.value && !chatSending.value && !loading.value) void load();
   }, 5000);
 });
 onBeforeUnmount(() => {
@@ -507,8 +769,10 @@ onBeforeUnmount(() => {
 .badge--ok { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; }
 .badge--muted { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
 .boss-duties { margin: 0; font-size: 0.85rem; line-height: 1.45; opacity: 0.88; flex: 1; }
-.boss-controls { display: flex; gap: 8px; }
-.escalate-row { display: flex; gap: 6px; margin-top: 4px; }
+.boss-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.boss-endpoint { overflow-wrap: anywhere; }
+.escalate-row .input { min-width: 0; }
+.escalate-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .delegate-form { display: flex; flex-direction: column; gap: 10px; }
 .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; }
