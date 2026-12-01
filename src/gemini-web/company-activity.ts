@@ -273,7 +273,10 @@ export function collectLiveOfficeState(opts: {
     const byId = exact(token, project, identity);
     if (byId !== UNKNOWN) return byId;
     if (identity === undefined) return UNKNOWN;
-    return unique(candidates(project, identity).filter(a => roleMatches(token, a)));
+    const matches = candidates(project, identity).filter(a => roleMatches(token, a));
+    // An unsuffixed legacy Codex name must not silently become the CLI role.
+    if (actorLabel(token) === 'codex' && matches.some(a => a.bossRole !== 'codex')) return UNKNOWN;
+    return unique(matches);
   };
 
   const chairFor = (project: string, identity?: string): string => {
@@ -294,7 +297,43 @@ export function collectLiveOfficeState(opts: {
     events.push({id, projectName: projectTag(project), projectPath: project, ...ev});
   };
 
-  // 4. Meeting activity is historical evidence only: it cannot create live agents.
+  // 4. Batch manifests are historical/work evidence, not a registry connection.
+  const answersDir = join(opts.runtimeDir, 'chatgpt-answers');
+  if (existsSync(answersDir)) {
+    try {
+      const manifests = readdirSync(answersDir).filter(f => f.includes('-batch-') && f.endsWith('.json'))
+        .flatMap(f => {try {return [{f, mtime: statSync(join(answersDir, f)).mtimeMs}];} catch {return [];}})
+        .sort((a, b) => b.mtime - a.mtime).slice(0, 2);
+      const cutoff = Date.now() - 2 * 3600_000;
+      for (const {f, mtime} of manifests) {
+        if (mtime < cutoff) continue;
+        const data = JSON.parse(readFileSync(join(answersDir, f), 'utf8')) as {
+          task?: string; meetingFile?: string; identity?: string;
+          items?: Array<{thread: string; conversationId: string; messageId: string}>;
+        };
+        const project = canonicalProject(data.meetingFile ? dirname(data.meetingFile) : undefined);
+        if (!project) continue;
+        const identity = nonempty(data.identity) ? data.identity : explicitIdentity;
+        const stillRunning = !existsSync(join(answersDir, f.replace(/\.json$/, '-summary.md')));
+        const ts = new Date(mtime).toTimeString().slice(0, 5);
+        for (const it of (data.items ?? []).slice(0, 10)) {
+          if (!nonempty(it.conversationId)) continue;
+          const id = officeId('batch-conversation', identity, project, 'chatgpt', undefined, it.conversationId);
+          track({
+            id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
+            sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
+            projectName: projectTag(project), projectPath: project,
+            chatId: it.conversationId, online: false, resting: false, busy: stillRunning,
+            currentTask: (stillRunning ? 'Đang chạy lô ' : 'Đã xong lô ') + (data.task ?? '') + ': ' + it.thread,
+          }, identity !== undefined ? [it.conversationId] : undefined);
+          addEvent(project, {ts, from: UNKNOWN, to: identity !== undefined ? id : UNKNOWN, kind: 'handoff',
+            text: shortText('Phát lô ChatGPT (' + (data.task ?? 'batch') + '): ' + it.thread), source: 'batch'});
+        }
+      }
+    } catch { /* Ignore unreadable batch manifests. */ }
+  }
+
+  // 5. Meeting activity is historical evidence only: it cannot create live agents.
   const meetingFiles = [...new Set([
     join(dirname(opts.runtimeDir), 'gemini.md'),
     ...discoverMeetingFiles(opts.home),
@@ -330,42 +369,6 @@ export function collectLiveOfficeState(opts: {
           text: shortText(item.body), source: 'gemini.md'});
       }
     } catch { /* Ignore unreadable meeting file. */ }
-  }
-
-  // 5. Batch manifests are historical/work evidence, not a registry connection.
-  const answersDir = join(opts.runtimeDir, 'chatgpt-answers');
-  if (existsSync(answersDir)) {
-    try {
-      const manifests = readdirSync(answersDir).filter(f => f.includes('-batch-') && f.endsWith('.json'))
-        .flatMap(f => {try {return [{f, mtime: statSync(join(answersDir, f)).mtimeMs}];} catch {return [];}})
-        .sort((a, b) => b.mtime - a.mtime).slice(0, 2);
-      const cutoff = Date.now() - 2 * 3600_000;
-      for (const {f, mtime} of manifests) {
-        if (mtime < cutoff) continue;
-        const data = JSON.parse(readFileSync(join(answersDir, f), 'utf8')) as {
-          task?: string; meetingFile?: string; identity?: string;
-          items?: Array<{thread: string; conversationId: string; messageId: string}>;
-        };
-        const project = canonicalProject(data.meetingFile ? dirname(data.meetingFile) : undefined);
-        if (!project) continue;
-        const identity = nonempty(data.identity) ? data.identity : explicitIdentity;
-        const stillRunning = !existsSync(join(answersDir, f.replace(/\.json$/, '-summary.md')));
-        const ts = new Date(mtime).toTimeString().slice(0, 5);
-        for (const it of (data.items ?? []).slice(0, 10)) {
-          if (!nonempty(it.conversationId)) continue;
-          const id = officeId('batch-conversation', identity, project, 'chatgpt', undefined, it.conversationId);
-          track({
-            id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
-            sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
-            projectName: projectTag(project), projectPath: project,
-            chatId: it.conversationId, online: false, resting: false, busy: stillRunning,
-            currentTask: (stillRunning ? 'Đang chạy lô ' : 'Đã xong lô ') + (data.task ?? '') + ': ' + it.thread,
-          }, identity !== undefined ? [it.conversationId] : undefined);
-          addEvent(project, {ts, from: UNKNOWN, to: id, kind: 'handoff',
-            text: shortText('Phát lô ChatGPT (' + (data.task ?? 'batch') + '): ' + it.thread), source: 'batch'});
-        }
-      }
-    } catch { /* Ignore unreadable batch manifests. */ }
   }
 
   // 6. Legacy debug records contain no structured sender identity or target
