@@ -316,10 +316,10 @@ export function codexDaemonSocketPath(
 
     // Recheck link, target, owner and home after process inspection to detect
     // symlink replacement, target replacement, PID reuse, or a changed owner.
-    if (!ownedDirectory(home, uid) || !ownedDirectory(runtime, uid) ||
-        !socketSnapshotUnchanged(path, uid, before)) return null;
-    return socketOwner(before.targetPath, uid) === pid &&
-      processMatchesHome(pid, home, homes.desktop, accountHome, uid) ? path : null;
+    if (socketOwner(before.targetPath, uid) !== pid ||
+        !processMatchesHome(pid, home, homes.desktop, accountHome, uid)) return null;
+    return ownedDirectory(home, uid) && ownedDirectory(runtime, uid) &&
+      socketSnapshotUnchanged(path, uid, before) ? path : null;
   } catch {
     return null;
   }
