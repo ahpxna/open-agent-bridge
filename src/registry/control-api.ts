@@ -1,6 +1,6 @@
 import express, {type Express, type Request, type Response} from 'express';
 import {homedir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {existsSync, readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -12,10 +12,12 @@ import {buildWorkerStatus} from '../gemini-web/worker-status.js';
 import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, enrichPromptWithAutoTool, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
 import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.js';
 import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
-import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
+import {classifyRegistrationBossRole, resolveCodexThreadOrigin} from '../gemini-web/session-router.js';
+import {canonicalize} from '../gemini-web/codex-policy.js';
+import {meetingRoom} from '../gemini-web/meeting-watch.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
-import {readCompany} from '../gemini-web/company-roster.js';
+import {normalizeBossId, readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
@@ -490,7 +492,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       guide: AI_BLACKBOX_GUIDE,
     };
   });
-  write('/company/chair', req => {
+  write('/company/chair', async req => {
     const input = z.object({
       action: z.enum(['set', 'rest', 'unrest']),
       role: bossRoleSchema,
@@ -517,9 +519,72 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       if (!checked.ok) throw Error(checked.detail);
     }
     if (input.action === 'set') {
-      const targetId = (input.sessionId ?? input.id ?? '').trim();
-      const targetProject = (input.project ?? input.projectPath)?.trim();
-      return {ok: true, state: company.setChair(role, targetId, targetProject)};
+      const targetId = normalizeBossId(role, input.sessionId ?? input.id ?? '');
+      if (input.id !== undefined && normalizeBossId(role, input.id) !== targetId) {
+        throw Error('id và sessionId không khớp');
+      }
+      if (!input.projectPath || !isAbsolute(input.projectPath) || !input.project ||
+          (input.project !== 'all' && !isAbsolute(input.project))) {
+        throw Error('Chọn phiên có projectPath tuyệt đối và phạm vi Chair rõ ràng');
+      }
+      // Company state is shared and stores only role/id, not an identity namespace.
+      if (input.identity !== 'global') throw Error('Chair chỉ hỗ trợ phiên thuộc identity global');
+      const targetPath = canonicalize(input.projectPath);
+      const globalScope = input.project === 'all';
+      if (!globalScope && canonicalize(input.project) !== targetPath) {
+        throw Error('Phạm vi dự án không khớp projectPath của phiên');
+      }
+      if (!expectedTwin && (input.codexTwin !== undefined || input.codexHome !== undefined)) {
+        throw Error('Vai trò này không có Codex twin/home');
+      }
+
+      if (role === 'gemini') {
+        // Native route titles and default roster fallbacks are not exact chat bindings.
+        const bound = Object.entries(readCompany(runtime).projects).some(([path, roles]) =>
+          isAbsolute(path) && canonicalize(path) === targetPath &&
+          typeof roles.gemini === 'string' &&
+          /^(?:c_)?[0-9a-f]{16}$/i.test(roles.gemini) &&
+          normalizeBossId('gemini', roles.gemini) === targetId);
+        if (!bound || input.agentId !== undefined) {
+          throw Error('Không có binding Gemini chính xác cho phiên và dự án đã chọn');
+        }
+      } else {
+        const candidates = (await clients()).flatMap(a => {
+          if ((a.identity ?? 'global') !== input.identity || !isAbsolute(a.projectPath) ||
+              a.agentId === 'codex-progress-tracker') return [];
+          const cls = classifyRegistrationBossRole(a);
+          if (!cls.ok || cls.role !== role || cls.sessionId.toLowerCase() !== targetId) return [];
+          return [{a, cls}];
+        });
+        const exact = candidates.filter(({a}) => canonicalize(a.projectPath) === targetPath &&
+          (input.agentId === undefined || a.agentId === input.agentId));
+        if (exact.length !== 1) throw Error('Không có registration duy nhất khớp phiên, vai trò, identity và dự án');
+        const {a, cls} = exact[0]!;
+        if (expectedTwin) {
+          const checked = validateCodexTwinHome(expectedTwin, input.codexHome);
+          if (!checked.ok) throw Error(checked.detail);
+          const origin = resolveCodexThreadOrigin(targetId);
+          if (cls.twin !== expectedTwin || cls.home !== checked.home || origin.status !== 'resolved' ||
+              origin.twin !== cls.twin || origin.home !== cls.home || canonicalize(origin.cwd) !== targetPath) {
+            throw Error('Không xác minh được Codex twin/home và project của phiên');
+          }
+        }
+        const room = meetingRoom(targetPath);
+        const competing = candidates.filter(({a: other}) => globalScope ||
+          (room ? meetingRoom(other.projectPath) === room : canonicalize(other.projectPath) === targetPath));
+        if (competing.length !== 1 || (!globalScope && a.entryType !== 'client')) {
+          throw Error('Không thể lưu Chair duy nhất với binding này');
+        }
+      }
+
+      if (!globalScope && role === 'claude') {
+        throw Error('Relay chưa hỗ trợ Claude Chair theo dự án; chỉ có thể chọn phạm vi mặc định toàn công ty');
+      }
+      // Relay and Gemini wake look up projectChairs by dirname(meetingFile).
+      const room = globalScope ? undefined : meetingRoom(targetPath);
+      if (!globalScope && !room) throw Error('Dự án không có phòng họp gemini.md được relay sử dụng');
+      const targetProject = room ? dirname(room) : 'all';
+      return {ok: true, scope: targetProject, state: company.setChair(role, targetId, targetProject)};
     }
     return {ok: true, state: company.setResting(role, input.action === 'rest')};
   });

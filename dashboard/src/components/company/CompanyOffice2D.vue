@@ -84,7 +84,7 @@
             <button
               v-if="canSetChair(selectedChar) && selectedChar.roleLabel !== 'CHAIR'"
               class="pa-btn-sm pa-btn-gold"
-              title="Đặt agent này làm Chair"
+              title="Đặt phiên này làm Chair phòng họp dự án"
               @click="requestChair(selectedChar)"
               :disabled="props.chairSending"
             >
@@ -787,13 +787,18 @@ function onStageLeave() {
 }
 
 function canSetChair(a: LiveOfficeAgent): boolean {
-  return !!verifiedEndpoint(a)?.bossRole;
+  const endpoint = verifiedEndpoint(a);
+  // The office throne is a project assignment, not the global default.
+  return !!endpoint?.bossRole && endpoint.bossRole !== "claude" &&
+    endpoint.identity === "global" && (endpoint.bossRole === "gemini"
+      ? /^(?:c_)?[0-9a-f]{16}$/i.test(endpoint.sessionId)
+      : !!endpoint.agentId);
 }
 
 function requestChair(candidate: OfficeChar) {
   if (props.chairSending) return;
   const target = resolveChar(candidate.id);
-  if (!target || !sameBinding(candidate, target) || target.roleLabel === "CHAIR") return;
+  if (!target || !sameBinding(candidate, target) || target.roleLabel === "CHAIR" || !canSetChair(target)) return;
   const endpoint = verifiedEndpoint(target);
   if (!endpoint?.bossRole) return;
   emit("set-chair", {

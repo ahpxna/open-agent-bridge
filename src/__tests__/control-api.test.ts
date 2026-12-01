@@ -83,6 +83,23 @@ async function fixture() {
 }
 
 describe('local control boundary', () => {
+  it('rejects a chair from another project without changing state or resting roles', async () => {
+    const f = await fixture();
+    const wrong = join(f.root, 'other');
+    mkdirSync(wrong);
+    writeFileSync(join(wrong, 'gemini.md'), '# Meeting');
+    writeFileSync(join(f.runtime, 'company.json'), JSON.stringify({
+      default: {}, projects: {[f.project]: {gemini: 'c_0123456789abcdef'}},
+    }));
+    const response = await f.request('/company/chair', {
+      action: 'set', role: 'gemini', id: 'c_0123456789abcdef',
+      sessionId: 'c_0123456789abcdef', identity: 'global', project: wrong, projectPath: wrong,
+    });
+    expect(response.status).toBe(400);
+    expect(response.body.error).toContain('binding Gemini');
+    expect(existsSync(join(f.runtime, 'company-state.json'))).toBe(false);
+    expect(existsSync(join(f.runtime, 'logs', 'company-router.jsonl'))).toBe(false);
+  });
   it('requires same-origin page to fetch token; rejects cross-origin reads and writes and DNS rebinding', async () => {
     const f = await fixture();
     for (const headers of [{'sec-fetch-site': 'cross-site'}, {'sec-fetch-site': ''}, {origin: 'http://evil.example'}] as Record<string, string>[]) {
