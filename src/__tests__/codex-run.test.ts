@@ -24,7 +24,7 @@ function writeRollout(root:string,thread:string):void{
   const home=join(root,'codex'),cwd=realpathSync(root),today=new Date();
   const dir=join(home,'sessions',String(today.getFullYear()),String(today.getMonth()+1).padStart(2,'0'),String(today.getDate()).padStart(2,'0'));
   mkdirSync(dir,{recursive:true});
-  writeFileSync(join(dir,`rollout-${today.getTime()}-${thread}.jsonl`),JSON.stringify({type:'session_meta',payload:{id:thread,cwd}})+'\\n');
+  writeFileSync(join(dir,`rollout-${today.getTime()}-${thread}.jsonl`),JSON.stringify({type:'session_meta',payload:{id:thread,cwd}})+'\n');
 }
 const reading = (primary: number | null, secondary: number | null, extra: Partial<CodexRateReading> = {}): CodexRateReading =>
   ({at: 0, primary, secondary, primaryResetsAt: null, secondaryResetsAt: null, reached: false, ...extra});
