@@ -98,6 +98,7 @@ function parseMeetingFrom(line:string):Partial<MeetingTask>{
   if(declarations.length!==1)return participant;
 
   const selected=declarations[0];
+  if(!selected)return participant;
   if(selected.label.provider==='gemini')return {...participant,geminiChair:true,bossRole:'gemini'};
   if(selected.label.provider!=='claude'&&selected.label.provider!=='codex')return participant;
   // Every multi-hop chair must be bound to its exact session, never inferred by title or transcript.
