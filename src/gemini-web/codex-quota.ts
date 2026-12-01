@@ -46,10 +46,10 @@ export function latestCodexRateReading(since:number,home=codexDesktopHome()):Cod
   for(const y of dirs(root).filter(y=>/^\d{4}$/.test(y)&&y<=today.slice(0,4)))
     for(const m of dirs(join(root,y)).filter(m=>/^\d{2}$/.test(m)&&`${y}${m}`<=today.slice(0,6)))
       for(const d of dirs(join(root,y,m)).filter(d=>validSessionDay(y,m,d,today))){
-    try{for(const f of readdirSync(join(root,y,m,d),{withFileTypes:true}))if(f.isFile()&&f.name.endsWith('.jsonl')){
-      const path=join(root,y,m,d,f.name),s=statSync(path);if(s.mtimeMs>since)files.push({path,mtime:s.mtimeMs});
-    }}catch{/* a rollout may disappear during rotation */}
-  }
+        try{for(const f of readdirSync(join(root,y,m,d),{withFileTypes:true}))if(f.isFile()&&f.name.endsWith('.jsonl')){
+          const path=join(root,y,m,d,f.name),s=statSync(path);if(s.mtimeMs>since)files.push({path,mtime:s.mtimeMs});
+        }}catch{/* a rollout may disappear during rotation */}
+      }
   let latest:CodexRateReading|null=null;
   for(const f of files.sort((a,b)=>b.mtime-a.mtime).slice(0,12)){
     let fd:number|undefined;
