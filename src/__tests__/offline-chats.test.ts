@@ -271,6 +271,7 @@ describe("ClientDirectory", () => {
       directory.record(orphan, 0);
       directory.enqueueOfflineMessage({messageId: "msg-orphan", conversationId: "conv-orphan", toAgentId: orphan.agentId, createdAt: now - 1_000});
       directory.record(agedOrphan, 0);
+      insert("msg-aged-orphan-conversation-activity", "conv-aged-orphan", now - 1_000);
       directory.enqueueOfflineMessage({messageId: "msg-aged-orphan", conversationId: "conv-aged-orphan", toAgentId: agedOrphan.agentId, createdAt: retentionCutoff - 1_000});
 
       insert("msg-terminal", "conv-terminal", now - 2_000);
@@ -284,7 +285,7 @@ describe("ClientDirectory", () => {
       expect(directory.isQueuedOffline("msg-valid")).toBe(true);
       expect(directory.isQueuedOffline("msg-expired")).toBe(false);
       expect(directory.isQueuedOffline("msg-stale")).toBe(false);
-      // Recent missing channel rows remain held; aged rows with no remaining conversation history expire.
+      // Recent missing channel rows remain held; aged missing messages expire even in active conversations.
       expect(directory.isQueuedOffline("msg-orphan")).toBe(true);
       expect(directory.isQueuedOffline("msg-aged-orphan")).toBe(false);
       expect(directory.findOfflineById(valid.agentId)).toBeDefined();
