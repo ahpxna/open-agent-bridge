@@ -915,24 +915,34 @@ def service_turn(root, port, creation_lock, pause, request, dispatch_lock=None):
 
 
 def serve(args):
-    with service_lease(args.profile), locked_profile(args.profile) as root:
-        pause = AskPause(root)
-        if not pause.reason:
-            try:
-                return serve_active(args, root, pause)
-            except Exception as exc:
-                kind = pause.reason or getattr(exc, "kind", None)
-                if kind not in AUTH_FAILURES:
-                    raise
-                pause.stop(kind)
-        with contextlib.closing(open_db(root)) as db:
-            abandon_pending(db, pause.reason)
-        # Remain discoverable and fail requests with the real cause, without a browser.
-        print(json.dumps({"ok": True, "paused": pause.reason}), flush=True)
+    paused_reason = None
+    profile_root = None
+    with service_lease(args.profile):
+        with locked_profile(args.profile) as root:
+            profile_root = root
+            pause = AskPause(root)
+            if not pause.reason:
+                try:
+                    return serve_active(args, root, pause)
+                except Exception as exc:
+                    kind = pause.reason or getattr(exc, "kind", None)
+                    if kind not in AUTH_FAILURES:
+                        raise
+                    pause.stop(kind)
+            paused_reason = pause.reason
+            with contextlib.closing(open_db(root)) as db:
+                abandon_pending(db, paused_reason)
+        # Browser is closed and owner.lock is released so `oab chatgpt doctor/login` can run cleanly.
+        # Remain discoverable and fail requests until auth-pause.json is cleared by explicit login.
+        print(json.dumps({"ok": True, "paused": paused_reason}), flush=True)
         for line in sys.stdin:
             request = json.loads(line)
+            if profile_root and AskPause(profile_root).reason is None:
+                print(json.dumps({"id": request["messageId"], "result": {
+                    "ok": False, "kind": "restarting_after_login"}}), flush=True)
+                return 0
             print(json.dumps({"id": request["messageId"], "result": {
-                "ok": False, "kind": pause.reason}}), flush=True)
+                "ok": False, "kind": paused_reason}}), flush=True)
     return 0
 
 
@@ -1022,7 +1032,10 @@ def run(args, request=None):
             return {"ok": True, "abandoned": count}
     from playwright.sync_api import sync_playwright
     transport_kind = select_transport()
-    with (service_lease(args.profile) if args.mode in ("login", "recover") else contextlib.nullcontext()), locked_profile(args.profile) as root:
+    # When the service is paused (browser closed, owner.lock released), allow explicit `login`
+    # without colliding on service_lease so the user never has to bootout launchd first.
+    need_lease = args.mode == "recover" or (args.mode == "login" and AskPause(ROOT / args.profile).reason is None)
+    with (service_lease(args.profile) if need_lease else contextlib.nullcontext()), locked_profile(args.profile) as root:
         pause = AskPause(root)
         if args.mode != "login":
             pause.check()

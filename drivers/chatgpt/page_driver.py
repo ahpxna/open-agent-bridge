@@ -198,9 +198,17 @@ PAGE_STATE_FN = r"""() => {
   const error = (tail.match(/(Something went wrong[^\n]{0,160}|There was an error generating a response[^\n]{0,80}|No response from ChatGPT[^\n]{0,100}|Network error[^\n]{0,80}|The message you submitted was too long[^\n]{0,120}|Unable to upload[^\n]{0,120}|[^\n]{0,60}failed to upload[^\n]{0,80})/i) || [null])[0];
   const full = /maximum (?:length|context)[^\n]{0,40}(?:conversation|chat)|conversation is too long|start a new chat to continue/i.test(tail);
   const notFound = /conversation not found|unable to load conversation|this conversation (?:was|has been) deleted|can[’']t load (?:this )?conversation/i.test(body.slice(0, 8000));
-  const loggedOut = !!(byText(/^log in$/i) && byText(/^sign up/i));
-  const challenge = /just a moment/i.test(document.title || '') || !!q('iframe[src*="challenges.cloudflare.com"]')
-    || /verify you are human/i.test(body.slice(0, 4000));
+  const hasComposer = !!composer && visible(composer);
+  const cfFrame = qa('iframe[src*="challenges.cloudflare.com"]').some((f) => {
+    if (!visible(f)) return false;
+    const r = f.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  });
+  const loggedOut = !hasComposer && !!(byText(/^log in$/i) && byText(/^sign up/i));
+  const challenge = !hasComposer && (
+    /just a moment/i.test(document.title || '') || cfFrame
+    || /verify you are human/i.test(body.slice(0, 4000))
+  );
   const attachRow = composer && composer.closest('form');
   const chips = chipsIn(attachRow);
   const uploading = !!(attachRow && (attachRow.querySelector('[role="progressbar"], circle[stroke-dasharray], [class*="spinner" i], [class*="loading" i]')));
