@@ -141,6 +141,15 @@ it('rejects a home outside the configured Desktop/CLI pair without touching auth
   expect(result).toMatchObject({switched:false,reason:expect.stringContaining('not a configured Desktop or CLI home')});
   expect(f.live()).toBe(before);expect(savedCodexAccounts(f.home)).toEqual([]);
 });
+it('does not hold the selected-home lease while the user completes isolated sign-in',async()=>{
+  const f=fixture(login('acct-a',{allowed:false,primary:100}));vi.stubEnv('FAKE_LOGIN',login('acct-b'));
+  let leaseWasFree=false;
+  await addCodexAccount(f.bin,async()=>{
+    const queue=new CodexResumeQueue(f.statePath),token=queue.acquireHomeRun(f.home);
+    leaseWasFree=!!token;if(token)queue.releaseHomeRun(f.home,token);queue.close();
+  },f.home,5000);
+  expect(leaseWasFree).toBe(true);expect(savedCodexAccounts(f.home).map(a=>a.id)).toContain('acct-b');
+});
 it('keeps saved auth read-only during quota/list reads',async()=>{
   const f=fixture(login('acct-a',{allowed:false,primary:100}));await f.add(login('acct-b',{refresh:true}));
   const before=f.saved('acct-b'),quotas=await codexAccountQuotas(f.bin,f.home,'acct-a');

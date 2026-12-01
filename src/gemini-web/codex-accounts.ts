@@ -219,27 +219,27 @@ export async function switchCodexAccount(binary:string,target?:string,home=codex
 /** Signs a ChatGPT account into Codex in a throwaway CODEX_HOME (the active login stays as it
  * is) and saves it. openUrl shows Codex's sign-in page. */
 export async function addCodexAccount(binary:string,openUrl:(url:string)=>Promise<void>,home=codexHome(),waitMs=600_000):Promise<CodexAccount>{
-  const selected=configuredHome(home),lease=acquireHomeRun(selected);
-  if(!lease)throw Error('Codex home already has an active bridge writer');
+  const selected=configuredHome(home);
+  await saveActiveCodexAccount(binary,selected).catch(()=>null);
+  ensureDir(selected);const tmp=mkdtempSync(join(accountsDir(selected),'.login-'));
   try{
-    await saveActiveCodexAccountUnderLease(binary,selected).catch(()=>null);
-    ensureDir(selected);const tmp=mkdtempSync(join(accountsDir(selected),'.login-'));
+    const s=await openCodexAppServer(binary,{home:tmp,config:[FILE_STORE]});if(!s)throw Error('Codex app-server could not start');
+    let account:CodexAccount|null=null;
     try{
-      const s=await openCodexAppServer(binary,{home:tmp,config:[FILE_STORE]});if(!s)throw Error('Codex app-server could not start');
-      let account:CodexAccount|null=null;
-      try{
-        const start=await s.call('account/login/start',{type:'chatgpt'}) as {authUrl?:string}|null;
-        if(!start?.authUrl)throw Error('Codex did not return a sign-in link');
-        await openUrl(start.authUrl);
-        const done=await s.notification('account/login/completed',waitMs) as {success?:boolean;error?:string|null}|null;
-        if(!done?.success)throw Error(`sign-in did not finish${done?.error?`: ${done.error}`:''}`);
-        account=await readCodexAccount(s);
-      }finally{await s.close();}
-      if(!account)throw Error('Codex signed in but reported no ChatGPT account');
-      const login=join(tmp,'auth.json');if(!wholeLogin(login))throw Error('Codex did not write the new login to auth.json');
-      remember(selected,account,login);return account;
-    }finally{moveToTrash(tmp);}
-  }finally{releaseHomeRun(lease);}
+      const start=await s.call('account/login/start',{type:'chatgpt'}) as {authUrl?:string}|null;
+      if(!start?.authUrl)throw Error('Codex did not return a sign-in link');
+      await openUrl(start.authUrl);
+      const done=await s.notification('account/login/completed',waitMs) as {success?:boolean;error?:string|null}|null;
+      if(!done?.success)throw Error(`sign-in did not finish${done?.error?`: ${done.error}`:''}`);
+      account=await readCodexAccount(s);
+    }finally{await s.close();}
+    if(!account)throw Error('Codex signed in but reported no ChatGPT account');
+    const login=join(tmp,'auth.json');if(!wholeLogin(login))throw Error('Codex did not write the new login to auth.json');
+    const lease=acquireHomeRun(selected);
+    if(!lease)throw Error('Codex home became busy before saving the new account; retry after the active writer finishes');
+    try{remember(selected,account,login);}finally{releaseHomeRun(lease);}
+    return account;
+  }finally{moveToTrash(tmp);}
 }
 
 const esc=(s:string)=>s.replace(/\\/g,'\\\\').replace(/"/g,'\\"').replace(/\n/g,'\\n');
