@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process';
 import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -103,7 +104,7 @@ describe('Codex desktop and CLI twins', () => {
       const refused = result(0, 'done');
       expect(await runCodex(['--json', 'go'], {cwd: h.root, statePath, now: () => now, exec: refused, claudeContact: async () => null, progressDir: join(h.root, 'p'), twin: 'cli', reading: () => null})).toBe(75);
       expect(refused).not.toHaveBeenCalled();
-    } finally { quiet.forEach(s => s.mockRestore()); }
+    } finally { for (const spy of quiet) spy.mockRestore(); }
     expect(existsSync(join(h.cli, 'auth.json'))).toBe(true);
   });
 
@@ -179,16 +180,55 @@ describe('Codex desktop and CLI twins', () => {
     expect(store.get(realCliId)?.agentId).toBe(realCliId);
 
     // R2: ClientDirectory keeps both twins & identities distinct and never lets Desktop steal CLI offline messages.
-    const dir = new ClientDirectory(join(h.root, 'dir.sqlite'), {discovery: false});
+    const dir = new ClientDirectory(':memory:', {discovery: false});
     try {
       dir.record(desktopEntry, 1);
       dir.record(cliEntry, 2);
       const off = dir.offline(new Set());
       expect(off.map(c => c.agentId).sort()).toEqual([realCliId, realDesktopId].sort());
       expect(dir.findOfflineById(realDesktopId)?.agentId).toBe(realDesktopId);
+      const desktopClaim = {agentId: realDesktopId, provider: 'codex' as const, sessionId: bothId, codexTwin: 'desktop' as const, codexHome: h.desktop, cwd: h.root, identity: 'global'};
+      const cliClaim = {...desktopClaim, agentId: realCliId, codexTwin: 'cli' as const, codexHome: h.cli};
+
+      // A session key (bare OR scoped) never substitutes for an explicit destination.
+      dir.enqueueOfflineMessage({messageId: 'm-unresolved', conversationId: 'conv-1', toAgentId: 'old-unresolved-target', sessionKey: `codex:${bothId}`, createdAt: 8});
+      dir.enqueueOfflineMessage({messageId: 'm-expired', conversationId: 'conv-1', toAgentId: 'expired-other-identity-target', sessionKey: `codex:desktop:${bothId}`, createdAt: 9});
+      dir.enqueueOfflineMessage({messageId: 'm-desktop-only', conversationId: 'conv-1', toAgentId: realDesktopId, sessionKey: `codex:desktop:${bothId}`, createdAt: 9});
+      const legacyClaim = {agentId: 'legacy-caller', provider: 'codex' as const, sessionId: bothId, cwd: h.root, identity: 'global'};
+      expect(dir.claimOfflineMessages(legacyClaim)).toEqual([]);
+      // A truly unbound legacy caller stays held. The exact registered Desktop ID supplies
+      // its verified twin/home when a SessionStart hook omits those optional fields.
+      expect(dir.claimOfflineMessages({...desktopClaim, codexHome: h.cli})).toEqual([]);
+      expect(dir.claimOfflineMessages({...desktopClaim, identity: 'other'})).toEqual([]);
+      expect(dir.claimOfflineMessages({...legacyClaim, agentId: realLegacyId}).map(r => r.messageId)).toEqual(['m-desktop-only']);
+      expect(dir.claimOfflineMessages(desktopClaim)).toEqual([]);
+      dir.enqueueOfflineMessage({messageId: 'm-unregistered-agent', conversationId: 'conv-1', toAgentId: 'unregistered-codex', sessionKey: `codex:desktop:${bothId}`, createdAt: 9});
+      expect(dir.claimOfflineMessages({...desktopClaim, agentId: 'unregistered-codex'})).toEqual([]);
+      expect(dir.isQueuedOffline('m-unregistered-agent')).toBe(true);
+      expect(dir.isQueuedOffline('m-unresolved')).toBe(true);
+      expect(dir.isQueuedOffline('m-expired')).toBe(true);
+
       dir.enqueueOfflineMessage({messageId: 'm-cli-only', conversationId: 'conv-1', toAgentId: realCliId, sessionKey: `codex:${bothId}`, createdAt: 10});
       expect(dir.claimOfflineMessages({agentId: realDesktopId, provider: 'codex', sessionId: bothId, codexTwin: 'desktop', cwd: h.root, identity: 'global'})).toEqual([]);
       expect(dir.claimOfflineMessages({agentId: realCliId, provider: 'codex', sessionId: bothId, codexTwin: 'cli', cwd: h.root, identity: 'global'}).map(r => r.messageId)).toEqual(['m-cli-only']);
+      expect(dir.claimOfflineMessages(cliClaim)).toEqual([]);
+      expect(dir.isQueuedOffline('m-unresolved')).toBe(true);
+      expect(dir.isQueuedOffline('m-expired')).toBe(true);
+
+      // A reconnect under a different generated ID retains the old binding until delivery.
+      const movedCwd = join(h.root, 'moved');
+      const movedId = buildStableClientAgentId('codex-mcp-client', movedCwd, 'global', bothId, 'desktop');
+      dir.enqueueOfflineMessage({messageId: 'm-reconnect', conversationId: 'conv-1', toAgentId: realDesktopId, sessionKey: `codex:desktop:${bothId}`, createdAt: 11});
+      dir.record({...desktopEntry, agentId: movedId, projectPath: movedCwd}, 5);
+      const movedClaim = {...desktopClaim, agentId: movedId, cwd: movedCwd, codexHome: h.desktop + '/../desktop'};
+      expect(dir.claimOfflineMessages({...movedClaim, codexHome: h.cli})).toEqual([]);
+      expect(dir.claimOfflineMessages(cliClaim)).toEqual([]);
+      // A matching UUID/home/twin is not enough to move a destination to an unrelated folder.
+      expect(dir.claimOfflineMessages(movedClaim)).toEqual([]);
+      expect(dir.isQueuedOffline('m-reconnect')).toBe(true);
+      expect(dir.isQueuedOffline('m-unresolved')).toBe(true);
+      expect(dir.isQueuedOffline('m-expired')).toBe(true);
+
       // Same twin/UUID under two different identities must not evict each other.
       const idA = buildStableClientAgentId('codex-mcp-client', h.root, 'project-a', desktopId, 'desktop');
       const idB = buildStableClientAgentId('codex-mcp-client', h.root, 'project-b', desktopId, 'desktop');
@@ -196,6 +236,42 @@ describe('Codex desktop and CLI twins', () => {
       dir.record({...desktopEntry, agentId: idB, identity: 'project-b', sessionContext: {provider: 'codex', sessionId: desktopId, codexTwin: 'desktop', codexHome: h.desktop}}, 4);
       expect(dir.offline(new Set(), 'project-a').map(c => c.agentId)).toEqual([idA]);
       expect(dir.offline(new Set(), 'project-b').map(c => c.agentId)).toEqual([idB]);
+
+      // Same identity/session/twin/home but different projects cannot claim each other's targets.
+      const projectA = join(h.root, 'project-a');
+      const projectB = join(h.root, 'project-b');
+      mkdirSync(projectA);
+      mkdirSync(projectB);
+      const projectAId = buildStableClientAgentId('codex-mcp-client', projectA, 'global', desktopId, 'desktop');
+      const projectBId = buildStableClientAgentId('codex-mcp-client', projectB, 'global', desktopId, 'desktop');
+      const projectContext = {provider: 'codex' as const, sessionId: desktopId, codexTwin: 'desktop' as const, codexHome: h.desktop};
+      dir.record({...desktopEntry, agentId: projectAId, projectPath: projectA, identity: 'global', sessionContext: projectContext}, 5);
+      dir.enqueueOfflineMessage({messageId: 'm-project-a', conversationId: 'conv-1', toAgentId: projectAId, sessionKey: `codex:desktop:${desktopId}`, createdAt: 12});
+      dir.record({...desktopEntry, agentId: projectBId, projectPath: projectB, identity: 'global', sessionContext: projectContext}, 6);
+      const projectBClaim = {...desktopClaim, agentId: projectBId, sessionId: desktopId, cwd: projectB};
+      expect(dir.claimOfflineMessages(projectBClaim)).toEqual([]);
+      expect(dir.isQueuedOffline('m-project-a')).toBe(true);
+      expect(dir.claimOfflineMessages({...projectBClaim, agentId: projectAId, cwd: projectA}).map(r => r.messageId)).toEqual(['m-project-a']);
+
+      // A real linked worktree is an explicitly verified origin relationship, so it may reconnect.
+      const gitProject = join(h.root, 'git-project');
+      const gitWorktree = join(h.root, 'git-project-worktree');
+      mkdirSync(gitProject);
+      const git = (...args: string[]) => execFileSync('git', [
+        '-C', gitProject, '-c', 'user.email=test@example.com', '-c', 'user.name=Test', ...args,
+      ], {stdio: 'ignore'});
+      git('init', '-q');
+      git('commit', '-q', '--allow-empty', '-m', 'init');
+      git('worktree', 'add', '-q', gitWorktree);
+      const originSessionId = '55555555-5555-4555-8555-555555555555';
+      const originId = buildStableClientAgentId('codex-mcp-client', gitProject, 'global', originSessionId, 'desktop');
+      const worktreeId = buildStableClientAgentId('codex-mcp-client', gitWorktree, 'global', originSessionId, 'desktop');
+      const originContext = {...projectContext, sessionId: originSessionId};
+      dir.record({...desktopEntry, agentId: originId, projectPath: gitProject, identity: 'global', sessionContext: originContext}, 7);
+      dir.enqueueOfflineMessage({messageId: 'm-worktree-origin', conversationId: 'conv-1', toAgentId: originId, sessionKey: `codex:desktop:${originSessionId}`, createdAt: 13});
+      dir.record({...desktopEntry, agentId: worktreeId, projectPath: gitWorktree, originPath: gitProject, identity: 'global', sessionContext: originContext}, 8);
+      const worktreeClaim = {...desktopClaim, agentId: worktreeId, sessionId: originSessionId, cwd: gitWorktree};
+      expect(dir.claimOfflineMessages(worktreeClaim).map(r => r.messageId)).toEqual(['m-worktree-origin']);
     } finally {
       dir.close();
     }

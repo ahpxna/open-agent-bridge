@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
@@ -180,6 +181,22 @@ describe("ClientDirectory", () => {
     expect(directory.offline(new Set(), "team").map((c) => c.agentId)).toEqual(["client-claude-code-team"]);
   });
 
+  it("delivers verified Claude reconnects once without claiming an unknown explicit target", () => {
+    const session = { provider: "claude" as const, sessionId: "11111111-1111-4111-8111-111111111111" };
+    const sessionKey = `claude:${session.sessionId}`;
+    const oldId = "client-claude-code-old";
+    const newId = "client-claude-code-new";
+    directory.record(chat(oldId, "/w/appos", { sessionContext: session }), 100);
+    directory.enqueueOfflineMessage({ messageId: "known", conversationId: "conv", toAgentId: oldId, sessionKey, createdAt: 101 });
+    directory.enqueueOfflineMessage({ messageId: "unknown", conversationId: "conv", toAgentId: "unknown-target", sessionKey, createdAt: 102 });
+    directory.record(chat(newId, "/w/appos/moved", { sessionContext: session }), 200);
+    expect(directory.offline(new Set(), "global").map(c => c.agentId)).toEqual([newId]);
+    const claim = { agentId: newId, ...session, identity: "global" };
+    expect(directory.claimOfflineMessages(claim).map(r => r.messageId)).toEqual(["known"]);
+    expect(directory.claimOfflineMessages(claim)).toEqual([]);
+    expect(directory.isQueuedOffline("unknown")).toBe(true);
+  });
+
   it("notes the last time a chat was seen, at most every ten minutes unless forced, and forgets old chats", () => {
     directory.record(chat("client-claude-code-a", "/w/a"), 0);
     directory.touch("client-claude-code-a", 60_000);
@@ -190,6 +207,95 @@ describe("ClientDirectory", () => {
     expect(directory.offline(new Set())[0]?.lastHeartbeat).toBe(661_000);
     expect(directory.prune(700_000)).toBe(1);
     expect(directory.offline(new Set())).toEqual([]);
+  });
+
+  it("preserves pending bindings and only prunes queue rows with expired channel evidence", () => {
+    const db = new DatabaseSync(join(dir, "registry.sqlite"));
+    try {
+      db.exec(`
+        CREATE TABLE channel_messages (
+          message_id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          payload_json TEXT NOT NULL
+        )
+      `);
+      const insertMessage = db.prepare(
+        "INSERT INTO channel_messages (message_id, conversation_id, created_at, payload_json) VALUES (?, ?, ?, ?)",
+      );
+      const now = Date.now();
+      const retentionCutoff = now - 30 * 24 * 60 * 60_000;
+      const session = {
+        provider: "codex" as const,
+        sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        codexTwin: "desktop" as const,
+        codexHome: "/tmp/codex-desktop",
+      };
+      const valid = chat("client-codex-valid", "/w/valid", {
+        clientInfo: {clientName: "codex-mcp-client", clientVersion: "1"},
+        sessionContext: session,
+      });
+      const expired = chat("client-codex-expired", "/w/expired", {
+        clientInfo: {clientName: "codex-mcp-client", clientVersion: "1"},
+        sessionContext: {...session, sessionId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
+      });
+      const stale = chat("client-codex-stale", "/w/stale", {
+        clientInfo: {clientName: "codex-mcp-client", clientVersion: "1"},
+        sessionContext: {...session, sessionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc"},
+      });
+      const orphan = chat("client-codex-orphan", "/w/orphan", {
+        clientInfo: {clientName: "codex-mcp-client", clientVersion: "1"},
+        sessionContext: {...session, sessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd"},
+      });
+      const agedOrphan = chat("client-codex-aged-orphan", "/w/aged-orphan", {
+        clientInfo: {clientName: "codex-mcp-client", clientVersion: "1"},
+        sessionContext: {...session, sessionId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"},
+      });
+      const insert = (messageId: string, conversationId: string, createdAt: number, expiresAt?: number) => {
+        const payload = {messageId, conversationId, createdAt, expiresAt};
+        insertMessage.run(messageId, conversationId, createdAt, JSON.stringify(payload));
+      };
+
+      directory.record(valid, 0);
+      insert("msg-valid", "conv-valid", now - 1_000, now + 60_000);
+      directory.enqueueOfflineMessage({messageId: "msg-valid", conversationId: "conv-valid", toAgentId: valid.agentId, createdAt: now - 1_000});
+
+      directory.record(expired, 0);
+      insert("msg-expired", "conv-expired", now - 1_000, now - 1);
+      directory.enqueueOfflineMessage({messageId: "msg-expired", conversationId: "conv-expired", toAgentId: expired.agentId, createdAt: now - 1_000});
+
+      directory.record(stale, 0);
+      insert("msg-stale", "conv-stale", retentionCutoff - 1_000);
+      directory.enqueueOfflineMessage({messageId: "msg-stale", conversationId: "conv-stale", toAgentId: stale.agentId, createdAt: retentionCutoff - 1_000});
+
+      directory.record(orphan, 0);
+      directory.enqueueOfflineMessage({messageId: "msg-orphan", conversationId: "conv-orphan", toAgentId: orphan.agentId, createdAt: now - 1_000});
+      directory.record(agedOrphan, 0);
+      insert("msg-aged-orphan-conversation-activity", "conv-aged-orphan", now - 1_000);
+      directory.enqueueOfflineMessage({messageId: "msg-aged-orphan", conversationId: "conv-aged-orphan", toAgentId: agedOrphan.agentId, createdAt: retentionCutoff - 1_000});
+
+      insert("msg-terminal", "conv-terminal", now - 2_000);
+      directory.enqueueOfflineMessage({messageId: "msg-terminal", conversationId: "conv-terminal", toAgentId: orphan.agentId, createdAt: now - 2_000});
+      directory.enqueueOfflineMessage({messageId: "msg-terminal-orphan", conversationId: "conv-terminal", toAgentId: orphan.agentId, createdAt: now - 2_000});
+      expect(directory.pruneOfflineMessagesForConversations(["conv-terminal"])).toBe(1);
+      expect(directory.isQueuedOffline("msg-terminal")).toBe(false);
+      expect(directory.isQueuedOffline("msg-terminal-orphan")).toBe(true);
+
+      expect(directory.prune(retentionCutoff, retentionCutoff)).toBe(3);
+      expect(directory.isQueuedOffline("msg-valid")).toBe(true);
+      expect(directory.isQueuedOffline("msg-expired")).toBe(false);
+      expect(directory.isQueuedOffline("msg-stale")).toBe(false);
+      // Recent missing channel rows remain held; aged missing messages expire even in active conversations.
+      expect(directory.isQueuedOffline("msg-orphan")).toBe(true);
+      expect(directory.isQueuedOffline("msg-aged-orphan")).toBe(false);
+      expect(directory.findOfflineById(valid.agentId)).toBeDefined();
+      expect(directory.findOfflineById(expired.agentId)).toBeUndefined();
+      expect(directory.findOfflineById(stale.agentId)).toBeUndefined();
+      expect(directory.findOfflineById(orphan.agentId)).toBeDefined();
+      expect(directory.findOfflineById(agedOrphan.agentId)).toBeUndefined();
+    } finally {
+      db.close();
+    }
   });
 
   it("merges discovered never-registered chats with known_clients without duplicating known or live sessions", () => {
