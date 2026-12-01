@@ -1,7 +1,7 @@
 import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {CompanyInstincts, type InstinctHint} from './company-instincts.js';
-import type {BossRole} from './boss-roles.js';
+import {normalizeBossRole, type BossRole, type BossRoleAlias} from './boss-roles.js';
 
 export type {BossRole};
 export type StaffProvider = 'chatgpt' | 'gemini-chat';
@@ -58,9 +58,15 @@ export const BOSS_PROFILES: BossProfile[] = [
   },
   {
     role: 'codex',
-    name: 'Codex',
+    name: 'Codex Desktop',
     title: 'Quyết định cấp cao & Code khó',
     duties: 'Phụ Claude quyết định kiến trúc cấp cao, viết phần lõi khó, chạy lệnh hệ thống khi Gemini escalate.',
+  },
+  {
+    role: 'codex-cli',
+    name: 'Codex CLI',
+    title: 'Quyết định cấp cao & Code khó (CLI)',
+    duties: 'Nhận task và chạy lệnh độc lập với Codex Desktop, sử dụng phiên và tài khoản CLI riêng.',
   },
   {
     role: 'gemini',
@@ -201,6 +207,31 @@ export function matchStaffSlot(
   return {slot, reused: false, score: 0, tools};
 }
 
+/** Exact bridge client IDs or native session UUIDs; never a provider/role selector. */
+function isExactChairId(id: unknown): id is string {
+  return typeof id === 'string' &&
+    (/^c_[0-9a-f]{16}$/i.test(id) ||
+     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id));
+}
+
+function requireBossRole(raw: unknown): BossRole {
+  const role = typeof raw === 'string' ? normalizeBossRole(raw) : undefined;
+  if (!role) throw Error('Invalid boss role');
+  return role;
+}
+
+function requireChairAssignment(value: unknown, scope: string): ChairAssignment {
+  if (!value || typeof value !== 'object') {
+    throw Error(`Chair unavailable: missing assignment for ${scope}`);
+  }
+  const {role: rawRole, id} = value as {role?: unknown; id?: unknown};
+  const role = typeof rawRole === 'string' ? normalizeBossRole(rawRole) : undefined;
+  if (!role || !isExactChairId(id)) {
+    throw Error(`Chair unavailable: invalid exact assignment for ${scope}`);
+  }
+  return {role, id};
+}
+
 const DEFAULT_STATE: CompanyState = {
   version: 1,
   poolSize: 100,
@@ -227,19 +258,28 @@ export class CompanyRouter {
   }
 
   readState(): CompanyState {
+    let raw: string;
     try {
-      const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as Partial<CompanyState>;
-      return {
-        version: 1,
-        poolSize: parsed.poolSize ?? 100,
-        defaultChair: parsed.defaultChair ?? structuredClone(DEFAULT_STATE.defaultChair),
-        projectChairs: parsed.projectChairs ?? structuredClone(DEFAULT_STATE.projectChairs),
-        resting: Array.isArray(parsed.resting) ? parsed.resting : [...DEFAULT_STATE.resting],
-        staff: Array.isArray(parsed.staff) ? parsed.staff : [],
-      };
-    } catch {
-      return structuredClone(DEFAULT_STATE);
+      raw = readFileSync(this.statePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return structuredClone(DEFAULT_STATE);
+      throw error;
     }
+    const parsed = JSON.parse(raw) as Partial<CompanyState>;
+    const projectChairs = Object.fromEntries(
+      Object.entries(parsed.projectChairs ?? {}).map(([project, chair]) =>
+        [project, requireChairAssignment(chair, project)]),
+    );
+    return {
+      version: 1,
+      poolSize: parsed.poolSize ?? 100,
+      defaultChair: requireChairAssignment(parsed.defaultChair, 'default'),
+      projectChairs,
+      resting: Array.isArray(parsed.resting)
+        ? [...new Set(parsed.resting.map(requireBossRole))]
+        : [...DEFAULT_STATE.resting],
+      staff: Array.isArray(parsed.staff) ? parsed.staff : [],
+    };
   }
 
   private writeState(state: CompanyState): void {
@@ -275,36 +315,36 @@ export class CompanyRouter {
     }
   }
 
-  /** Resolves the active non-resting chair for a project in one place. */
+  /** Resolves the exact assigned chair, or fails closed; never selects another boss. */
   resolveChair(project?: string): ChairAssignment {
     const state = this.readState();
-    const resting = new Set(state.resting);
-    const candidate = (project && state.projectChairs[project]) || state.defaultChair;
-    if (!resting.has(candidate.role)) return candidate;
-    for (const fallback of ['gemini', 'codex', 'claude'] as BossRole[]) {
-      if (!resting.has(fallback)) return {role: fallback, id: state.defaultChair.role === fallback ? state.defaultChair.id : ''};
+    const candidate = project && Object.prototype.hasOwnProperty.call(state.projectChairs, project)
+      ? state.projectChairs[project]
+      : state.defaultChair;
+    if (state.resting.includes(candidate.role)) {
+      throw Error(`Chair unavailable: ${candidate.role} is resting`);
     }
     return candidate;
   }
 
-  setChair(role: BossRole, id: string, project?: string): CompanyState {
-    if (!id.trim()) throw Error('Chair requires an explicit chat ID');
+  setChair(rawRole: BossRoleAlias, id: string, project?: string): CompanyState {
+    const role = requireBossRole(rawRole);
+    if (!isExactChairId(id)) throw Error('Chair requires a valid exact chat ID');
     const state = this.readState();
     state.resting = state.resting.filter(r => r !== role);
     if (project && project !== 'all') {
-      state.projectChairs[project] = {role, id};
+      state.projectChairs = {...state.projectChairs, [project]: {role, id}};
     } else {
+      // Global default changes must not overwrite explicit project bindings.
       state.defaultChair = {role, id};
-      for (const p of Object.keys(state.projectChairs)) {
-        state.projectChairs[p] = {role, id};
-      }
     }
     this.writeState(state);
-    this.logDebug('chair_set', `chair → ${role}${id ? ` (${id})` : ''}`, project ?? 'all');
+    this.logDebug('chair_set', `chair → ${role} (${id})`, project ?? 'all');
     return state;
   }
 
-  setResting(role: BossRole, resting: boolean): CompanyState {
+  setResting(rawRole: BossRoleAlias, resting: boolean): CompanyState {
+    const role = requireBossRole(rawRole);
     const state = this.readState();
     const set = new Set(state.resting);
     if (resting) set.add(role);
