@@ -1,7 +1,8 @@
 import {appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {dirname, isAbsolute, join, realpathSync, resolve} from 'node:path';
 import {CompanyInstincts, type InstinctHint} from './company-instincts.js';
-import {normalizeBossRole, type BossRole, type BossRoleAlias} from './boss-roles.js';
+import {bossRoleToCodexTwin, normalizeBossRole, type BossRole, type BossRoleAlias} from './boss-roles.js';
+import {resolveCodexThreadOrigin, sameRepository} from './session-router.js';
 
 export type {BossRole};
 export type StaffProvider = 'chatgpt' | 'gemini-chat';
@@ -207,11 +208,17 @@ export function matchStaffSlot(
   return {slot, reused: false, score: 0, tools};
 }
 
-/** Exact bridge client IDs or native session UUIDs; never a provider/role selector. */
-function isExactChairId(id: unknown): id is string {
-  return typeof id === 'string' &&
-    (/^c_[0-9a-f]{16}$/i.test(id) ||
-     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id));
+/** Normalize exact provider IDs without accepting one provider's ID shape for another. */
+function normalizeChairId(role: BossRole, raw: unknown): string {
+  const id = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (role === 'gemini') {
+    if (!/^(?:c_)?[0-9a-f]{16}$/.test(id)) throw Error('Chair requires a valid exact Gemini chat ID');
+    return id.startsWith('c_') ? id : `c_${id}`;
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+    throw Error('Chair requires a valid exact session UUID');
+  }
+  return id;
 }
 
 function requireBossRole(raw: unknown): BossRole {
@@ -226,10 +233,43 @@ function requireChairAssignment(value: unknown, scope: string): ChairAssignment 
   }
   const {role: rawRole, id} = value as {role?: unknown; id?: unknown};
   const role = typeof rawRole === 'string' ? normalizeBossRole(rawRole) : undefined;
-  if (!role || !isExactChairId(id)) {
+  if (!role) throw Error(`Chair unavailable: invalid exact assignment for ${scope}`);
+  try {
+    return {role, id: normalizeChairId(role, id)};
+  } catch {
     throw Error(`Chair unavailable: invalid exact assignment for ${scope}`);
   }
-  return {role, id};
+}
+
+function canonicalProjectPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+/** Codex chairs must resolve to their own configured twin; an ID's UUID shape alone is not proof. */
+function requireChairTarget(assignment: ChairAssignment, project?: string): ChairAssignment {
+  const expectedTwin = bossRoleToCodexTwin(assignment.role);
+  if (!expectedTwin) return assignment;
+
+  const origin = resolveCodexThreadOrigin(assignment.id);
+  if (origin.status !== 'resolved') {
+    throw Error(`Chair unavailable: ${assignment.role} target ${assignment.id} is ${origin.status}: ${origin.reason}`);
+  }
+  if (origin.twin !== expectedTwin) {
+    throw Error(`Chair unavailable: ${assignment.role} target belongs to ${origin.twin} home (${origin.home}); expected ${expectedTwin}`);
+  }
+  if (project && isAbsolute(project)) {
+    const expectedProject = canonicalProjectPath(project);
+    const targetProject = canonicalProjectPath(origin.cwd);
+    if (targetProject !== expectedProject && !sameRepository(targetProject, expectedProject)) {
+      throw Error(`Chair unavailable: ${assignment.role} target belongs to project ${origin.cwd}; expected ${project}`);
+    }
+  }
+  return assignment;
 }
 
 const DEFAULT_STATE: CompanyState = {
@@ -315,28 +355,29 @@ export class CompanyRouter {
     }
   }
 
-  /** Resolves the exact assigned chair, or fails closed; never selects another boss. */
+  /** Resolves only the configured chair; resting, unresolved, or mismatched targets are unavailable. */
   resolveChair(project?: string): ChairAssignment {
     const state = this.readState();
-    const candidate = project && Object.prototype.hasOwnProperty.call(state.projectChairs, project)
-      ? state.projectChairs[project]
-      : state.defaultChair;
+    const hasProjectOverride = !!project && Object.prototype.hasOwnProperty.call(state.projectChairs, project);
+    const candidate = hasProjectOverride ? state.projectChairs[project!] : state.defaultChair;
     if (state.resting.includes(candidate.role)) {
       throw Error(`Chair unavailable: ${candidate.role} is resting`);
     }
-    return candidate;
+    return requireChairTarget(candidate, hasProjectOverride ? project : undefined);
   }
 
-  setChair(rawRole: BossRoleAlias, id: string, project?: string): CompanyState {
+  setChair(rawRole: BossRoleAlias, rawId: string, project?: string): CompanyState {
     const role = requireBossRole(rawRole);
-    if (!isExactChairId(id)) throw Error('Chair requires a valid exact chat ID');
+    const id = normalizeChairId(role, rawId);
+    const assignment = {role, id};
+    requireChairTarget(assignment, project && project !== 'all' ? project : undefined);
     const state = this.readState();
     state.resting = state.resting.filter(r => r !== role);
     if (project && project !== 'all') {
-      state.projectChairs = {...state.projectChairs, [project]: {role, id}};
+      state.projectChairs = {...state.projectChairs, [project]: assignment};
     } else {
       // Global default changes must not overwrite explicit project bindings.
-      state.defaultChair = {role, id};
+      state.defaultChair = assignment;
     }
     this.writeState(state);
     this.logDebug('chair_set', `chair → ${role} (${id})`, project ?? 'all');
