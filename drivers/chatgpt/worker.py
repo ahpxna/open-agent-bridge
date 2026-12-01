@@ -326,8 +326,10 @@ def wait_for_answer(page, marker, assistants_before=None):
         text = str(state.get("lastText") or "")
         if text != last:
             last, stable_since = text, time.monotonic()
-        newer = assistants_before is None or state.get("assistantCount", 0) > assistants_before
-        if (newer and text.strip() and state.get("lastRole") == "assistant"
+        # marker_matches(state, marker) above already proves our unique SHA-256 marker is the
+        # newest user message, so lastRole == "assistant" proves the reply follows our turn
+        # even when ChatGPT virtualizes older nodes in long reused threads.
+        if (text.strip() and state.get("lastRole") == "assistant"
                 and not state.get("streaming") and time.monotonic() - stable_since >= driver.STABLE_SECONDS):
             return text, url
         if not state.get("streaming") and time.monotonic() > no_start:
@@ -575,8 +577,9 @@ def _execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=F
         state = page.state()
         page.check_blockers(state)
         url = safe_chat_url(state.get("url", ""))
-        if (url and marker_matches(state, marker)
-                and state.get("userCount", 0) > before.get("userCount", 0)):
+        # marker is a unique SHA-256 of (conversationId, messageId), so marker_matches(lastUserHead)
+        # proves our turn landed even when DOM virtualization keeps userCount constant on long threads.
+        if url and marker_matches(state, marker):
             bind_url(db, conv, mid, url)
             transport.expected = url
             if close_after_bind:
