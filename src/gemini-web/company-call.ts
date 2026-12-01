@@ -8,7 +8,9 @@ import {askGeminiChat, waitGeminiChat} from '../client/gemini-chat-ask.js';
 import {appendLog} from './meeting-file.js';
 import {meetingRoom, projectRoot} from './meeting-watch.js';
 import {CompanyBell} from './company-bell.js';
-import {companyBoss, companyRuntime, COMPANY_DESK, readCompany, type BossRole} from './company-roster.js';
+import {bossTags, companyBoss, companyRuntime, COMPANY_DESK, readCompany} from './company-roster.js';
+import {bossDisplayName, type BossRole} from './boss-roles.js';
+import {classifyRegistrationBossRole, sessionContext} from './session-router.js';
 import {enrichPromptWithAutoTool} from './company-router.js';
 
 export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number}
@@ -19,10 +21,24 @@ export interface CallContext {
 }
 export interface CallResult {text: string; isError?: boolean}
 export function cliCaller(env = process.env): {author: string; caller: string} {
-  const claude = env.CLAUDE_CODE_SESSION_ID?.trim(), codex = env.CODEX_THREAD_ID?.trim();
-  if (claude) return {author: 'Claude (' + claude + ')', caller: claude};
-  if (codex) return {author: 'Codex (' + codex + ')', caller: codex};
-  throw Error('Refusing to log without CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID');
+  const primary = env.CODEX_THREAD_ID?.trim(), alternate = env.AGENT_BRIDGE_CODEX_THREAD_ID?.trim();
+  if (primary && alternate && primary.toLowerCase() !== alternate.toLowerCase()) {
+    throw Error('Conflicting Codex thread IDs; caller identity unresolved');
+  }
+  const callerEnv = {...env, CODEX_THREAD_ID: primary || undefined,
+    AGENT_BRIDGE_CODEX_THREAD_ID: alternate || undefined,
+    CLAUDE_CODE_SESSION_ID: env.CLAUDE_CODE_SESSION_ID?.trim() || undefined};
+  const claude = sessionContext(callerEnv, 'claude'), codex = sessionContext(callerEnv, 'codex');
+  if (claude && (codex || primary || alternate)) throw Error('Ambiguous Claude/Codex caller identity');
+  const source = codex ?? claude;
+  if (!source) throw Error('Refusing to log without an exact caller session UUID');
+  // CODEX_HOME identifies the calling process, not a new configured Desktop home.
+  // Validate against the independent configured homes rather than allowing the
+  // caller's home to redefine the Desktop twin.
+  const homeEnv = {...callerEnv, CODEX_HOME: undefined};
+  const origin = classifyRegistrationBossRole({sessionContext: source}, {env: homeEnv});
+  if (!origin.ok) throw Error('Caller identity unresolved: ' + origin.detail);
+  return {author: bossDisplayName(origin.role) + ' (' + origin.sessionId + ')', caller: origin.sessionId};
 }
 function callMeeting(input: CallInput, context: CallContext, standing = false): string {
   if (context.meeting) return context.meeting(input.file);
@@ -32,6 +48,11 @@ function callMeeting(input: CallInput, context: CallContext, standing = false): 
 }
 function bossCall(role: BossRole, input: CallInput, context: CallContext): CallResult {
   const runtime = context.runtime ?? companyRuntime(), task = input.task ?? COMPANY_DESK;
+  const tag = '@' + role[0].toUpperCase() + role.slice(1);
+  // Never publish a twin mention if the installed meeting parser would wake
+  // another boss (including a partially upgraded relay).
+  const parsed = bossTags('- [call] Caller: ' + tag);
+  if (parsed.length !== 1 || parsed[0] !== role) throw Error('Meeting parser cannot route ' + role + ' exactly; call held');
   const file = callMeeting(input, context, !input.task);
   const roster = readCompany(runtime);
   // Only Gemini web wake needs an explicit c_... chat ID; Codex/Claude are auto-discovered by relay.
@@ -40,7 +61,6 @@ function bossCall(role: BossRole, input: CallInput, context: CallContext): CallR
     try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
     catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
   }
-  const tag = '@' + role[0].toUpperCase() + role.slice(1);
   if (input.task && role === 'gemini' && !companyBoss(roster, dirname(file), role)) {
     appendLog(file, task, context.author, tag + ' ' + input.prompt);
     return {text: 'logged'};
@@ -129,6 +149,8 @@ const boss = (role: BossRole): Handler => (input, context) => bossCall(role, inp
 export const CALL_TARGETS = {
   claude: boss('claude'),
   codex: boss('codex'),
+  'codex-desktop': boss('codex'),
+  'codex-cli': boss('codex-cli'),
   gemini: boss('gemini'),
   chatgpt: chatgptCall,
   'gemini-chat': geminiChatCall,
