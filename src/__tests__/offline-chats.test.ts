@@ -267,6 +267,13 @@ describe("ClientDirectory", () => {
       directory.record(orphan, 0);
       directory.enqueueOfflineMessage({messageId: "msg-orphan", conversationId: "conv-orphan", toAgentId: orphan.agentId, createdAt: now - 1_000});
 
+      insert("msg-terminal", "conv-terminal", now - 2_000);
+      directory.enqueueOfflineMessage({messageId: "msg-terminal", conversationId: "conv-terminal", toAgentId: orphan.agentId, createdAt: now - 2_000});
+      directory.enqueueOfflineMessage({messageId: "msg-terminal-orphan", conversationId: "conv-terminal", toAgentId: orphan.agentId, createdAt: now - 2_000});
+      expect(directory.pruneOfflineMessagesForConversations(["conv-terminal"])).toBe(1);
+      expect(directory.isQueuedOffline("msg-terminal")).toBe(false);
+      expect(directory.isQueuedOffline("msg-terminal-orphan")).toBe(true);
+
       expect(directory.prune(retentionCutoff, retentionCutoff)).toBe(2);
       expect(directory.isQueuedOffline("msg-valid")).toBe(true);
       expect(directory.isQueuedOffline("msg-expired")).toBe(false);
