@@ -84,7 +84,9 @@ describe('codex dispatch gate',()=>{
       const statePath=join(h.dir,'state'),q=new CodexResumeQueue(statePath);
       const resume={thread,cwd:'/project',home:join(h.dir,'codex'),binary:'unused',args:['exec','resume',thread,'-'],env:{OAB_CODEX_PROGRESS:'/project/progress.md'},due:Date.now()+60_000,identity:'global',reason:'quota'};
       const continuation=q.enqueue(resume),independent=q.enqueue({...resume,start:{prompt:'separately queued task'}});
-      expect(q.continuations(thread)).toHaveLength(1);
+      expect(q.continuations(thread)).toEqual([]);
+      const scope={home:resume.home,identity:resume.identity,cwd:resume.cwd};
+      expect(q.continuations(thread,scope).map(row=>row.id)).toEqual([continuation]);
       q.close();
       const options={registryUrl,codexBinary:'unused',instructionsPath:join(h.dir,'guide'),statePath,bridgeHolds:()=>false};
       h.snapshots[0].messages.push({fromAgentId:'claude-a',toAgentId:'astra-audit',conversationId:'conv-a',messageId:'live',kind:'task_request',content:'live audit',createdAt:1});
