@@ -1,4 +1,5 @@
 import express, {type Express, type Request, type Response} from 'express';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {existsSync, readFileSync} from 'node:fs';
@@ -6,7 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {NativeWorkflow, USER_UI, digest, type Plan, type Change, type NativeRoute} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
-import {SessionRouter, classifyRegistrationBossRole} from '../gemini-web/session-router.js';
+import {SessionRouter, classifyRegistrationBossRole, localThreads} from '../gemini-web/session-router.js';
 import {BOSS_ROLES, BOSS_ROLE_ALIASES, bossRoleToCodexTwin, bossDisplayName, normalizeBossRole} from '../gemini-web/boss-roles.js';
 import {configuredCodexHomes, twinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
 import {takeOver, giveBack} from '../gemini-web/takeover.js';
@@ -36,6 +37,12 @@ export interface ControlOptions {
   quota?: () => Promise<unknown>; gatewayModels?: () => Promise<unknown>;
 }
 const text = z.string().trim().min(1).max(4000);
+type ScopedRpcContext = {codexTwin: CodexTwin; codexHome: string};
+type ContextThreadApi = {
+  read(id: string, context?: ScopedRpcContext): Promise<{id: string; cwd: string}>;
+  create(cwd: string, context?: ScopedRpcContext): Promise<string>;
+  name(id: string, title: string, context?: ScopedRpcContext): Promise<void>;
+};
 const jsonEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 export function mountControlApi(app: Express, options: ControlOptions = {}) {
@@ -43,7 +50,9 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   const source = options.source ?? join(home, 'AgentBridge/source'), statePath = options.statePath ?? process.env.OAB_GEMINI_STATE ?? join(runtime, 'gemini-web.sqlite');
   const codexEnv = options.home ? {...process.env, CODEX_HOME: join(home, '.codex'), OAB_CODEX_CLI_HOME: join(home, '.codex-cli')} : process.env;
   const native = options.native ?? new NativeWorkflow(statePath + '.native.sqlite', Date.now, join(runtime, 'codex-policy.json'), twinHome('desktop', codexEnv), twinHome('cli', codexEnv));
-  const jobs = options.jobs ?? new GeminiWebStore(statePath), router = options.router ?? new SessionRouter(statePath + '.routes.sqlite');
+  const jobs = options.jobs ?? new GeminiWebStore(statePath);
+  let router: SessionRouter;
+  const rpcContexts = new AsyncLocalStorage<ScopedRpcContext>();
   const files = new ControlFiles(home, runtime, source, join(runtime, 'edit-history'), options.profilePath,
     () => native.userPlans().flatMap(p => p.paths.map(path => resolve(native.planRoot(p), path))));
   const journal = new ControlJournal(join(runtime, 'control-history.jsonl'));
@@ -65,7 +74,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   const bindingView = (a: AgentRegistration) => {
     const result = classify(a);
     return result.ok ? {bossRole: result.role, provider: result.provider, codexTwin: result.twin, codexHome: result.home,
-      agentId: a.agentId, sessionId: result.sessionId, identity: a.identity ?? 'global', projectPath: a.projectPath,
+      id: a.agentId, agentId: a.agentId, sessionId: result.sessionId, identity: a.identity ?? 'global', projectPath: a.projectPath,
       status: connection(a), online: connection(a) === 'online', busy: null} : undefined;
   };
   function checkedProject(input: Binding) {
@@ -91,16 +100,39 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   function selectGemini(input: Binding) {
     checkTwin('gemini', input);
     const path = checkedProject(input);
-    if (!path || (input.identity ?? 'global') !== 'global' || input.agentId) throw Error('Gemini requires an exact globally scoped project chat binding');
+    if (!path || (input.identity ?? 'global') !== 'global') throw Error('Gemini requires an exact globally scoped project chat binding');
     const chair = company.readState().projectChairs[path];
     const roster = readCompany(runtime);
     const ids = [chair?.role === 'gemini' ? chair.id : undefined, Object.hasOwn(roster.projects, path) ? roster.projects[path].gemini : undefined]
       .filter((id): id is string => !!id).map(id => normalizeBossId('gemini', id));
     const unique = [...new Set(ids)];
-    if (unique.length !== 1 || [input.id, input.sessionId].some(id => id && normalizeBossId('gemini', id) !== unique[0])) throw Error('No unique verified Gemini project chat binding');
-    return {bossRole: 'gemini' as const, provider: 'gemini' as const, sessionId: unique[0]!, projectPath: path, identity: 'global', online: false, status: 'unknown' as const};
+    if (unique.length !== 1 || [input.id, input.agentId, input.sessionId].some(id => id && normalizeBossId('gemini', id) !== unique[0])) throw Error('No unique verified Gemini project chat binding');
+    // Gemini's exact chat ID is display metadata, not a registry agent ID or a send endpoint.
+    return {id: unique[0]!, agentId: unique[0]!, chatId: unique[0]!, bossRole: 'gemini' as const,
+      provider: 'gemini' as const, sessionId: unique[0]!, projectPath: path, identity: 'global',
+      online: false, status: 'unknown' as const, busy: null};
   }
   const accountView = (codexHome: string) => savedCodexAccounts(codexHome).map(a => ({id: a.id, email: a.email, plan: a.plan, savedAt: a.savedAt}));
+  async function verifiedThreadContext(id: string): Promise<ScopedRpcContext> {
+    const matches = (await clients()).flatMap(a => {
+      const b = bindingView(a);
+      return b?.provider === 'codex' && b.sessionId === id && b.codexTwin && b.codexHome ? [b] : [];
+    });
+    if (matches.length !== 1) throw Error(matches.length ? 'Thread ID is registered to multiple Codex bindings; specify an exact twin'
+      : 'No verified Codex registration owns this thread ID');
+    return {codexTwin: matches[0]!.codexTwin!, codexHome: matches[0]!.codexHome!};
+  }
+  const threadApi = localThreads() as ContextThreadApi;
+  const contextualThreadApi: ContextThreadApi = {
+    read: async (id, context) => threadApi.read(id, context ?? rpcContexts.getStore() ?? await verifiedThreadContext(id)),
+    create: async (cwd, context) => {
+      const selected = context ?? rpcContexts.getStore();
+      if (!selected) throw Error('Codex thread creation requires an explicit verified twin/home context');
+      return threadApi.create(cwd, selected);
+    },
+    name: async (id, title, context) => threadApi.name(id, title, context ?? rpcContexts.getStore() ?? await verifiedThreadContext(id)),
+  };
+  router = options.router ?? new SessionRouter(statePath + '.routes.sqlite', contextualThreadApi);
   const twinSelection = z.object({role: bossRole.optional(), bossRole: bossRole.optional(), codexTwin: z.enum(['desktop', 'cli']).optional(), codexHome: z.never().optional()});
   function selectedTwin(raw: unknown): CodexTwin {
     const input = twinSelection.parse(raw);
@@ -273,10 +305,27 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     return journal.run('route', input.project, before, true, () => native.bind(input), () => native.routes().find(r => r.project === input.project));
   });
   write('/chats/pair', async req => {
-    confirm(req); const input = z.object({key: text, threadId: z.string().uuid(), expectedThread: z.string().uuid()}).parse(req.body);
+    confirm(req);
+    const input = z.object({...bindingFields, role: bossRole.optional(), bossRole: bossRole.optional(),
+      key: text, threadId: z.string().uuid(), expectedThread: z.string().uuid()}).parse(req.body);
     const before = router.list().find(r => r.source_key === input.key); if (!before) throw Error('Không có cặp chat');
+    if (before.thread_id !== input.expectedThread) throw Error('Cặp chat đã đổi; tải lại');
+    if (input.sessionId && input.sessionId !== input.threadId) throw Error('Session ID must equal the selected thread ID');
+    if (input.projectPath && input.projectPath !== before.cwd) throw Error('Selected project does not match the paired Claude route');
+    const role = input.bossRole ?? input.role ?? (input.codexTwin === 'cli' ? 'codex-cli' : input.codexTwin === 'desktop' ? 'codex' : undefined);
+    if (role !== 'codex' && role !== 'codex-cli') throw Error('Pairing requires an explicit Codex Desktop or CLI role');
+    const {b: binding} = await selectBoss(role, {...input, identity: input.identity ?? 'global',
+      projectPath: before.cwd, sessionId: input.threadId});
+    if (!binding.codexTwin || !binding.codexHome) throw Error('Selected Codex binding has no verified RPC home');
+    const priorRpcContext = await verifiedThreadContext(before.thread_id);
+    const selectedRpcContext = {codexTwin: binding.codexTwin, codexHome: binding.codexHome};
+    const snapshot = {...before, previousRpcContext: priorRpcContext,
+      selectedBinding: {bossRole: binding.bossRole, identity: binding.identity, projectPath: binding.projectPath,
+        agentId: binding.agentId, sessionId: binding.sessionId, codexTwin: binding.codexTwin, codexHome: binding.codexHome}};
     if (native.userPlans().some(p => p.claude.sessionContext?.sessionId === before.source_id && p.jobId)) throw Error('Job ghim cặp chat; cần giải quyết job trước');
-    return journal.run('pair', input.key, before, true, () => router.userPair(input.key, input.threadId, input.expectedThread), () => router.list().find(r => r.source_key === input.key));
+    return journal.run('pair', input.key, snapshot, true,
+      () => rpcContexts.run(selectedRpcContext, () => router.userPair(input.key, input.threadId, input.expectedThread)),
+      () => router.list().find(r => r.source_key === input.key));
   });
   get('/files', () => Object.entries(files.paths).map(([id, path]) => ({id, path})));
   get('/files/:id', req => files.version(files.path(String(req.params.id))));
@@ -350,10 +399,12 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       catch (error) { native.userReplaceJob(before.planId, before.previousJob, e.target); throw error; }
     }
     if (e.action === 'pair') {
-      const before = e.before as {thread_id: string; source_id: string; detail: string | null}, after = e.after as {thread_id: string};
+      const before = e.before as {thread_id: string; source_id: string; detail: string | null; previousRpcContext?: ScopedRpcContext};
+      const after = e.after as {thread_id: string};
       if (!jsonEqual(router.list().find(r => r.source_key === e.target), after)) throw Error('Cặp chat đã đổi');
       if (native.userPlans().some(p => p.claude.sessionContext?.sessionId === before.source_id && p.jobId)) throw Error('Job ghim cặp chat; cần giải quyết job trước');
-      return router.userPair(e.target, before.thread_id, after.thread_id, before.detail);
+      const context = before.previousRpcContext ?? await verifiedThreadContext(before.thread_id);
+      return rpcContexts.run(context, () => router.userPair(e.target, before.thread_id, after.thread_id, before.detail));
     }
     if (e.action === 'file') {
       const before = e.before as ReturnType<ControlFiles['version']>, after = e.after as typeof before;
@@ -380,21 +431,48 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const projects = [...new Set([...native.routes().map(r => r.project), ...Object.keys(state.projectChairs)])];
     const debug = company.recentDebug(20);
     const {liveAgents, liveActivity, activeProjects} = collectLiveOfficeState({
-      home,
-      runtimeDir: runtime,
-      state,
-      clients: allClients,
-      debugEvents: debug,
-    });
+      home, runtimeDir: runtime, state, clients: allClients, debugEvents: debug, identity: 'global',
+    } as Parameters<typeof collectLiveOfficeState>[0] & {identity?: string});
     const homes = configuredCodexHomes(codexEnv);
-    const exactLiveAgents = bindings.map(({a,b}) => ({
-      id: a.agentId, name: bossDisplayName(b.bossRole), kind: 'boss', ...b, chatId: b.sessionId,
-      projectName: '/' + (a.projectName || a.projectPath.split('/').pop() || ''),
-      roleLabel: state.resting.includes(b.bossRole) ? 'Nghỉ' :
-        state.projectChairs[b.projectPath]?.role === b.bossRole && state.projectChairs[b.projectPath]?.id === b.sessionId &&
-        b.identity === 'global' && bindings.filter(x => x.b.bossRole === b.bossRole && x.b.projectPath === b.projectPath && x.b.identity === b.identity && x.b.sessionId === b.sessionId).length === 1 ? 'CHAIR' : 'Boss',
-      resting: state.resting.includes(b.bossRole), busy: null, currentTask: a.sessionContext?.title ?? '',
-    }));
+    type OfficeAgent = (typeof liveAgents)[number] & {
+      bossRole?: BossRole; codexTwin?: CodexTwin; codexHome?: string; identity?: string;
+      sessionId?: string; agentId?: string; status?: string;
+    };
+    const officeAgents = liveAgents as unknown as OfficeAgent[];
+    const samePath = (left: string | undefined, right: string | undefined) => {
+      if (!left || !right) return left === right;
+      return resolve(left) === resolve(right);
+    };
+    const enrichedLiveAgents = officeAgents.map(agent => {
+      const registered = bindings.filter(({a,b}) => agent.kind === 'boss' && agent.provider === b.provider &&
+        agent.identity === b.identity && samePath(agent.projectPath, b.projectPath) && agent.agentId === a.agentId &&
+        agent.sessionId === b.sessionId && agent.bossRole === b.bossRole && agent.codexTwin === b.codexTwin &&
+        agent.codexHome === b.codexHome);
+      if (registered.length === 1) {
+        const {a,b} = registered[0]!;
+        const isChair = state.projectChairs[b.projectPath]?.role === b.bossRole &&
+          state.projectChairs[b.projectPath]?.id === b.sessionId && b.identity === 'global' &&
+          bindings.filter(x => x.b.bossRole === b.bossRole && samePath(x.b.projectPath, b.projectPath) &&
+            x.b.identity === b.identity && x.b.sessionId === b.sessionId).length === 1;
+        return {...agent, name: bossDisplayName(b.bossRole), provider: b.provider, bossRole: b.bossRole,
+          codexTwin: b.codexTwin, codexHome: b.codexHome, identity: b.identity, agentId: a.agentId,
+          sessionId: b.sessionId, chatId: b.sessionId, status: b.status, online: b.online,
+          roleLabel: state.resting.includes(b.bossRole) ? 'Nghỉ' : isChair ? 'CHAIR' : 'Boss',
+          resting: state.resting.includes(b.bossRole), busy: null, currentTask: a.sessionContext?.title ?? agent.currentTask};
+      }
+      const gemini = geminiBindings.filter(b => agent.kind === 'boss' && agent.provider === 'gemini' &&
+        agent.bossRole === 'gemini' && agent.identity === b.identity && samePath(agent.projectPath, b.projectPath) &&
+        agent.chatId === b.sessionId);
+      if (gemini.length === 1) {
+        const b = gemini[0]!;
+        return {...agent, id: agent.id, name: 'Gemini', provider: 'gemini', bossRole: 'gemini' as const,
+          identity: b.identity, agentId: b.agentId, sessionId: b.sessionId, chatId: b.chatId,
+          status: 'unknown', online: false, roleLabel: 'CHAIR', resting: state.resting.includes('gemini'),
+          busy: null, currentTask: 'Exact Gemini chat binding; headless wake only'};
+      }
+      // Keep collector IDs and its honest unresolved/offline placeholders untouched.
+      return agent;
+    });
     return {
       owner: {name: 'Chủ tịch (User)', title: 'Chủ công ty · Người ra quyết định tối cao'},
       bosses: BOSS_ROLES.map(role => {
@@ -411,10 +489,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       projects,
       activeProjects,
       debug,
-      liveAgents: [...liveAgents.filter(a => a.kind !== 'boss'), ...exactLiveAgents, ...geminiBindings.map(b => ({
-        ...b, id: 'gemini:' + b.projectPath, kind: 'boss', name: 'Gemini', chatId: b.sessionId,
-        projectName: '/' + (b.projectPath.split('/').pop() || ''), roleLabel: 'Boss', resting: state.resting.includes('gemini'), busy: null, currentTask: '',
-      }))],
+      liveAgents: enrichedLiveAgents,
       liveActivity,
       guide: AI_BLACKBOX_GUIDE,
     };
