@@ -17,10 +17,19 @@
  */
 
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+
+// Keep this directory normalization identical in the standalone OpenCode plugin and adapter.
+function canonicalHostInboxDirectory(directory: string): string {
+  try {
+    return realpathSync(directory);
+  } catch {
+    return resolve(directory);
+  }
+}
 
 /**
  * `inbox-<pid>.sock`, or `inbox-<pid>-<dirhash>.sock` when one host process
@@ -32,7 +41,7 @@ export function hostInboxSocketPath(
   env: NodeJS.ProcessEnv = process.env,
   directory?: string,
 ): string {
-  const scope = directory ? `-${createHash("sha256").update(directory).digest("hex").slice(0, 12)}` : "";
+  const scope = directory ? `-${createHash("sha256").update(canonicalHostInboxDirectory(directory)).digest("hex").slice(0, 12)}` : "";
   return join(env.XDG_RUNTIME_DIR || tmpdir(), "open-agent-bridge", `inbox-${hostPid}${scope}.sock`);
 }
 
