@@ -93,7 +93,7 @@ describe('gemini.md meeting watch', () => {
       '## TASK malformed · status: open',
       'From: user → Gemini task chat "AgentBridge" (c_d49651caadc65d24 → Codex chair ('+codexSession+')',
       '### Log',
-    ].join('\\n'))[0];
+    ].join('\n'))[0];
     expect(malformed.provider).toBeUndefined();
     expect(malformed.geminiChair).toBeUndefined();
     expect(malformed.geminiSession).toBe('d49651caadc65d24');
