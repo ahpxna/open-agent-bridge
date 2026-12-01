@@ -299,9 +299,7 @@ function resolveRpcContext(calls:RpcCall[],context?:CodexRpcContext):ResolvedRpc
   return resolved;
 }
 function rpcSocket(context:ResolvedRpcContext):string|null {
-  const socket=codexDaemonSocketPath({...process.env,CODEX_HOME:context.codexHome});
-  if(socket&&realpathSync(socket)!==socket)throw Error('Codex RPC routing held: control socket resolves outside its canonical path');
-  return socket;
+  return codexDaemonSocketPath(context.codexHome);
 }
 /** Official app-server JSON-RPC on its exact local control socket. The old
  * socket argument remains accepted only if it matches the resolved home. */
