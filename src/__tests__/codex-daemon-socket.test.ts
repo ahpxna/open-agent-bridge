@@ -290,7 +290,7 @@ describe("codexDaemonSocketPath", () => {
 
     // The adapter must use the registered home, even when Desktop's socket
     // exists and the ambient CODEX_HOME points there.
-    const now = new Date();
+    const now = new Date(Date.now() - 90 * 86_400_000);
     const rollout = join(cliHome, "sessions", String(now.getFullYear()),
       String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0"));
     mkdirSync(rollout, { recursive: true });
@@ -303,13 +303,20 @@ describe("codexDaemonSocketPath", () => {
     adapter.clientAgentId = "cli-agent";
     adapter.resolvedProjectPath = "/proj";
     adapter.clientRegistration = {
-      agentId: "cli-agent", projectPath: "/proj",
-      sessionContext: { provider: "codex", sessionId: MINE, codexTwin: "cli", codexHome: cliHome },
+      agentId: "cli-agent", projectPath: "/proj", clientInfo: { clientName: "codex-mcp-client" },
+      sessionContext: { provider: "codex", sessionId: MINE },
     };
+    adapter.channelRuntime.deactivateClient = vi.fn().mockResolvedValue(undefined);
+    adapter.channelRuntime.activateClient = vi.fn().mockResolvedValue(undefined);
+    adapter.syncRegistryToLocalStore = vi.fn().mockResolvedValue(undefined);
+    await adapter.bindRequestSession({ threadId: MINE });
+    expect(adapter.clientRegistration.sessionContext).toMatchObject({ codexTwin: "cli", codexHome: realpathSync(cliHome) });
+    expect(adapter.channelRuntime.activateClient).toHaveBeenCalledWith(adapter.clientRegistration);
+    expect(adapter.syncRegistryToLocalStore).toHaveBeenCalledOnce();
     adapter.postChannelAck = vi.fn().mockResolvedValue(undefined);
     adapter.pushNotificationAndAck = vi.fn();
     const message = { messageId: "native-test", conversationId: "native-conv", fromAgentId: "peer",
-      fromAgentName: "peer", toAgentId: "cli-agent", kind: "chat", content: "hello", createdAt: Date.now() };
+      fromAgentName: "peer", toAgentId: adapter.clientAgentId, kind: "chat", content: "hello", createdAt: Date.now() };
     expect(adapter.hasVerifiedCodexDaemon()).toBe(false);
     adapter.deliverChannelMessage(message);
     expect(adapter.pushNotificationAndAck).not.toHaveBeenCalled();
@@ -328,6 +335,11 @@ describe("codexDaemonSocketPath", () => {
     adapter.deliverChannelMessage({ ...message, messageId: "mismatch" });
     expect(adapter.surfacedInboxMessageIds.has("mismatch")).toBe(false);
     expect(adapter.pushNotificationAndAck).not.toHaveBeenCalled();
+    adapter.siblingBridgeAgentIds.add("sibling");
+    adapter.deliverChannelMessage({ ...message, messageId: "broadcast", toAgentId: undefined });
+    expect(adapter.surfacedInboxMessageIds.has("broadcast")).toBe(false);
+    expect(adapter.pushNotificationAndAck).not.toHaveBeenCalled();
+    expect(adapter.postChannelAck).not.toHaveBeenCalledWith(expect.objectContaining({ messageId: "broadcast", state: "displayed_to_client" }));
   });
 });
 

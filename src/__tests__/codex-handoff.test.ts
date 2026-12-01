@@ -2,7 +2,7 @@ import {mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync} f
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, expect, it} from 'vitest';
-import {findRollout, findRolloutSince, readRollout, writeCodexHandoff} from '../gemini-web/codex-handoff.js';
+import {findExactRollout, findRollout, findRolloutSince, readRollout, writeCodexHandoff} from '../gemini-web/codex-handoff.js';
 
 const clean: Array<() => void> = [];
 afterEach(() => { while (clean.length) clean.pop()!(); });
@@ -35,6 +35,15 @@ it('finds a chat rollout by thread, or the newest one in a folder since a run st
   expect(findRolloutSince(f.cwd, f.since - 120_000, f.home)).toBe(f.path);
   expect(findRolloutSince('/other', f.since - 120_000, f.home)).toBeNull();
   expect(findRolloutSince(f.cwd, statSync(f.path).mtimeMs + 60_000, f.home)).toBeNull();
+  const aged=join(f.home,'sessions','2020','01','01');
+  mkdirSync(aged,{recursive:true});
+  const old=join(aged,`rollout-2020-01-01-${thread}.jsonl`);
+  expect(findExactRollout(thread,f.home)).toBe(f.path);
+  writeFileSync(old,readFileSync(f.path));
+  expect(()=>findExactRollout(thread,f.home)).toThrow('Ambiguous exact rollout');
+  rmSync(f.path);
+  expect(findExactRollout(thread,f.home)).toBe(old);
+  expect(findRollout(thread,f.home)).toBeNull();
 });
 
 it('reads only the stopped run: its prompt, changed files, commands with exit codes and last messages', () => {

@@ -19,7 +19,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createHash } from "node:crypto";
-import { sessionContext, localThreads, resolveCodexThreadOrigin, worktreeOrigin } from '../gemini-web/session-router.js';
+import { sessionContext, resolveCodexThreadOrigin, worktreeOrigin } from '../gemini-web/session-router.js';
 import { canonicalize } from '../gemini-web/codex-policy.js';
 import { validateCodexTwinHome } from '../gemini-web/codex-twins.js';
 import { writeFileSync } from "node:fs";
@@ -64,7 +64,7 @@ const SHARED_CONNECTION_NOTICE =
   "message other Claude chats with SendMessage.";
 import { selectConversationsToClear } from "./clear-scope.js";
 import { RegistryServer } from "../registry/server.js";
-import { codexRolloutThread, loadWakePolicy } from "../registry/chat-wake.js";
+import { loadWakePolicy } from "../registry/chat-wake.js";
 import type { RegistryEntry, AgentMessage, ChannelMessage, AgentRegistration, OfflineClient } from "../types/messages.js";
 
 export interface McpAdapterOptions {
@@ -537,7 +537,7 @@ export class McpAgentBridge {
   private verifiedCodexDelivery(): { cwd: string; threadId: string; codexHome: string } | undefined {
     const registration = this.clientRegistration;
     const ctx = registration?.sessionContext;
-    if (!registration || registration.agentId !== this.clientAgentId || ctx?.provider !== "codex" ||
+    if (this.requestBinding || !registration || registration.agentId !== this.clientAgentId || ctx?.provider !== "codex" ||
         !ctx.codexTwin || !ctx.codexHome || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.sessionId)) return;
     try {
       const checked = validateCodexTwinHome(ctx.codexTwin, ctx.codexHome);
@@ -570,31 +570,38 @@ export class McpAgentBridge {
       return;
     }
     if (this.clientProfile.id !== 'codex') return;
-    const id = meta?.threadId;
-    if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return;
     if (this.requestBinding) await this.requestBinding;
+    const requested = meta?.threadId;
+    if (requested !== undefined && (typeof requested !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requested))) return;
+    if (requested === undefined && !this.clientRegistration?.sessionContext) return;
     for(let attempt=0;!this.clientRegistration&&attempt<100;attempt++)await new Promise(resolve=>setTimeout(resolve,20));
     const old=this.clientRegistration;
     if (!old) throw Error('Client initialization is not ready; retry this tool call');
-    if (old.sessionContext) {
-      if (old.sessionContext.sessionId !== id) throw Error('MCP connection changed owning thread; reconnect instead of mixing chat context');
-      return;
-    }
+    const ctx=old.sessionContext;
+    const id=requested ?? ctx?.sessionId;
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return;
+    if (ctx && (ctx.provider!=='codex' || ctx.sessionId!==id)) throw Error('MCP connection changed owning thread; reconnect instead of mixing chat context');
+    if (ctx?.codexTwin && ctx.codexHome) return;
+    const origin=resolveCodexThreadOrigin(id);
+    if (origin.status==='not_found' && ctx) return; // Initial turn may not have persisted a rollout yet.
+    if (origin.status!=='resolved' || origin.id!==id) throw Error('Codex registration held: '+(origin.status==='resolved'?'thread mismatch':origin.reason));
+    const checked=validateCodexTwinHome(ctx?.codexTwin,ctx?.codexHome);
+    if (!checked.ok || (checked.twin && checked.twin!==origin.twin) || (checked.home && checked.home!==origin.home) ||
+        (ctx && canonicalize(old.projectPath)!==canonicalize(origin.cwd))) throw Error('Codex registration held: binding provenance mismatch');
+    const cwd=ctx?old.projectPath:origin.cwd;
+    const agentId=buildStableClientAgentId(old.clientInfo!.clientName,cwd,old.identity,id,origin.twin);
+    const updated={...old,agentId,projectPath:cwd,projectName:basename(cwd),originPath:worktreeOrigin(cwd),
+      sessionContext:{...ctx,provider:'codex' as const,sessionId:id,codexTwin:origin.twin,codexHome:origin.home}};
     this.requestBinding=(async()=>{
-      // The MCP server does not inherit CODEX_HOME, so a thread on another Codex home (the CLI's
-      // ~/.codex-cli) is unknown to the daemon asked here: fall back to its rollout.
-      const thread=await localThreads(process.env.OAB_CODEX_BINARY??'codex').read(id).catch((error)=>{const found=codexRolloutThread(id);if(!found)throw error;return found;});
-      if(thread.id!==id)throw Error('Codex returned a different thread');
-      const origin=resolveCodexThreadOrigin(id);
-      const twinMeta=origin.status==='resolved'?{codexTwin:origin.twin,codexHome:origin.home}:{};
-      const agentId=buildStableClientAgentId(old.clientInfo!.clientName,thread.cwd,old.identity,id,origin.status==='resolved'?origin.twin:undefined);
-      const updated={...old,agentId,projectPath:thread.cwd,projectName:basename(thread.cwd),originPath:worktreeOrigin(thread.cwd),sessionContext:{provider:'codex' as const,sessionId:id,...twinMeta}};
+      await this.codexDeliveries;
       await this.channelRuntime.deactivateClient();
-      this.clientAgentId=agentId;this.resolvedProjectPath=thread.cwd;this.clientRegistration=updated;
       await this.channelRuntime.activateClient(updated);
-      await this.syncRegistryToLocalStore();
+      this.clientAgentId=agentId;this.resolvedProjectPath=cwd;this.clientRegistration=updated;
+      this.siblingBridgeAgentIds.clear();
     })();
     try{await this.requestBinding;}finally{this.requestBinding=undefined;}
+    if (this.syncInFlight) this.scheduleDelayedSync(15_000);
+    else await this.syncRegistryToLocalStore();
   }
   /** The project path actually registered with the registry. Initialized to
    *  the constructor default (cwd) and replaced in `setupClientDetection` once
@@ -771,6 +778,7 @@ export class McpAgentBridge {
     // The live WS handler and the registry sync both land here; without this a
     // reconnect replay during an in-flight delivery surfaces the message twice.
     if (this.surfacedInboxMessageIds.has(channelMessage.messageId)) return;
+    if (this.clientProfile.id === "codex" && this.requestBinding) return;
 
     const isPassiveInnerClientMirror =
       (this.clientProfile.id === "codex" || this.clientProfile.id === "antigravity") &&
@@ -853,7 +861,8 @@ export class McpAgentBridge {
       // Persistent per-chat dispatcher owns queue delivery (also while this MCP disconnects).
       return;
     }
-    if (this.clientProfile.id === "codex" && !ownedBySiblingBridge) {
+    if (this.clientProfile.id === "codex") {
+      if (ownedBySiblingBridge) return; // Sibling owns delivery; logging is not a display ACK.
       // Headless callers consume replies inline. Missing provenance or daemon
       // leaves native messages pending rather than acknowledging a log line.
       if (codexHeadlessParent()) return;
