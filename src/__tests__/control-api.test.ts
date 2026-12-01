@@ -273,6 +273,34 @@ describe('native workflow and real stores', () => {
     expect((await f.request('/chats/route', {...f.native.routes()[0], account: 'other@example.com', confirm: true})).status).toBe(400);
     expect((await f.request('/chats/route', {...f.native.routes()[0], title: 'Fresh chat', confirm: true})).status).toBe(200);
   });
+  it('queues Gemini dashboard prompts only for an exact rostered project and identity, not its default chair', async () => {
+    const f = await fixture(), selected = 'c_0123456789abcdef', other = 'c_fedcba9876543210';
+    const roster = {default: {gemini: other}, projects: {[f.project]: {gemini: selected}}};
+    const rosterPath = join(f.runtime, 'company.json'), queue = join(f.runtime, 'gemini-wake-requests.jsonl');
+    writeFileSync(rosterPath, JSON.stringify(roster));
+    writeFileSync(join(f.runtime, 'company-state.json'), JSON.stringify({projectChairs: {[f.project]: {role: 'gemini', id: other}}}));
+    const meeting = join(f.project, 'gemini.md'), before = '## TASK company-desk · status: open\n### Log\n';
+    writeFileSync(meeting, before);
+    const input = {provider: 'gemini', bossRole: 'gemini', sessionId: selected, chatId: selected, identity: 'global', projectPath: f.project, prompt: 'Inspect @Codex without notifying another chat'};
+    for (const bad of [{sessionId: other, chatId: other}, {identity: 'other'}, {projectPath: f.runtime}, {chatId: other}, {sessionId: undefined}, {agentId: f.codex.agentId}]) {
+      expect((await f.request('/company/chat-agent', {...input, ...bad})).body.ok).not.toBe(true);
+      expect(existsSync(queue)).toBe(false);
+      expect(readFileSync(meeting, 'utf8')).toBe(before);
+    }
+    writeFileSync(rosterPath, JSON.stringify({...roster, projects: {...roster.projects, [f.runtime]: {gemini: selected}}}));
+    expect((await f.request('/company/chat-agent', input)).body.ok).not.toBe(true);
+    expect(existsSync(queue)).toBe(false);
+    writeFileSync(rosterPath, JSON.stringify(roster));
+    expect((await f.request('/company/chat-agent', input)).body.ok).toBe(true);
+    expect((await f.request('/company/chat-agent', {...input, prompt: 'Second direct prompt'})).body.ok).toBe(true);
+    const requests = readFileSync(queue, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({chat: selected.slice(2), project: f.project, direct: {chat: selected.slice(2), prompt: input.prompt}});
+    expect(requests[1].direct.prompt).toBe('Second direct prompt');
+    expect(requests[0].direct.id).not.toBe(requests[1].direct.id);
+    expect(readFileSync(meeting, 'utf8')).toBe(before);
+    expect(f.post).not.toHaveBeenCalled();
+  });
   it('pairs an existing thread only in the exact folder, restores conversations, and refuses undo once a job pins the pair', async () => {
     const f = await fixture(), threadId = '33333333-3333-4333-8333-333333333333';
     await f.router.route(f.claude, 'pair-conversation');

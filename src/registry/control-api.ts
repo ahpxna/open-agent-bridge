@@ -14,9 +14,8 @@ import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.j
 import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
-import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
-import {COMPANY_DESK, readCompany} from '../gemini-web/company-roster.js';
-import {appendLog} from '../gemini-web/meeting-file.js';
+import {requestDirectGeminiWake, requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
+import {readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
 import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
@@ -713,10 +712,13 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       return {ok: true, detail: `Đã gửi trực tiếp tới ${normalizedRole.toUpperCase()} (${cid || target.agentId}).`};
     }
     if (input.provider === 'gemini') {
-      const mFile = join(projDir, 'gemini.md');
-      appendLog(mFile, COMPANY_DESK, 'Owner (Dashboard)', `@Gemini ${input.prompt}`, undefined, {createStanding: true});
-      const queued = requestGeminiWake(runtime, projDir, COMPANY_DESK);
-      return {ok: true, detail: `Đã ghi vào ${projDir}/gemini.md và gửi "@AgentBridge " đánh thức Gemini (${queued.chat}).`};
+      if (!input.projectPath?.trim() || input.identity !== 'global' || input.agentId !== undefined ||
+          input.codexTwin !== undefined || input.codexHome !== undefined ||
+          !input.sessionId || (input.chatId !== undefined && input.chatId !== input.sessionId)) {
+        return {ok: false, error: 'Gemini direct send requires an exact project, global identity and session ID.'};
+      }
+      const queued = requestDirectGeminiWake(runtime, projDir, input.sessionId, input.prompt);
+      return {ok: true, detail: `Đã xếp hàng gửi trực tiếp tới Gemini (c_${queued.chat}).`};
     }
     if (input.provider === 'chatgpt') {
       const raw = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
