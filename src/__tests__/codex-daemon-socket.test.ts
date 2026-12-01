@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import { codexDaemonSocketPath, codexSupportsDaemon, deliverViaCodexDaemon, isCodexExecCommand } from "../client/codex-daemon-socket.js";
+import { daemonRpc, localThreads } from "../gemini-web/session-router.js";
 
 const daemonSocketTest = vi.hoisted(() => ({
   uid: 0,
@@ -280,6 +281,10 @@ describe("codexDaemonSocketPath", () => {
     mkdirSync(cliRuntime, { mode: 0o700 });
     symlinkSync(daemon.socketPath, join(cliRuntime, "app-server-control.sock"));
     expect(codexDaemonSocketPath(env, cliHome)).toBeNull();
+    await expect(localThreads().read(MINE, { codexTwin: "desktop", codexHome: home }))
+      .resolves.toMatchObject({ id: MINE, cwd: "/proj" });
+    await expect(daemonRpc("thread/read", { threadId: MINE }, { codexTwin: "cli", codexHome: cliHome }))
+      .rejects.toThrow("not running for the resolved home");
   });
 });
 
