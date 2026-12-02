@@ -5,15 +5,15 @@ import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {askChatGPT, buildPrompt, waitChatGPT, type ChatGPTPoll, type ChatGPTAsk} from '../client/chatgpt-ask.js';
 import {askGeminiChat, waitGeminiChat} from '../client/gemini-chat-ask.js';
-import {appendLog} from './meeting-file.js';
-import {meetingRoom, projectRoot} from './meeting-watch.js';
+import {appendLog, readRegularMeetingFile} from './meeting-file.js';
+import {meetingRoom, parseMeetingFile, projectRoot} from './meeting-watch.js';
 import {CompanyBell} from './company-bell.js';
 import {bossTags, companyBoss, companyRuntime, COMPANY_DESK, readCompany} from './company-roster.js';
 import {bossDisplayName, type BossRole} from './boss-roles.js';
 import {classifyRegistrationBossRole, sessionContext} from './session-router.js';
-import {enrichPromptWithAutoTool} from './company-router.js';
+import {CompanyRouter, enrichPromptWithAutoTool} from './company-router.js';
 
-export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number}
+export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number; structuredReceipt?: boolean}
 export interface CallContext {
   author: string; caller: string; project: string; identity: string; registryUrl: string; runtime?: string;
   /** MCP worker validates its selected meeting before any filesystem write. */
@@ -46,8 +46,41 @@ function callMeeting(input: CallInput, context: CallContext, standing = false): 
   if (!file) throw Error('No gemini.md meeting room found for this directory (pass --file <path>)');
   return file;
 }
+const OPEN_TASK_STATUS_RE = /^(open|doing)\b/i;
+
+function resolveBossTask(file: string, role: BossRole, explicitTask?: string): {task: string; reopenDesk: boolean} {
+  if (explicitTask?.trim()) return {task: explicitTask.trim(), reopenDesk: false};
+  const read = existsSync(file) ? readRegularMeetingFile(file) : undefined;
+  if (!read) return {task: COMPANY_DESK, reopenDesk: false};
+  const tasks = parseMeetingFile(read.text);
+  const openNonDesk = tasks.filter(t => t.id !== COMPANY_DESK && OPEN_TASK_STATUS_RE.test(t.status));
+  const exactRole = openNonDesk.find(t => (role === 'gemini' ? !!t.geminiChair : t.bossRole === role));
+  if (exactRole) return {task: exactRole.id, reopenDesk: false};
+  if (openNonDesk.length > 0) return {task: openNonDesk[0]!.id, reopenDesk: false};
+  const desk = tasks.find(t => t.id === COMPANY_DESK);
+  return {task: COMPANY_DESK, reopenDesk: !!desk && !OPEN_TASK_STATUS_RE.test(desk.status)};
+}
+
+function withBossTag(tag: string, prompt: string): string {
+  const trimmed = prompt.trim();
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const leadingRe = new RegExp(`^${escaped}(?![a-z0-9_-])`, 'i');
+  return leadingRe.test(trimmed) ? trimmed : `${tag} ${trimmed}`;
+}
+
 function bossCall(role: BossRole, input: CallInput, context: CallContext): CallResult {
-  const runtime = context.runtime ?? companyRuntime(), task = input.task ?? COMPANY_DESK;
+  const runtime = context.runtime ?? companyRuntime();
+  // Enforce resting guard whenever company-state.json exists or caller uses structured Messenger API (`say`).
+  const hasRouterState = existsSync(join(runtime, 'company-state.json'));
+  if (hasRouterState || input.structuredReceipt) {
+    const state = new CompanyRouter(runtime).readState();
+    if (state.resting.includes(role)) {
+      const msg = input.structuredReceipt
+        ? JSON.stringify({ok: false, error: 'TARGET_RESTING', to: role, detail: `${role} is currently resting; message held.`})
+        : `TARGET_RESTING: ${role} is currently resting`;
+      return {isError: true, text: msg};
+    }
+  }
   const tag = '@' + role[0].toUpperCase() + role.slice(1);
   // Never publish a twin mention if the installed meeting parser would wake
   // another boss (including a partially upgraded relay).
@@ -61,16 +94,47 @@ function bossCall(role: BossRole, input: CallInput, context: CallContext): CallR
     try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
     catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
   }
+  const {task, reopenDesk} = resolveBossTask(file, role, input.task);
+  const taggedPrompt = withBossTag(tag, input.prompt);
   if (input.task && role === 'gemini' && !companyBoss(roster, dirname(file), role)) {
-    appendLog(file, task, context.author, tag + ' ' + input.prompt);
-    return {text: 'logged'};
+    appendLog(file, task, context.author, taggedPrompt);
+    return {
+      text: input.structuredReceipt
+        ? JSON.stringify({ok: true, to: role, task, file, reopenedDesk: false, queued: false, status: 'logged_only'})
+        : 'logged',
+    };
   }
   const bell = new CompanyBell(runtime);
+  let queuedEventId: string | undefined;
   try {
     bell.scan(file, context.identity);
-    appendLog(file, task, context.author, tag + ' ' + input.prompt, undefined, {createStanding: !input.task});
+    const beforeIds = new Set(bell.pending(context.identity).map(e => e.event));
+    appendLog(
+      file,
+      task,
+      context.author,
+      taggedPrompt,
+      reopenDesk ? 'open' : undefined,
+      {createStanding: task === COMPANY_DESK},
+    );
     bell.scan(file, context.identity);
+    const added = bell.pending(context.identity).filter(e => !beforeIds.has(e.event) && e.role === role);
+    queuedEventId = added[added.length - 1]?.event;
   } finally {bell.close();}
+  if (input.structuredReceipt) {
+    return {
+      text: JSON.stringify({
+        ok: true,
+        to: role,
+        task,
+        file,
+        reopenedDesk: reopenDesk,
+        queued: !!queuedEventId,
+        ...(queuedEventId ? {eventId: queuedEventId} : {}),
+        status: queuedEventId ? 'queued_for_wake' : 'logged_only',
+      }),
+    };
+  }
   return {text: 'logged'};
 }
 export function gptResult(r: ChatGPTPoll, ids: Pick<ChatGPTAsk, 'conversationId' | 'messageId'>): CallResult {

@@ -84,3 +84,44 @@ it('preserves explicit TASK calls without a roster', async () => {
     } finally {bell.close();}
   } finally {rmSync(dir, {recursive: true, force: true});}
 });
+
+it('auto-selects active doing TASK, reopens done company-desk, blocks resting targets, and returns structured receipt', async () => {
+  const {CompanyRouter} = await import('../gemini-web/company-router.js');
+  const dir = mkdtempSync(join(tmpdir(), 'company-say-')), runtime = join(dir, 'runtime'), file = join(dir, 'gemini.md');
+  const context = {author: 'Gemini (c_d49651caadc65d24)', caller: 'c_d49651caadc65d24', project: dir, identity: 'global', registryUrl: 'http://localhost:4999', runtime};
+  try {
+    const router = new CompanyRouter(runtime);
+    router.setResting('claude', true);
+    router.setResting('codex', false);
+
+    // 1. Resting target is blocked immediately with zero writes.
+    const blocked = await dispatchCall('claude', {prompt: 'ping', file, structuredReceipt: true}, context);
+    expect(blocked.isError).toBe(true);
+    expect(JSON.parse(blocked.text)).toMatchObject({ok: false, error: 'TARGET_RESTING', to: 'claude'});
+
+    // 2. Auto-reopens a done company-desk when no other open/doing TASK exists.
+    writeFileSync(file, '# gemini.md\n\n## TASK company-desk · status: done\n### Log\n- [11-30 13:35] Codex: closed\n');
+    const reopened = await dispatchCall('codex', {prompt: '@Codex wake check', file, structuredReceipt: true}, context);
+    expect(reopened.isError).toBeUndefined();
+    const reopenedReceipt = JSON.parse(reopened.text);
+    expect(reopenedReceipt).toMatchObject({ok: true, to: 'codex', task: 'company-desk', reopenedDesk: true, queued: true, status: 'queued_for_wake'});
+    const contentAfterReopen = readFileSync(file, 'utf8');
+    expect(contentAfterReopen).toContain('## TASK company-desk · status: open');
+    expect(contentAfterReopen).not.toContain('@Codex @Codex');
+
+    // 3. Auto-selects the active doing TASK matching the target role instead of dumping into company-desk.
+    writeFileSync(file, [
+      '# gemini.md',
+      '## TASK active-codex-task · status: doing',
+      `From: user → Codex chat "AgentBridge" (chair, session ${codex})`,
+      '### Log',
+      '',
+      '## TASK company-desk · status: done',
+      '### Log',
+    ].join('\n'));
+    const routed = await dispatchCall('codex', {prompt: 'check GUI', file, structuredReceipt: true}, context);
+    const routedReceipt = JSON.parse(routed.text);
+    expect(routedReceipt).toMatchObject({ok: true, to: 'codex', task: 'active-codex-task', reopenedDesk: false, queued: true, status: 'queued_for_wake'});
+    expect(readFileSync(file, 'utf8')).toContain('## TASK company-desk · status: done');
+  } finally {rmSync(dir, {recursive: true, force: true});}
+});

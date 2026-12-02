@@ -35,7 +35,7 @@ describe('chatsToWake', () => {
     expect(res.next.t1).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('wakes on non-Gemini edit and ignores Gemini-only log appends', () => {
+  it('does not spam wake on untagged non-chair progress, and wakes on explicit @Gemini or when Gemini is chair', () => {
     const baseText = doc([
       taskBlock({id: 't1', gemini: `Gemini: chat "AgentBridge" (c_${CHAT_A})`}),
     ]);
@@ -47,7 +47,7 @@ describe('chatsToWake', () => {
         gemini: `Gemini: chat "AgentBridge" (c_${CHAT_A})`,
         log: [
           '- [11-27 16:00] Claude: mở việc',
-          `- [11-27 16:01] Gemini: đã nhận`,
+          `- [11-27 16:01] Gemini: @Gemini tự nhắc mình`,
           `- [11-27 16:02] Gemini (c_${CHAT_A}): xong bước 1`,
         ],
       }),
@@ -56,20 +56,38 @@ describe('chatsToWake', () => {
     expect(afterGemini.chats).toEqual([]);
     expect(afterGemini.next.t1).toBe(base.next.t1);
 
-    const claudeReply = doc([
+    const untaggedProgress = doc([
       taskBlock({
         id: 't1',
         gemini: `Gemini: chat "AgentBridge" (c_${CHAT_A})`,
         log: [
           '- [11-27 16:00] Claude: mở việc',
-          '- [11-27 16:01] Gemini: đã nhận',
-          '- [11-27 16:05] Claude: làm tiếp bước 2',
+          '- [11-27 16:03] Codex: tiến độ nội bộ không tag @GeminiOther hay @Gemini-cli',
         ],
       }),
     ]);
-    const afterClaude = chatsToWake(afterGemini.next, claudeReply);
-    expect(afterClaude.chats).toEqual([{chat: CHAT_A, task: 't1'}]);
-    expect(afterClaude.next.t1).not.toBe(base.next.t1);
+    const afterProgress = chatsToWake(afterGemini.next, untaggedProgress);
+    expect(afterProgress.chats).toEqual([]);
+    expect(afterProgress.next.t1).toBe(base.next.t1);
+
+    const taggedReply = doc([
+      taskBlock({
+        id: 't1',
+        gemini: `Gemini: chat "AgentBridge" (c_${CHAT_A})`,
+        log: [
+          '- [11-27 16:00] Claude: mở việc',
+          '- [11-27 16:05] Claude: @Gemini làm tiếp bước 2',
+        ],
+      }),
+    ]);
+    const afterTagged = chatsToWake(afterProgress.next, taggedReply);
+    expect(afterTagged.chats).toEqual([{chat: CHAT_A, task: 't1'}]);
+    expect(afterTagged.next.t1).not.toBe(base.next.t1);
+
+    const chairFrom = `From: user → Gemini chat (chair, c_${CHAT_A})`;
+    const chairBase = chatsToWake(undefined, doc([taskBlock({id: 't-chair', from: chairFrom, log: []})]));
+    const chairUpdate = doc([taskBlock({id: 't-chair', from: chairFrom, log: ['- [11-27 16:06] Codex: xong bước 1']})]);
+    expect(chatsToWake(chairBase.next, chairUpdate).chats).toEqual([{chat: CHAT_A, task: 't-chair'}]);
   });
 
   it('uses the explicit Gemini chair before a worker chat in the Gemini header', () => {
@@ -113,9 +131,9 @@ describe('chatsToWake', () => {
 
     const text = doc([
       taskBlock({id: 'seed'}),
-      taskBlock({id: 't-done', status: 'done', gemini: `Gemini: c_${CHAT_A}`}),
-      taskBlock({id: 't-blocked', status: 'blocked: waiting', gemini: `Gemini: c_${CHAT_B}`}),
-      taskBlock({id: 't-open', status: 'open', gemini: `Gemini: c_${CHAT_A}`}),
+      taskBlock({id: 't-done', status: 'done', gemini: `Gemini: c_${CHAT_A}`, log: ['- [11-27 16:00] Claude: @Gemini xong']}),
+      taskBlock({id: 't-blocked', status: 'blocked: waiting', gemini: `Gemini: c_${CHAT_B}`, log: ['- [11-27 16:00] Claude: @Gemini kẹt']}),
+      taskBlock({id: 't-open', status: 'open', gemini: `Gemini: c_${CHAT_A}`, log: ['- [11-27 16:00] Claude: @Gemini mở việc']}),
     ]);
 
     const res = chatsToWake(base.next, text);

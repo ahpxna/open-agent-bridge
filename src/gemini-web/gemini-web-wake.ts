@@ -68,10 +68,20 @@ function extractChatId(lines: string[], start: number, end: number): string | un
   return undefined;
 }
 
+const GEMINI_MENTION_RE = /(?:^|[\s([{"'`])@gemini(?![a-z0-9_-])/i;
+
+function logBodyOf(line: string): string {
+  const m = /^\s*-\s*\[[^\]]*\]\s*[^:]+:\s*(.*)$/.exec(line);
+  return m ? m[1] : line;
+}
+
 /**
- * Pure diff over a gemini.md meeting file. A TASK wakes its Gemini chat when someone other than
- * Gemini adds a Log line, or when it is new and its Log is not Gemini's alone (Gemini opening a
- * TASK or editing its own Result never wakes itself). `prev` undefined = first look: baseline only.
+ * Pure diff over a gemini.md meeting file. A TASK wakes its Gemini chat when:
+ * - Gemini is the TASK's chair (`task.geminiChair`) and someone other than Gemini adds a Log line
+ *   (or ChatGPT posts `@chair`), OR
+ * - Gemini is NOT the chair, only when a non-Gemini log line explicitly mentions `@Gemini`
+ *   (preventing progress-line wake spam while Codex/Claude is chair).
+ * `prev` undefined = first look: baseline only.
  */
 export function chatsToWake(
   prev: Record<string, string> | undefined,
@@ -84,17 +94,23 @@ export function chatsToWake(
   const chats: ChatToWake[] = [];
 
   for (const task of parseMeetingFile(text)) {
+    const otherBossIsChair = !task.geminiChair && !!task.provider;
     const log = task.log === undefined ? [] : lines.slice(task.log + 1, task.end).filter(l => /^\s*-\s*\[/.test(l));
     const others = log.filter(line => {
-      if (/^\s*-\s*\[[^\]]*\]\s*ChatGPT(?:\s*\([^)]*\))?:/i.test(line)) return !!task.geminiChair && /@chair\b/i.test(line);
-      return !routed(line) && !!nonGeminiContent(line).trim();
+      if (/^\s*-\s*\[[^\]]*\]\s*ChatGPT(?:\s*\([^)]*\))?:/i.test(line)) {
+        if (task.geminiChair) return /@chair\b/i.test(line);
+        return !routed(line) && GEMINI_MENTION_RE.test(logBodyOf(line));
+      }
+      if (routed(line) || !nonGeminiContent(line).trim()) return false;
+      if (!otherBossIsChair) return true;
+      return GEMINI_MENTION_RE.test(logBodyOf(line));
     });
     const hash = createHash('sha256').update(others.join('\n'), 'utf8').digest('hex');
     next[task.id] = hash;
 
     if (!prev || !OPEN_STATUS_RE.test(task.status)) continue;
     const isNew = !Object.hasOwn(prev, task.id);
-    if (isNew ? log.length > 0 && others.length === 0 : prev[task.id] === hash) continue;
+    if (isNew ? others.length === 0 : prev[task.id] === hash) continue;
     const chat = task.geminiSession ?? extractChatId(lines, task.start, task.end) ?? fallbackChat;
     if (chat) chats.push({chat, task: task.id});
   }

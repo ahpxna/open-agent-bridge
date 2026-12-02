@@ -174,8 +174,35 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};
     }
   });
+  server.registerTool('say', {
+    description:
+      'Messenger-style 1-step talk tool for any Boss or Staff. Just pass `to` and `message` — no `file`, `task`, `thread`, `wake`, or `@Tag` needed. ' +
+      'Auto-selects the active doing/open TASK (or reopens company-desk), blocks resting bosses, triggers wake automatically, and returns a verifiable delivery/queue receipt. ' +
+      destinationDescription,
+    inputSchema: {
+      to: destinationSchema,
+      message: z.string().min(1).max(CHATGPT_MAX_PROMPT).describe('What you want to say to the recipient'),
+      project: z.string().min(1).max(1024).optional().describe('Optional project path if talking about a different project'),
+    },
+    annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
+  }, async ({to, message, project}, extra) => {
+    try {
+      const explicitFile = project
+        ? resolve(project.endsWith('gemini.md') ? project : join(project, 'gemini.md'))
+        : inferMeetingFromHints(undefined, message);
+      const target = normalizeBossRole(to) ?? to;
+      const result = await dispatchCall(
+        target,
+        {prompt: message, file: explicitFile, structuredReceipt: true},
+        await context(explicitFile, undefined, extra._meta),
+      );
+      return {content: [{type: 'text' as const, text: result.text}], ...(result.isError ? {isError: true} : {})};
+    } catch (error) {
+      return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};
+    }
+  });
   server.registerTool('bridge_call', {
-    description: 'Call a company chat; GLOBAL BOSS RULE: fire small delegable steps to ChatGPT in parallel and move on immediately. Bosses log to a TASK or the standing company desk, GPT returns quickly with conversationId & messageId. ' + destinationDescription,
+    description: 'Call a company chat; GLOBAL BOSS RULE: fire small delegable steps to ChatGPT in parallel and move on immediately. Bosses auto-route to the active open TASK (or reopen company-desk), GPT returns quickly with conversationId & messageId. ' + destinationDescription,
     inputSchema: {to: destinationSchema, prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
       task: z.string().min(1).max(200).optional(), thread: z.string().min(1).max(80).optional(),
       chatUrl: z.string().max(256).optional(), file: z.string().min(1).max(1024).optional(), chat: z.string().max(64).optional(),
@@ -183,7 +210,12 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
   }, async ({to, chat, ...input}, extra) => {
     try {
-      const result = await dispatchCall(normalizeBossRole(to) ?? to, input, await context(input.file, chat, extra._meta));
+      const resolvedFile = input.file ?? inferMeetingFromHints(undefined, input.prompt);
+      const result = await dispatchCall(
+        normalizeBossRole(to) ?? to,
+        {...input, ...(resolvedFile ? {file: resolvedFile} : {})},
+        await context(resolvedFile, chat, extra._meta),
+      );
       return {content: [{type: 'text' as const, text: result.text}], ...(result.isError ? {isError: true} : {})};
     } catch (error) {return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};}
   });
