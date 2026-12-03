@@ -73,8 +73,13 @@ describe("verifyPr", () => {
         findings: [],
       });
 
+      const runnerErrorCommand = [
+        "printf '%s\\n' 'OAB_FAIL tests/test_old.py::test_old'",
+        "printf '%s\\n' 'runner error: harness crashed'",
+        "exit 1",
+      ].join("; ");
       const unexplainedResult = await verifyPr(
-        { ...input, testCommand: "printf 'OAB_FAIL tests/test_old.py::test_old\\nrunner error: harness crashed\\n'; exit 1" },
+        { ...input, testCommand: runnerErrorCommand },
         () => undefined,
       );
       expect(unexplainedResult.testStatus).toBe("error");
