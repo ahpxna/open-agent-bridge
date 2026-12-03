@@ -355,6 +355,16 @@ function hasInfrastructureFailure(output: string): boolean {
   return patterns.some((pattern) => pattern.test(output));
 }
 
+function hasGenericRunnerFailure(output: string): boolean {
+  const patterns = [
+    /(?:^|\n)\s*(?:runner|test runner|test harness|suite)\s+(?:error|failure|failed|crashed|aborted|interrupted)\b/i,
+    /(?:^|\n)\s*(?:Error|Fatal):?\s*(?:runner|test runner|test harness|suite)\b/i,
+    /(?:^|\n)\s*(?:npm ERR!|ERR_PNPM|ELIFECYCLE|make:\s*\*\*\*)/i,
+    /\b(?:segmentation fault|core dumped|SIGSEGV|SIGABRT)\b/i,
+  ];
+  return patterns.some((pattern) => pattern.test(output));
+}
+
 function classifyTests(
   run: ProcessResult,
   command: string,
@@ -382,6 +392,10 @@ function classifyTests(
   const footer = pytestFooter(output);
   const pytestMode =
     isPytestCommand(command) || parsed.pytestOccurrences > 0 || footer.found;
+
+  if (!pytestMode && hasGenericRunnerFailure(output)) {
+    return error("Generic test output indicates a runner or infrastructure failure.");
+  }
 
   if (pytestMode) {
     if (parsed.malformedPytest || !footer.found) {
