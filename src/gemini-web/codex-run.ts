@@ -516,7 +516,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
     const review=built.review;
     let shape=review?{prompt:null,thread:null,cd:null}:execShape(execArgs),runCwd=canonicalCodexHome(shape.cd?resolve(cwd,shape.cd):cwd);
     const reporter=codexRunReporter(runCwd,identity,now());
-    if(execArgs.includes('--last')||(execArgs.includes('resume')&&!shape.thread)){process.stderr.write('oab codex run: resume --last is ambiguous; specify an exact thread ID\n');return CODEX_PREFLIGHT_EXIT;}
+    if(!review&&(execArgs.includes('--last')||(execArgs.includes('resume')&&!shape.thread))){process.stderr.write('oab codex run: resume --last is ambiguous; specify an exact thread ID\n');return CODEX_PREFLIGHT_EXIT;}
     const laneKey=laneName?codexLaneKey(identity,runCwd,home,laneName):undefined;
     let existingLane:CodexLane|null=null;
     if(laneName&&laneKey){
