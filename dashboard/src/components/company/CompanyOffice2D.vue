@@ -707,7 +707,6 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     if (prev) {
       const movedHome = !sameHome(prev.home, home);
       const changedZone = prev.zone !== zone;
-      const moved = movedHome || changedZone;
       next.push({
         ...prev,
         ...a,
@@ -715,15 +714,10 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
         crown: a.kind === "owner" || a.roleLabel === "CHAIR",
         zone,
         home,
-        path: moved ? [] : prev.path,
-        c: moved ? home.c : prev.c,
-        r: moved ? home.r : prev.r,
-        state: moved ? baseState : prev.state,
-        pendingMode: moved ? undefined : prev.pendingMode,
-        pendingMsg: moved ? undefined : prev.pendingMsg,
-        targetId: moved ? undefined : prev.targetId,
-        carrying: moved ? undefined : prev.carrying,
-        waitTicks: moved ? 0 : prev.waitTicks,
+        path: changedZone ? [] : prev.path,
+        c: (movedHome && (changedZone || prev.path.length === 0)) ? home.c : prev.c,
+        r: (movedHome && (changedZone || prev.path.length === 0)) ? home.r : prev.r,
+        state: (changedZone || prev.path.length === 0) ? baseState : prev.state,
       });
     } else {
       next.push({
@@ -939,6 +933,24 @@ function isInChairZone(mx: number, my: number): boolean {
   return g.c >= CHAIR_GRID.c1 - 0.5 && g.c <= CHAIR_GRID.c2 + 0.5 && g.r >= CHAIR_GRID.r1 - 0.5 && g.r <= CHAIR_GRID.r2 + 0.5;
 }
 
+function settleAgentAtHome(agentId: string) {
+  const agent = chars.value.find(char => char.id === agentId);
+  if (!agent) return;
+  agent.c = agent.home.c;
+  agent.r = agent.home.r;
+  agent.path = [];
+  agent.state = agent.zone === "nap" ? "nap"
+    : agent.zone === "canteen" ? "canteen"
+    : agent.resting ? "rest"
+    : agent.busy ? "type"
+    : "idle";
+  agent.pendingMode = undefined;
+  agent.pendingMsg = undefined;
+  agent.targetId = undefined;
+  agent.carrying = undefined;
+  agent.waitTicks = 0;
+}
+
 function moveAgentToDesk(candidate: OfficeChar, target: DeskSlot) {
   const matches = chars.value.filter(char => char.id === candidate.id);
   if (matches.length !== 1) return;
@@ -982,6 +994,8 @@ function moveAgentToDesk(candidate: OfficeChar, target: DeskSlot) {
   displacedHomes.value = nextDisplaced;
   saveDeskPlacements();
   syncRealAgents(props.liveAgents);
+  settleAgentAtHome(source.id);
+  if (targetOccupantId) settleAgentAtHome(targetOccupantId);
   rafId = requestAnimationFrame(renderOffice);
 }
 
