@@ -33,9 +33,9 @@ const reading = (primary: number | null, secondary: number | null, extra: Partia
 
 describe('oab codex run', () => {
   it.each([
-    ['review --base main', ['--', 'review', '--base', 'main']],
-    ['exec review --base main', ['--', 'exec', 'review', '--base', 'main']],
-  ])('passes %s to Codex without exec-only flags', async (_label, args) => {
+    {label:'review --base main', args:['--', 'review', '--base', 'main']},
+    {label:'exec review --base main', args:['--', 'exec', 'review', '--base', 'main']},
+  ])('passes $label to Codex without exec-only flags', async ({args}) => {
     const f=fixture(), {exec,done}=f.run(0, '', args, {reading:()=>null});
     expect(await done).toBe(0);
     expect(exec.mock.calls[0][1]).toEqual(['review', '--base', 'main']);
