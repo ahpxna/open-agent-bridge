@@ -772,6 +772,7 @@ function routeBetween(start: OfficeChar, end: TilePt, fromZone: OfficeZone, toZo
     append({ c: 5.2, r: end.r });
     append(end);
   } else {
+    append({ c: 18.8, r: 26.2 });
     append({ c: 22.2, r: 26.2 });
     append({ c: 22.2, r: end.r });
     append(end);
