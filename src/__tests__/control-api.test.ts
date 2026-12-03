@@ -136,6 +136,52 @@ describe('local control boundary', () => {
   });
 });
 
+describe('pipeline dashboard', () => {
+  it('returns bounded whitelisted summaries and skips malformed or symlinked records', async () => {
+    const f = await fixture();
+    const root = join(f.runtime, 'pr-pipelines');
+    const createdAt = '2026-12-03T20:00:00.000Z';
+    const updatedAt = '2026-12-03T20:05:00.000Z';
+    const summary = {
+      id: 'run-1', task: 'Build pipeline dashboard', repo: 'ahpxna/AppOS', baseBranch: 'main',
+      state: 'TESTING', createdAt, updatedAt,
+      pieces: [{
+        id: 'piece-1', thread: 'thread-1', branch: 'feat/dashboard', round: 2, state: 'TESTING',
+        testStatus: 'passed', reviewStatus: 'pending', prUrl: 'https://github.com/ahpxna/AppOS/pull/1',
+        head: 'abcdef1234567', detail: 'Review summary is ready', prompt: 'private prompt',
+        shell: 'rm -rf /', rawTestOutput: 'private test output',
+      }],
+      prompt: 'private run prompt', logPath: '/tmp/private.log',
+    };
+    mkdirSync(join(root, 'run-1'), {recursive: true});
+    writeFileSync(join(root, 'run-1', 'summary.json'), JSON.stringify(summary));
+    mkdirSync(join(root, 'malformed'), {recursive: true});
+    writeFileSync(join(root, 'malformed', 'summary.json'), '{not json');
+    const outside = join(f.root, 'outside-pipeline');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'summary.json'), JSON.stringify({...summary, id: 'linked'}));
+    symlinkSync(outside, join(root, 'linked'), 'dir');
+    mkdirSync(join(root, 'file-link'), {recursive: true});
+    writeFileSync(join(outside, 'file-summary.json'), JSON.stringify({...summary, id: 'file-link'}));
+    symlinkSync(join(outside, 'file-summary.json'), join(root, 'file-link', 'summary.json'));
+
+    const result = await f.request('/pipeline-runs');
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual({
+      runs: [{
+        id: 'run-1', task: 'Build pipeline dashboard', repo: 'ahpxna/AppOS', baseBranch: 'main',
+        state: 'TESTING', createdAt, updatedAt,
+        pieces: [{
+          id: 'piece-1', thread: 'thread-1', branch: 'feat/dashboard', round: 2, state: 'TESTING',
+          testStatus: 'passed', reviewStatus: 'pending', prUrl: 'https://github.com/ahpxna/AppOS/pull/1',
+          head: 'abcdef1234567',
+        }],
+      }],
+    });
+    expect(JSON.stringify(result.body)).not.toMatch(/private prompt|private test output|rm -rf|private\.log/);
+  });
+});
+
 describe('files, journal and rollback', () => {
   it('validates all policy types without writing; records before copies and allows preview-bound undo', async () => {
     const f = await fixture();

@@ -20,7 +20,7 @@
         :key="tab.to"
         :to="tab.to"
         class="nav-tab"
-        :class="($route.path === tab.to || (tab.to === '/' && $route.path.startsWith('/agents'))) ? 'nav-tab--active' : ''"
+        :class="[($route.path === tab.to || (tab.to === '/' && $route.path.startsWith('/agents'))) ? 'nav-tab--active' : '', tab.to === '/pipeline' ? 'nav-tab--compact' : '']"
       >
         {{ tab.label }}
         <span v-if="tab.to === '/inbox' && pendingCount > 0" class="pending-badge">{{ pendingCount }}</span>
@@ -100,6 +100,7 @@ const tabs = [
   { to: "/company", label: "Công ty" },
   { to: "/", label: "agents" },
   { to: "/inbox", label: "inbox" },
+  { to: "/pipeline", label: "pipeline" },
   { to: "/plans", label: "plans" },
   { to: "/control/workers", label: "Điều khiển" },
 ];
@@ -126,6 +127,8 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.nav-tab--compact { min-width: 92px; padding-inline: 12px; }
+
 .registry-chip {
   gap: 6px;
 }

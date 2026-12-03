@@ -8,6 +8,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import("@/views/CompanyView.vue"),
   },
   {
+    path: "/pipeline",
+    name: "pipeline",
+    component: () => import("@/views/PipelineView.vue"),
+  },
+  {
     path: "/control/:section(workers|jobs|changes|chats|policies|services)",
     name: "control",
     component: () => import("@/views/ControlView.vue"),
