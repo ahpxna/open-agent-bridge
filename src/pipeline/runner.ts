@@ -193,7 +193,7 @@ function appendAskHistory(piece: PipelinePiece, ask: ChatGPTAsk, now: () => numb
 }
 
 function reviewBackoffMs(piece: PipelinePiece): number {
-  const misses = piece.history.filter(entry => entry.event === "review awaiting").length;
+  const misses = piece.history.filter((entry: {at: number; event: string; detail?: string}) => entry.event === "review awaiting").length;
   return Math.min(30 * 60_000, REVIEW_BACKOFF_MIN_MS * 2 ** Math.max(0, misses - 1));
 }
 
