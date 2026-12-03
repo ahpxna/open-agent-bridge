@@ -27,6 +27,7 @@ TARGET = "bridge-owned-page"
 MAX_THREAD_TURNS = 40
 BIND_URL_WAIT_SECONDS = 600
 SIDEBAR_SCAN_LIMIT = 5
+COMPOSER_ATTEMPTS = 3
 SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "1.5")))
 CLOSE_TAB_AFTER_SEND = os.getenv("OAB_CHATGPT_CLOSE_TAB_AFTER_SEND", "0").strip().lower() in {"1", "true", "yes", "on"}
 REOPEN_POLL_SECONDS = max(5.0, float(os.getenv("OAB_CHATGPT_REOPEN_POLL_SECONDS", "12.0")))
@@ -550,19 +551,31 @@ def _execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=F
             time.sleep(driver.POLL_SECONDS)
         # Check the prepared DOM text immediately before creating a durable fence.
         # Normalize only browser line endings; allow leading blue @tool chip when tool_name is active.
-        exact = transport.page.evaluate(r"""() => {
-          const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
-          const e = all.find(x => x.getClientRects().length);
-          if (!e) return null;
-          if (e.tagName === "TEXTAREA") return e.value;
-          // ProseMirror keeps one <p> per line (an empty line is an empty <p>); anything else fails closed.
-          const lines = [...e.children];
-          if (lines.length && lines.every(p => p.tagName === "P")) return lines.map(p => p.textContent).join("\n");
-          return e.innerText ?? e.textContent ?? '';
-        }""")
-        exact_norm = exact.replace("\r\n", "\n").strip() if isinstance(exact, str) else ""
-        if not exact_norm or (exact_norm != text.strip() and not (tool_name and exact_norm.endswith(text.strip()))):
-            raise Blocked("composer_content_mismatch")
+        def composer_matches():
+            exact = transport.page.evaluate(r"""() => {
+              const all = [...document.querySelectorAll('div.ProseMirror[contenteditable="true"], #prompt-textarea')];
+              const e = all.find(x => x.getClientRects().length);
+              if (!e) return null;
+              if (e.tagName === "TEXTAREA") return e.value;
+              // ProseMirror keeps one <p> per line (an empty line is an empty <p>); anything else fails closed.
+              const lines = [...e.children];
+              if (lines.length && lines.every(p => p.tagName === "P")) return lines.map(p => p.textContent).join("\n");
+              return e.innerText ?? e.textContent ?? '';
+            }""")
+            norm = exact.replace("\r\n", "\n").strip() if isinstance(exact, str) else ""
+            return bool(norm) and (norm == text.strip() or bool(tool_name and norm.endswith(text.strip())))
+
+        for attempt in range(COMPOSER_ATTEMPTS):
+            if composer_matches():
+                break
+            if attempt == COMPOSER_ATTEMPTS - 1:
+                raise Blocked("composer_content_mismatch")
+            # ChatGPT can re-render the composer (restoring its draft) while a long prompt is
+            # written, dropping blank or whitespace-only lines; let it settle, then rewrite it.
+            time.sleep(1.0)
+            if not tool_name and not composer_matches():
+                page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
+                time.sleep(0.5)
         with db:
             db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,NULL)",
                        (mid, conv, fingerprint, marker, "pending", saved["url"] if saved else None))
