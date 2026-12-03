@@ -40,7 +40,7 @@
         <span v-for="p in props.activeProjects" :key="p" class="pa-proj-pill">{{ p }}</span>
       </div>
       <div class="pa-live-dot">
-        <i class="dot-pulse" /> Kéo nền để xoay/dịch góc 3D · Cuộn chuột để Zoom · Kéo Sếp thả vào 👑 CHAIR để đổi chủ trì
+        <i class="dot-pulse" /> Kéo nền để xoay/dịch góc 3D · Cuộn chuột để Zoom · Kéo agent vào bàn để đổi chỗ · Kéo Sếp vào 👑 CHAIR để đổi chủ trì
       </div>
     </div>
 
@@ -51,9 +51,11 @@
         :height="CANVAS_H"
         class="pa-canvas"
         :class="{ 'pa-canvas--dragging': !!dragChar, 'pa-canvas--panning': isPanning }"
-        @mousedown="onCanvasDown"
-        @mousemove="onCanvasMove"
-        @mouseup="onCanvasUp"
+        @pointerdown="onCanvasPointerDown"
+        @pointermove="onCanvasPointerMove"
+        @pointerup="onCanvasPointerUp"
+        @pointercancel="onCanvasPointerCancel"
+        @lostpointercapture="onCanvasLostPointerCapture"
         @wheel.prevent="onCanvasWheel"
       />
       <!-- Hover tooltip showing exact Chat ID & /<project> (hidden while dragging) -->
@@ -231,6 +233,21 @@ type FilterId = typeof FILTERS[number]["id"];
 type CharState = "idle" | "walk" | "type" | "handoff" | "talk" | "rest" | "canteen" | "nap";
 type OfficeZone = "office" | "canteen" | "nap";
 interface TilePt { c: number; r: number; }
+interface DeskSlot {
+  id: string;
+  home: TilePt;
+  width: number;
+  wing: "boss" | "staff";
+}
+interface StoredDisplacedHome {
+  zone: OfficeZone;
+  home: TilePt;
+}
+interface StoredDeskPlacementState {
+  version: 1;
+  desks: Record<string, string>;
+  displaced: Record<string, StoredDisplacedHome>;
+}
 
 interface OfficeChar extends LiveOfficeAgent {
   shirt: string;
@@ -278,6 +295,10 @@ const dragChar = ref<OfficeChar | null>(null);
 const dragStart = ref({ x: 0, y: 0 });
 const dragPos = ref({ x: 0, y: 0 });
 const overChairZone = ref(false);
+const overDeskId = ref<string | null>(null);
+const deskPlacements = ref<Record<string, string>>({});
+const displacedHomes = ref<Record<string, StoredDisplacedHome>>({});
+let activePointerId: number | null = null;
 
 const visibleChars = computed(() => {
   const f = activeFilter.value;
@@ -325,6 +346,17 @@ const NAP_BEDS: TilePt[] = [
   { c: 24.0, r: 28.8 }, { c: 28.6, r: 28.8 }, { c: 33.2, r: 28.8 }, { c: 37.8, r: 28.8 },
   { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
 ];
+
+// Stable IDs identify physical desk slots, not their occupants or rendered labels.
+const DESK_SLOTS: DeskSlot[] = [
+  ...BOSS_SLOTS.map((home, index) => ({
+    id: `executive-${index + 1}`, home, width: 2.2, wing: "boss" as const,
+  })),
+  ...STAFF_SLOTS.map((home, index) => ({
+    id: `staff-${index + 1}`, home, width: 1.8, wing: "staff" as const,
+  })),
+];
+const DESK_STORAGE_KEY = "open-agent-bridge:company-office:desk-placements:v1";
 // Outer courtyard garden stroll waypoints for resting/canteen bosses
 const GARDEN_WALK_POINTS: TilePt[] = [
   { c: -1.8, r: 10 }, { c: -1.8, r: 22 }, { c: -1.8, r: 32 },
@@ -364,12 +396,130 @@ function toIso(c: number, r: number, z = 0): { x: number; y: number } {
   };
 }
 
-function screenToGrid(mx: number, my: number): TilePt {
+function screenToGrid(mx: number, my: number, z = 0): TilePt {
   const { ox, oy } = isoOrigin();
   const zScale = camZoom.value;
   const dx = (mx - ox) / ((ISO_W / 2) * zScale);
-  const dy = (my - oy) / ((ISO_H / 2) * zScale);
+  const dy = (my - oy) / ((ISO_H / 2) * zScale) + z / (ISO_H / 2);
   return { c: (dx + dy) / 2, r: (dy - dx) / 2 };
+}
+
+function homeKey(home: TilePt): string {
+  return `${home.c.toFixed(4)},${home.r.toFixed(4)}`;
+}
+
+function sameHome(a: TilePt, b: TilePt): boolean {
+  return Math.abs(a.c - b.c) < 0.001 && Math.abs(a.r - b.r) < 0.001;
+}
+
+function loadDeskPlacements() {
+  try {
+    const raw = window.localStorage.getItem(DESK_STORAGE_KEY);
+    if (!raw) return;
+    const stored = JSON.parse(raw) as Partial<StoredDeskPlacementState>;
+    if (stored.version !== 1 || !stored.desks || typeof stored.desks !== "object") return;
+
+    const desks: Record<string, string> = {};
+    const displaced: Record<string, StoredDisplacedHome> = {};
+    const assigned = new Set<string>();
+    for (const slot of DESK_SLOTS) {
+      const agentId = stored.desks[slot.id];
+      if (typeof agentId !== "string" || !agentId || assigned.has(agentId)) continue;
+      desks[slot.id] = agentId;
+      assigned.add(agentId);
+    }
+    if (stored.displaced && typeof stored.displaced === "object") {
+      for (const [agentId, entry] of Object.entries(stored.displaced)) {
+        if (assigned.has(agentId) || !entry || !["office", "canteen", "nap"].includes(entry.zone) ||
+            !Number.isFinite(entry.home?.c) || !Number.isFinite(entry.home?.r)) continue;
+        displaced[agentId] = {
+          zone: entry.zone,
+          home: { c: entry.home.c, r: entry.home.r },
+        };
+        assigned.add(agentId);
+      }
+    }
+    deskPlacements.value = desks;
+    displacedHomes.value = displaced;
+  } catch {
+    deskPlacements.value = {};
+    displacedHomes.value = {};
+  }
+}
+
+function saveDeskPlacements() {
+  const state: StoredDeskPlacementState = {
+    version: 1,
+    desks: deskPlacements.value,
+    displaced: displacedHomes.value,
+  };
+  try {
+    window.localStorage.setItem(DESK_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Storage can be unavailable in private or quota-restricted browser contexts.
+  }
+}
+
+function reconcileDeskPlacements(agentIds: Set<string>) {
+  const desks: Record<string, string> = {};
+  const displaced: Record<string, StoredDisplacedHome> = {};
+  const assigned = new Set<string>();
+  const occupiedHomes = new Set<string>();
+
+  for (const slot of DESK_SLOTS) {
+    const agentId = deskPlacements.value[slot.id];
+    if (!agentId || !agentIds.has(agentId) || assigned.has(agentId)) continue;
+    desks[slot.id] = agentId;
+    assigned.add(agentId);
+    occupiedHomes.add(homeKey(slot.home));
+  }
+  for (const [agentId, entry] of Object.entries(displacedHomes.value)) {
+    if (!agentIds.has(agentId) || assigned.has(agentId) ||
+        !["office", "canteen", "nap"].includes(entry.zone) ||
+        !Number.isFinite(entry.home?.c) || !Number.isFinite(entry.home?.r)) continue;
+    const key = homeKey(entry.home);
+    if (occupiedHomes.has(key)) continue;
+    displaced[agentId] = { zone: entry.zone, home: { ...entry.home } };
+    assigned.add(agentId);
+    occupiedHomes.add(key);
+  }
+
+  const changed = JSON.stringify({ desks, displaced }) !==
+    JSON.stringify({ desks: deskPlacements.value, displaced: displacedHomes.value });
+  deskPlacements.value = desks;
+  displacedHomes.value = displaced;
+  if (changed) saveDeskPlacements();
+}
+
+function deskSlotForAgent(agentId: string): DeskSlot | undefined {
+  const mapped = DESK_SLOTS.find(slot => deskPlacements.value[slot.id] === agentId);
+  if (mapped) return mapped;
+  const agent = chars.value.find(char => char.id === agentId);
+  if (!agent || agent.zone !== "office") return undefined;
+  return DESK_SLOTS.find(slot => sameHome(slot.home, agent.home));
+}
+
+function deskAtScreenPoint(mx: number, my: number): DeskSlot | undefined {
+  // Desk tops sit at z=10; invert the same camera projection used to draw them.
+  const grid = screenToGrid(mx, my, 10);
+  let best: DeskSlot | undefined;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const slot of DESK_SLOTS) {
+    const left = slot.home.c - slot.width / 2 - 0.35;
+    const right = slot.home.c + slot.width / 2 + 0.35;
+    const back = slot.home.r - 1.5;
+    const front = slot.home.r - 0.05;
+    if (grid.c < left || grid.c > right || grid.r < back || grid.r > front) continue;
+    const score = Math.hypot(
+      (grid.c - slot.home.c) / (slot.width / 2 + 0.35),
+      (grid.r - (slot.home.r - 0.775)) / 0.725,
+    );
+    if (score < bestScore) {
+      best = slot;
+      bestScore = score;
+    }
+  }
+  return best;
 }
 
 function adjustZoom(delta: number) {
@@ -516,13 +666,33 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
 
   const staff = uniqueList.filter(a => a.kind === "staff").sort((a, b) => a.id.localeCompare(b.id));
 
+  reconcileDeskPlacements(new Set(uniqueList.filter(a => a.kind !== "owner").map(a => a.id)));
+  const deskByAgent = new Map<string, DeskSlot>();
+  for (const slot of DESK_SLOTS) {
+    const agentId = deskPlacements.value[slot.id];
+    if (agentId) deskByAgent.set(agentId, slot);
+  }
+  const reservedDeskIds = new Set(Object.keys(deskPlacements.value));
+  const reservedHomes = new Set(Object.values(displacedHomes.value).map(entry => homeKey(entry.home)));
+  const availableBossSlots = DESK_SLOTS.filter(slot => slot.wing === "boss" && !reservedDeskIds.has(slot.id));
+  const availableStaffSlots = DESK_SLOTS.filter(slot => slot.wing === "staff" && !reservedDeskIds.has(slot.id));
+  const availableCanteenSlots = CANTEEN_SLOTS.filter(home => !reservedHomes.has(homeKey(home)));
+  const availableNapBeds = NAP_BEDS.filter(home => !reservedHomes.has(homeKey(home)));
+
   let bossIdx = 0;
   let activeGeminiCount = 0;
   let canteenIdx = 0;
   let napIdx = 0;
   let staffIdx = 0;
+  let extraStaffDeskIdx = 0;
+  let staffOverflowIdx = 0;
+  let staffSeed = 30;
 
-  const place = (a: LiveOfficeAgent, home: TilePt, zone: OfficeZone, seed: number) => {
+  const place = (a: LiveOfficeAgent, requestedHome: TilePt, requestedZone: OfficeZone, seed: number) => {
+    const manualDesk = deskByAgent.get(a.id);
+    const displaced = displacedHomes.value[a.id];
+    const home = manualDesk?.home ?? displaced?.home ?? requestedHome;
+    const zone = manualDesk ? "office" : displaced?.zone ?? requestedZone;
     const old = prevById.get(a.id);
     const prev = old && sameBinding(old, a) ? old : undefined;
     const baseState: CharState = zone === "nap" ? "nap"
@@ -532,8 +702,9 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
       : "idle";
     const pt = toIso(home.c, home.r, 0);
     if (prev) {
-      const movedHome = prev.home.c !== home.c || prev.home.r !== home.r;
+      const movedHome = !sameHome(prev.home, home);
       const changedZone = prev.zone !== zone;
+      const moved = movedHome || changedZone;
       next.push({
         ...prev,
         ...a,
@@ -541,10 +712,15 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
         crown: a.kind === "owner" || a.roleLabel === "CHAIR",
         zone,
         home,
-        path: changedZone ? [] : prev.path,
-        c: (movedHome && (changedZone || prev.path.length === 0)) ? home.c : prev.c,
-        r: (movedHome && (changedZone || prev.path.length === 0)) ? home.r : prev.r,
-        state: (changedZone || prev.path.length === 0) ? baseState : prev.state,
+        path: moved ? [] : prev.path,
+        c: moved ? home.c : prev.c,
+        r: moved ? home.r : prev.r,
+        state: moved ? baseState : prev.state,
+        pendingMode: moved ? undefined : prev.pendingMode,
+        pendingMsg: moved ? undefined : prev.pendingMsg,
+        targetId: moved ? undefined : prev.targetId,
+        carrying: moved ? undefined : prev.carrying,
+        waitTicks: moved ? 0 : prev.waitTicks,
       });
     } else {
       next.push({
@@ -568,14 +744,30 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   };
 
   const napSpot = (idx: number): TilePt => {
-    const base = NAP_BEDS[idx % NAP_BEDS.length]!;
-    const layer = Math.floor(idx / NAP_BEDS.length);
+    if (availableNapBeds.length === 0) {
+      return { c: 24 + (idx % 4) * 4.6, r: 22.4 + Math.floor(idx / 4) * 3.2 + 0.4 };
+    }
+    const base = availableNapBeds[idx % availableNapBeds.length]!;
+    const layer = Math.floor(idx / availableNapBeds.length);
     return layer === 0 ? base : { c: base.c + layer * 0.9, r: base.r + layer * 0.35 };
   };
 
   for (const a of owners) place(a, { c: 4, r: 3.8 }, "office", 0);
 
   for (const a of bosses) {
+    const manualDesk = deskByAgent.get(a.id);
+    const displaced = displacedHomes.value[a.id];
+    if (manualDesk) {
+      place(a, manualDesk.home, "office", bossIdx + 1);
+      if (a.provider === "gemini") activeGeminiCount += 1;
+      continue;
+    }
+    if (displaced) {
+      place(a, displaced.home, displaced.zone, bossIdx + 10);
+      if (displaced.zone === "office" && a.provider === "gemini") activeGeminiCount += 1;
+      continue;
+    }
+
     const isRecent = projectRecency.has(a.projectName);
     const shouldNap = a.resting || (!a.online && !a.busy);
     // Keep recently active bosses + at least 1 Gemini on the Executive Floor;
@@ -583,30 +775,52 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     const keepGeminiOnFloor = a.provider === "gemini" && (isRecent || activeGeminiCount < 2);
     const shouldCanteen = !shouldNap && (
       (hasRecentActivity && !isRecent && !keepGeminiOnFloor && !a.busy) ||
-      bossIdx >= BOSS_SLOTS.length
+      bossIdx >= availableBossSlots.length
     );
 
     if (shouldNap) {
       place(a, napSpot(napIdx), "nap", napIdx + 10);
       napIdx += 1;
-    } else if (shouldCanteen) {
-      if (canteenIdx < CANTEEN_SLOTS.length) {
-        place(a, CANTEEN_SLOTS[canteenIdx]!, "canteen", canteenIdx + 20);
-        canteenIdx += 1;
-      } else {
-        place(a, napSpot(napIdx), "nap", napIdx + 10);
-        napIdx += 1;
-      }
-    } else {
-      place(a, BOSS_SLOTS[bossIdx]!, "office", bossIdx + 1);
+    } else if (shouldCanteen && canteenIdx < availableCanteenSlots.length) {
+      place(a, availableCanteenSlots[canteenIdx]!, "canteen", canteenIdx + 20);
+      canteenIdx += 1;
+    } else if (!shouldCanteen && bossIdx < availableBossSlots.length) {
+      place(a, availableBossSlots[bossIdx]!.home, "office", bossIdx + 1);
       bossIdx += 1;
       if (a.provider === "gemini") activeGeminiCount += 1;
+    } else if (canteenIdx < availableCanteenSlots.length) {
+      place(a, availableCanteenSlots[canteenIdx]!, "canteen", canteenIdx + 20);
+      canteenIdx += 1;
+    } else {
+      place(a, napSpot(napIdx), "nap", napIdx + 10);
+      napIdx += 1;
     }
   }
 
+  const usedBossDeskIds = new Set(availableBossSlots.slice(0, bossIdx).map(slot => slot.id));
+  const extraStaffDesks = availableBossSlots.filter(slot => !usedBossDeskIds.has(slot.id));
   for (const a of staff) {
-    place(a, STAFF_SLOTS[staffIdx % STAFF_SLOTS.length]!, "office", staffIdx + 30);
-    staffIdx += 1;
+    const manualDesk = deskByAgent.get(a.id);
+    const displaced = displacedHomes.value[a.id];
+    if (manualDesk) {
+      place(a, manualDesk.home, "office", staffSeed++);
+      continue;
+    }
+    if (displaced) {
+      place(a, displaced.home, displaced.zone, staffSeed++);
+      continue;
+    }
+
+    let home: TilePt;
+    if (staffIdx < availableStaffSlots.length) {
+      home = availableStaffSlots[staffIdx++]!.home;
+    } else if (extraStaffDeskIdx < extraStaffDesks.length) {
+      home = extraStaffDesks[extraStaffDeskIdx++]!.home;
+    } else {
+      const overflow = staffOverflowIdx++;
+      home = { c: 4.5 + (overflow % 7) * 5.5, r: 18.8 + Math.floor(overflow / 7) * 1.5 };
+    }
+    place(a, home, "office", staffSeed++);
   }
 
   const current = (old: OfficeChar | null | undefined) =>
@@ -711,26 +925,85 @@ function isInChairZone(mx: number, my: number): boolean {
   return g.c >= CHAIR_GRID.c1 - 0.5 && g.c <= CHAIR_GRID.c2 + 0.5 && g.r >= CHAIR_GRID.r1 - 0.5 && g.r <= CHAIR_GRID.r2 + 0.5;
 }
 
-function onCanvasDown(ev: MouseEvent) {
+function moveAgentToDesk(candidate: OfficeChar, target: DeskSlot) {
+  const source = resolveChar(candidate.id);
+  if (!source || source.kind === "owner" || !sameBinding(candidate, source)) return;
+
+  const sourceDesk = deskSlotForAgent(source.id);
+  if (sourceDesk?.id === target.id) return;
+
+  const mappedOccupant = deskPlacements.value[target.id];
+  const visibleOccupant = chars.value.find(char =>
+    char.id !== source.id && char.zone === "office" && sameHome(char.home, target.home),
+  );
+  const targetOccupantId = mappedOccupant ?? visibleOccupant?.id;
+  if (targetOccupantId === source.id) return;
+
+  const nextDesks = { ...deskPlacements.value };
+  const nextDisplaced = { ...displacedHomes.value };
+  for (const [deskId, agentId] of Object.entries(nextDesks)) {
+    if (agentId === source.id && deskId !== target.id) delete nextDesks[deskId];
+  }
+
+  if (targetOccupantId) {
+    if (sourceDesk) {
+      nextDesks[sourceDesk.id] = targetOccupantId;
+      delete nextDisplaced[targetOccupantId];
+    } else {
+      nextDisplaced[targetOccupantId] = {
+        zone: source.zone,
+        home: { ...source.home },
+      };
+    }
+  } else if (sourceDesk) {
+    delete nextDesks[sourceDesk.id];
+  }
+
+  nextDesks[target.id] = source.id;
+  delete nextDisplaced[source.id];
+
+  deskPlacements.value = nextDesks;
+  displacedHomes.value = nextDisplaced;
+  saveDeskPlacements();
+  syncRealAgents(props.liveAgents);
+  rafId = requestAnimationFrame(renderOffice);
+}
+
+function onCanvasPointerDown(ev: PointerEvent) {
+  if (ev.button !== 0 || !ev.isPrimary) return;
   const pt = canvasCoords(ev);
   if (!pt) return;
   const found = hitTestChar(ev);
   if (found) {
     if (selectedId.value !== found.id) chatPrompt.value = "";
     selectedId.value = found.id;
-    if (canSetChair(found) && !props.chairSending) {
+    if (found.kind !== "owner") {
       dragCandidate.value = found;
       dragStart.value = { x: pt.mx, y: pt.my };
       dragPos.value = { x: pt.mx, y: pt.my };
+      activePointerId = ev.pointerId;
+      try {
+        canvasRef.value?.setPointerCapture(ev.pointerId);
+      } catch {
+        activePointerId = null;
+      }
     }
     return;
   }
-  // Dragging empty canvas pans the 3D camera (clamped to campus bounds)
+
+  // Dragging empty canvas pans the 3D camera (clamped to campus bounds).
   isPanning.value = true;
   panStart.value = { x: pt.mx, y: pt.my, panX: camPan.value.x, panY: camPan.value.y };
+  activePointerId = ev.pointerId;
+  try {
+    canvasRef.value?.setPointerCapture(ev.pointerId);
+  } catch {
+    activePointerId = null;
+  }
 }
 
-function onCanvasMove(ev: MouseEvent) {
+function onCanvasPointerMove(ev: PointerEvent) {
+  if (activePointerId !== null && ev.pointerId !== activePointerId) return;
   const pt = canvasCoords(ev);
   if (!pt) return;
   if (isPanning.value) {
@@ -748,7 +1021,8 @@ function onCanvasMove(ev: MouseEvent) {
     }
     if (dragChar.value) {
       dragPos.value = { x: pt.mx, y: pt.my };
-      overChairZone.value = isInChairZone(pt.mx, pt.my);
+      overChairZone.value = canSetChair(dragChar.value) && isInChairZone(pt.mx, pt.my);
+      overDeskId.value = deskAtScreenPoint(pt.mx, pt.my)?.id ?? null;
       return;
     }
   }
@@ -763,15 +1037,46 @@ function onCanvasMove(ev: MouseEvent) {
   }
 }
 
-function onCanvasUp(ev: MouseEvent) {
-  const pt = canvasCoords(ev);
-  if (dragChar.value && pt && isInChairZone(pt.mx, pt.my)) {
-    requestChair(dragChar.value);
-  }
+function clearPointerInteraction(ev: PointerEvent, releaseCapture: boolean) {
+  if (activePointerId !== null && ev.pointerId !== activePointerId) return;
+  const capturedPointerId = activePointerId;
+  activePointerId = null;
   dragCandidate.value = null;
   dragChar.value = null;
   overChairZone.value = false;
+  overDeskId.value = null;
   isPanning.value = false;
+  const canvas = canvasRef.value;
+  if (releaseCapture && capturedPointerId !== null && canvas?.hasPointerCapture(capturedPointerId)) {
+    try {
+      canvas.releasePointerCapture(capturedPointerId);
+    } catch {
+      // The browser may already have released capture during cancellation.
+    }
+  }
+}
+
+function onCanvasPointerUp(ev: PointerEvent) {
+  if (activePointerId !== null && ev.pointerId !== activePointerId) return;
+  const pt = canvasCoords(ev);
+  const dragged = dragChar.value;
+  if (dragged && pt) {
+    if (canSetChair(dragged) && isInChairZone(pt.mx, pt.my)) {
+      requestChair(dragged);
+    } else if (!isInChairZone(pt.mx, pt.my)) {
+      const target = deskAtScreenPoint(pt.mx, pt.my);
+      if (target) moveAgentToDesk(dragged, target);
+    }
+  }
+  clearPointerInteraction(ev, true);
+}
+
+function onCanvasPointerCancel(ev: PointerEvent) {
+  clearPointerInteraction(ev, true);
+}
+
+function onCanvasLostPointerCapture(ev: PointerEvent) {
+  clearPointerInteraction(ev, false);
 }
 
 function onCanvasWheel(ev: WheelEvent) {
@@ -779,11 +1084,8 @@ function onCanvasWheel(ev: WheelEvent) {
 }
 
 function onStageLeave() {
+  if (activePointerId !== null) return;
   hoveredChar.value = null;
-  dragCandidate.value = null;
-  dragChar.value = null;
-  overChairZone.value = false;
-  isPanning.value = false;
 }
 
 function canSetChair(a: LiveOfficeAgent): boolean {
@@ -1237,10 +1539,11 @@ function renderOffice() {
   drawIsoBox(ctx, 20.9, 28.0, 0.35, 5.5, 10, 0, "#475569", "#334155", "#1e293b");
 
   // 👑 Golden 3D Chair Throne Dais (drag-and-drop target)
-  const glowFill = dragChar.value
+  const chairDrag = !!dragChar.value && canSetChair(dragChar.value);
+  const glowFill = chairDrag
     ? (overChairZone.value ? "rgba(251, 191, 36, 0.42)" : "rgba(251, 191, 36, 0.20)")
     : "rgba(251, 191, 36, 0.09)";
-  const glowStroke = dragChar.value
+  const glowStroke = chairDrag
     ? (overChairZone.value ? "#fbbf24" : "rgba(251, 191, 36, 0.85)")
     : "rgba(251, 191, 36, 0.4)";
   drawIsoQuad(ctx, CHAIR_GRID.c1, CHAIR_GRID.r1, CHAIR_GRID.c2, CHAIR_GRID.r2, 1, glowFill, glowStroke, dragChar.value ? 2.5 : 1.2);
@@ -1258,6 +1561,23 @@ function renderOffice() {
   labelAt(2.2, 11.7, "⚡ SAN NHAN VIEN & BATCH (CHATGPT / GEMINI CHAT)", "rgba(125, 211, 252, 0.85)");
   labelAt(1.8, 21.0, "☕ CAN TIN & CA PHE (DU AN IT DUNG)", "rgba(252, 211, 77, 0.9)");
   labelAt(22.5, 21.0, "💤 PHONG NGU TRUA (CLAUDE / CODEX / SEP NGHI)", "rgba(147, 197, 253, 0.9)");
+
+  const targetDesk = overDeskId.value
+    ? DESK_SLOTS.find(slot => slot.id === overDeskId.value)
+    : undefined;
+  if (dragChar.value && targetDesk) {
+    drawIsoQuad(
+      ctx,
+      targetDesk.home.c - targetDesk.width / 2 - 0.35,
+      targetDesk.home.r - 1.5,
+      targetDesk.home.c + targetDesk.width / 2 + 0.35,
+      targetDesk.home.r - 0.05,
+      10.2,
+      "rgba(52, 211, 153, 0.24)",
+      "#34d399",
+      2.2,
+    );
+  }
 
   // Draw 3D Furniture sorted by isometric depth (c + r)
   type Drawable = { depth: number; draw: () => void };
@@ -1311,6 +1631,7 @@ let timer: number | undefined;
 let rafId = 0;
 
 onMounted(() => {
+  loadDeskPlacements();
   syncRealAgents(props.liveAgents);
   renderOffice();
   timer = window.setInterval(() => {
@@ -1338,6 +1659,14 @@ watch(() => props.liveActivity, (list) => {
 }, { deep: true });
 
 onBeforeUnmount(() => {
+  if (activePointerId !== null && canvasRef.value?.hasPointerCapture(activePointerId)) {
+    try {
+      canvasRef.value.releasePointerCapture(activePointerId);
+    } catch {
+      // The canvas may already have lost capture.
+    }
+  }
+  activePointerId = null;
   if (timer !== undefined) clearInterval(timer);
   if (rafId) cancelAnimationFrame(rafId);
 });
@@ -1360,7 +1689,7 @@ onBeforeUnmount(() => {
 .pa-live-dot { display: flex; align-items: center; gap: 6px; font-size: 0.73rem; color: #6ee7b7; }
 .dot-pulse { width: 8px; height: 8px; border-radius: 999px; background: #10b981; display: inline-block; box-shadow: 0 0 8px #10b981; }
 .pa-stage { position: relative; overflow: hidden; border-radius: 12px; border: 1px solid rgba(148,163,184,0.28); background: #0b1120; user-select: none; }
-.pa-canvas { display: block; width: 100%; height: auto; margin: 0 auto; cursor: grab; }
+.pa-canvas { display: block; width: 100%; height: auto; margin: 0 auto; cursor: grab; touch-action: none; }
 .pa-canvas--dragging, .pa-canvas--panning { cursor: grabbing; }
 .pa-tooltip { position: absolute; pointer-events: none; z-index: 10; min-width: 210px; max-width: 290px; padding: 8px 10px; border-radius: 8px; background: rgba(15,23,42,0.96); border: 1px solid rgba(56,189,248,0.6); box-shadow: 0 8px 24px rgba(0,0,0,0.45); font-size: 0.76rem; color: #f8fafc; }
 .pa-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 3px; }
