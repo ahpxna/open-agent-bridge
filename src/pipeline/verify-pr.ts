@@ -89,7 +89,6 @@ const TEST_TIMEOUT_MS = 30 * 60_000;
 const REVIEW_TIMEOUT_MS = 15 * 60_000;
 const TERMINATION_GRACE_MS = 2_000;
 
-const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 const SECRET_REDACTION_RE =
   /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g;
 
@@ -198,7 +197,38 @@ function runProcess(
 }
 
 function cleanOutput(value: string): string {
-  return value.replace(ANSI_RE, "");
+  let output = "";
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) !== 27) {
+      output += value[index];
+      continue;
+    }
+    if (value[index + 1] !== "[") continue;
+    index += 2;
+    while (index < value.length) {
+      const code = value.charCodeAt(index);
+      if (code >= 0x40 && code <= 0x7e) break;
+      index += 1;
+    }
+  }
+  return output;
+}
+
+function hasControlCharacters(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function replaceControlCharacters(value: string, replacement: string): string {
+  let output = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    output += code < 0x20 || code === 0x7f ? replacement : value[index];
+  }
+  return output;
 }
 
 function redactSecrets(value: string): string {
@@ -212,9 +242,9 @@ function redactSecrets(value: string): string {
 }
 
 function normalizeFailureId(value: string): string | null {
-  const id = redactSecrets(cleanOutput(value).trim());
-  if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) return null;
-  return id;
+  const raw = cleanOutput(value).trim();
+  if (!raw || raw.length > 512 || hasControlCharacters(raw)) return null;
+  return redactSecrets(raw);
 }
 
 function normalizeBaseline(values: string[]): string[] {
@@ -598,6 +628,7 @@ function codexEnvironment(): NodeJS.ProcessEnv {
     "XDG_RUNTIME_DIR",
     "XDG_STATE_HOME",
     "CODEX_HOME",
+    "OAB_CODEX_CLI_HOME",
     "AGENT_BRIDGE_IDENTITY",
   ]);
   const env: NodeJS.ProcessEnv = {};
@@ -608,9 +639,7 @@ function codexEnvironment(): NodeJS.ProcessEnv {
 }
 
 function sanitizeFinding(value: string): string | null {
-  const finding = redactSecrets(cleanOutput(value))
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
-    .trim();
+  const finding = replaceControlCharacters(redactSecrets(cleanOutput(value)), " ").trim();
   if (!finding || finding.length > MAX_FINDING_LENGTH) return null;
   return finding;
 }
@@ -818,17 +847,22 @@ async function runCodexReview(
 /**
  * Verify a detached PR worktree without changing it.
  *
- * Generic test commands must emit one stable OAB_FAIL <id> line per failed
- * case and exit 1 when failures exist (0 otherwise). Pytest commands are parsed
- * from their FAILED/ERROR summary and must include a matching terminal summary.
- * A nonzero exit that cannot be fully explained by those protocols is an error;
- * baseline IDs can excuse only completely identified test failures.
+ * Generic test commands must capture every failed case, emit one stable
+ * OAB_FAIL <id> line per case, and exit 1 only when the complete failure set is
+ * identified. A wrapper should run the suite to completion, parse its own
+ * machine-readable failure report, print each ID as OAB_FAIL <id>, then exit 1;
+ * return 0 for a clean run and a different nonzero code for runner/collection
+ * errors. Pytest commands use FAILED/ERROR node IDs plus a matching final summary.
+ * Baseline IDs excuse only fully identified test failures, never truncation,
+ * interruption, infrastructure errors, or an unexplained exit.
  *
  * The base and head arguments are full GitHub-verified commit SHAs. The worktree
  * must be detached at head, clean, and have an origin matching repo. Codex is
  * run through oab codex run -- exec with a read-only sandbox and closed stdin.
- * Its review passes only after a completed JSONL turn returns the exact verdict
- * schema and echoes the SHA-256 of the independently verified base-to-head diff.
+ * Review fails closed unless oab exits 0, the JSONL turn completes, exactly one
+ * completed agent message matches the required verdict schema, and its diff hash
+ * matches the independently verified base-to-head diff. Missing, malformed,
+ * truncated, interrupted, or ambiguous review output is an error.
  */
 export async function verifyPr(
   input: VerifyPrInput,
