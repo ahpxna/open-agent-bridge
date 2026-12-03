@@ -416,7 +416,7 @@ function officeProjects(): OfficeProject[] {
   const byKey = new Map<string, string>();
   const candidates = [
     ...props.activeProjects,
-    ...props.liveAgents.map(agent => agent.projectName),
+    ...props.liveAgents.map(agent => agent.projectPath || agent.projectName),
   ];
   for (const value of candidates) {
     if (typeof value !== "string" || !value.trim()) continue;
