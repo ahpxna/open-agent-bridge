@@ -940,8 +940,10 @@ function isInChairZone(mx: number, my: number): boolean {
 }
 
 function moveAgentToDesk(candidate: OfficeChar, target: DeskSlot) {
-  const source = resolveChar(candidate.id);
-  if (!source || source.kind === "owner" || !sameBinding(candidate, source)) return;
+  const matches = chars.value.filter(char => char.id === candidate.id);
+  if (matches.length !== 1) return;
+  const source = matches[0]!;
+  if (source.kind === "owner" || !sameBinding(candidate, source)) return;
 
   const sourceDesk = deskSlotForAgent(source.id);
   if (sourceDesk?.id === target.id) return;
