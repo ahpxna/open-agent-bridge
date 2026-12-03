@@ -51,6 +51,15 @@ export interface CodexRunOptions {
   progressFile?:string;
 }
 const VALUE_FLAGS=new Set(['-m','--model','-c','--config','-C','--cd','-s','--sandbox','-p','--profile','-o','--output-last-message','-i','--image','--color','--output-schema','--add-dir','--enable','--disable','-a','--ask-for-approval','--local-provider']);
+/** Build the CLI argv without leaking exec-only flags into Codex subcommands. */
+export function buildCodexRunArgv(args:string[]):{argv:string[];review:boolean}{
+  if(args[0]==='review')return {argv:[...args],review:true};
+  if(args[0]==='exec'&&args[1]==='review')return {argv:args.slice(1),review:true};
+  const argv=args[0]==='exec'?[...args]:['exec',...args];
+  if(!argv.some(a=>a.includes(`${MCP_SERVER_NAME}.tool_timeout_sec`)))
+    argv.splice(1,0,'-c',`mcp_servers.${MCP_SERVER_NAME}.tool_timeout_sec=${CODEX_ASK_TIMEOUT_S}.0`);
+  return {argv,review:false};
+}
 /** Where the prompt, the resumed thread and the working folder sit in `codex exec` arguments. */
 export function execShape(args:string[]):{prompt:number|null;thread:string|null;cd:string|null}{
   const pos:number[]=[];let cd:string|null=null;
@@ -502,9 +511,10 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
     if(args[0]==='--')args.shift();
     const runtimeDir=dirname(statePath),identity=o.identity??process.env.AGENT_BRIDGE_IDENTITY??'global';
     if(!identity.trim()){process.stderr.write('oab codex run: unresolved identity\n');return CODEX_PREFLIGHT_EXIT;}
-    let execArgs=args[0]==='exec'?[...args]:['exec',...args];
-    if(!execArgs.some(a=>a.includes(`${MCP_SERVER_NAME}.tool_timeout_sec`)))execArgs.splice(1,0,'-c',`mcp_servers.${MCP_SERVER_NAME}.tool_timeout_sec=${CODEX_ASK_TIMEOUT_S}.0`);
-    let shape=execShape(execArgs),runCwd=canonicalCodexHome(shape.cd?resolve(cwd,shape.cd):cwd);
+    const built=buildCodexRunArgv(args);
+    let execArgs=built.argv;
+    const review=built.review;
+    let shape=review?{prompt:null,thread:null,cd:null}:execShape(execArgs),runCwd=canonicalCodexHome(shape.cd?resolve(cwd,shape.cd):cwd);
     const reporter=codexRunReporter(runCwd,identity,now());
     if(execArgs.includes('--last')||(execArgs.includes('resume')&&!shape.thread)){process.stderr.write('oab codex run: resume --last is ambiguous; specify an exact thread ID\n');return CODEX_PREFLIGHT_EXIT;}
     const laneKey=laneName?codexLaneKey(identity,runCwd,home,laneName):undefined;
@@ -526,7 +536,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
           return CODEX_PREFLIGHT_EXIT;
         }
       }finally{q.close();}
-      if(existingLane?.thread_id){
+      if(existingLane?.thread_id&&!review){
         try{execArgs=injectLaneResume(execArgs,existingLane.thread_id);shape=execShape(execArgs);}
         catch(e){process.stderr.write(`oab codex run: ${e instanceof Error?e.message:String(e)}\n`);return CODEX_PREFLIGHT_EXIT;}
       }
@@ -565,7 +575,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
           :`${who} has used ${pct(primary)} of its 5-hour window and ${pct(secondary)} of its weekly window (limits for starting: ${CODEX_PREFLIGHT.primary}% / ${CODEX_PREFLIGHT.secondary}%)`;
         const reset=Math.max(outage?.expiresAt??0,reading?Math.max((secondary??0)>=CODEX_PREFLIGHT.secondary?reading.secondaryResetsAt??0:0,(primary??0)>=CODEX_PREFLIGHT.primary?reading.primaryResetsAt??0:0,reading.reached?codexReadingReset(reading)??0:0):0);
         let queued='';
-        if(Number.isFinite(reset)&&reset>now()&&reset<=now()+CODEX_MAX_OUTAGE_MS){
+        if(!review&&Number.isFinite(reset)&&reset>now()&&reset<=now()+CODEX_MAX_OUTAGE_MS){
           const prompt=shape.prompt!==null?execArgs[shape.prompt]:!process.stdin.isTTY?envelope+readFileSync(0,'utf8'):null;
           if(prompt){
             const thread=shape.thread??existingLane?.thread_id??'queued:'+randomUUID(),due=reset+60_000;
@@ -607,7 +617,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
     }
     if(!limit)return code;
     const due=shortCodexReset(limit,now(),home);
-    if(due&&thread&&/^[0-9a-f-]{36}$/i.test(thread)){
+    if(!review&&due&&thread&&/^[0-9a-f-]{36}$/i.test(thread)){
       const q=new CodexResumeQueue(statePath);
       try{q.enqueue({thread,cwd:runCwd,home,codexTwin:twin,binary,args:codexResumeArgs(execArgs,thread),env,due,identity,reason:limit,laneKey,taskId});}finally{q.close();}
       const notice=`${who} chat ${thread} resumes automatically at ${new Date(due).toISOString()} on the same account; progress file ${progressFile}`;
