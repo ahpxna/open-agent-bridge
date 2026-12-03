@@ -550,6 +550,20 @@ async function verifyContext(input: VerifyPrInput): Promise<VerifiedContext> {
 
 async function worktreeStillMatches(cwd: string, headSha: string): Promise<boolean> {
   try {
+    const symbolicHead = await runProcess("git", ["symbolic-ref", "--quiet", "HEAD"], {
+      cwd,
+      timeoutMs: GIT_TIMEOUT_MS,
+      maxOutputBytes: 4 * 1024,
+    });
+    if (
+      symbolicHead.spawnError ||
+      symbolicHead.timedOut ||
+      symbolicHead.signal ||
+      symbolicHead.code !== 1
+    ) {
+      return false;
+    }
+
     const currentHead = (
       await gitOutput(cwd, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
     ).trim().toLowerCase();
