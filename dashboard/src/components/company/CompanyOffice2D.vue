@@ -332,11 +332,6 @@ const NAP_BEDS: TilePt[] = [
   { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
 ];
 // Outer courtyard garden stroll waypoints for resting/canteen bosses
-const GARDEN_WALK_POINTS: TilePt[] = [
-  { c: -1.8, r: 10 }, { c: -1.8, r: 22 }, { c: -1.8, r: 32 },
-  { c: 10, r: 35.8 }, { c: 24, r: 35.8 }, { c: 38, r: 35.8 },
-  { c: 43.8, r: 28 }, { c: 43.8, r: 16 }, { c: 43.8, r: 5 },
-];
 const PLANTS: TilePt[] = [
   { c: 1.2, r: 1.2 }, { c: 40.5, r: 1.2 }, { c: 1.2, r: 19.2 }, { c: 40.5, r: 19.2 },
   { c: 1.2, r: 32.8 }, { c: 20.5, r: 32.8 }, { c: 40.5, r: 32.8 },
@@ -700,9 +695,9 @@ function compactRoute(start: TilePt, waypoints: TilePt[]): TilePt[] {
 }
 
 function officeLane(row: number): number {
-  if (row < 5.5) return 5.15;
-  if (row < 10) return 9.35;
-  if (row < 15) return 15.1;
+  if (row <= 5.5) return 5.15;
+  if (row <= 10) return 9.35;
+  if (row <= 15.5) return 15.1;
   return 19.1;
 }
 
@@ -817,22 +812,27 @@ function startOfficeWander(c: OfficeChar): void {
 }
 
 function startCafeConversation(c: OfficeChar): boolean {
-  const partner = chars.value
-    .filter(candidate =>
-      candidate.id !== c.id &&
-      candidate.zone === "canteen" &&
-      candidate.online &&
-      !candidate.resting &&
-      !candidate.pendingMode &&
-      !candidate.ambientMode &&
-      candidate.path.length === 0 &&
-      candidate.id !== selectedId.value &&
-      candidate.id !== dragChar.value?.id &&
-      candidate.id !== dragCandidate.value?.id,
-    )
-    .sort((a, b) =>
-      Math.hypot(a.c - c.c, a.r - c.r) - Math.hypot(b.c - c.c, b.r - c.r),
-    )[0];
+  let partner: OfficeChar | undefined;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const candidate of chars.value) {
+    if (
+      candidate.id === c.id ||
+      candidate.zone !== "canteen" ||
+      !candidate.online ||
+      candidate.resting ||
+      candidate.pendingMode ||
+      candidate.ambientMode ||
+      candidate.path.length > 0 ||
+      candidate.id === selectedId.value ||
+      candidate.id === dragChar.value?.id ||
+      candidate.id === dragCandidate.value?.id
+    ) continue;
+    const distance = Math.hypot(candidate.c - c.c, candidate.r - c.r);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      partner = candidate;
+    }
+  }
   if (!partner) return false;
 
   const approach = {
@@ -1160,6 +1160,7 @@ async function copyChatId(id: string) {
 
 let simTick = 0;
 let reduceMotion = false;
+let ambientStartsThisTick = 0;
 let motionQuery: MediaQueryList | undefined;
 
 function syncMotionPreference(): void {
@@ -1168,6 +1169,7 @@ function syncMotionPreference(): void {
 
 function stepAnimation() {
   simTick += 1;
+  ambientStartsThisTick = 0;
   const speed = reduceMotion ? 0.56 : 0.14;
   for (const c of chars.value) {
     if (!reduceMotion) c.animFrame += 1;
@@ -1254,12 +1256,14 @@ function stepAnimation() {
     if (c.ambientNextTick === undefined) {
       c.ambientNextTick = simTick + (c.ambientSeed % 90);
     }
-    if (simTick < c.ambientNextTick) continue;
+    if (simTick < c.ambientNextTick || ambientStartsThisTick >= 3) continue;
 
     if (c.zone === "canteen") {
       startCafeActivity(c);
+      ambientStartsThisTick += 1;
     } else if (c.zone === "office") {
       startOfficeWander(c);
+      ambientStartsThisTick += 1;
     }
   }
 }
@@ -1543,24 +1547,6 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
     ctx.fillText(text, rect.x + rect.w / 2, rect.y + rect.h - 3.5);
     ctx.textAlign = "left";
   }
-}
-
-function drawBubble(ctx: CanvasRenderingContext2D, c: OfficeChar) {
-  if (!c.bubble) return;
-  const text = c.bubble.text.slice(0, 34);
-  ctx.font = "bold 9px sans-serif";
-  const tw = Math.max(52, ctx.measureText(text).width + 12);
-  const bx = Math.max(8, Math.min(CANVAS_W - tw - 8, Math.round(c.screenX - tw / 2)));
-  const by = Math.max(8, Math.round(c.screenY - 62 * camZoom.value));
-  ctx.fillStyle = c.bubble.tone === "handoff" ? "#fef3c7" : "#f8fafc";
-  ctx.strokeStyle = c.bubble.tone === "handoff" ? "#d97706" : "#334155";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.roundRect(bx, by, tw, 18, 5);
-  ctx.fill();
-  ctx.stroke();
-  ctx.fillStyle = "#0f172a";
-  ctx.fillText(text, bx + 6, by + 12);
 }
 
 function renderOffice() {
