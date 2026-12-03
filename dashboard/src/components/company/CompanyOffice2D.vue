@@ -468,10 +468,11 @@ function reconcileDeskPlacements(agentIds: Set<string>) {
 
   for (const slot of DESK_SLOTS) {
     const agentId = deskPlacements.value[slot.id];
-    if (!agentId || !agentIds.has(agentId) || assigned.has(agentId)) continue;
+    const key = homeKey(slot.home);
+    if (!agentId || !agentIds.has(agentId) || assigned.has(agentId) || occupiedHomes.has(key)) continue;
     desks[slot.id] = agentId;
     assigned.add(agentId);
-    occupiedHomes.add(homeKey(slot.home));
+    occupiedHomes.add(key);
   }
   for (const [agentId, entry] of Object.entries(displacedHomes.value)) {
     if (!agentIds.has(agentId) || assigned.has(agentId) ||
@@ -666,7 +667,8 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
 
   const staff = uniqueList.filter(a => a.kind === "staff").sort((a, b) => a.id.localeCompare(b.id));
 
-  reconcileDeskPlacements(new Set(uniqueList.filter(a => a.kind !== "owner").map(a => a.id)));
+  const placementAgentIds = new Set(uniqueList.filter(a => a.kind !== "owner").map(a => a.id));
+  if (placementAgentIds.size > 0) reconcileDeskPlacements(placementAgentIds);
   const deskByAgent = new Map<string, DeskSlot>();
   for (const slot of DESK_SLOTS) {
     const agentId = deskPlacements.value[slot.id];
