@@ -249,6 +249,12 @@ interface OfficeChar extends LiveOfficeAgent {
   targetId?: string;
   pendingMode?: "handoff" | "talk" | "return";
   pendingMsg?: string;
+  ambientMode?: "office-wander" | "office-pause" | "office-return" | "coffee-run" | "coffee-seat" | "cafe-talk" | "cafe-reply" | "cafe-return";
+  ambientTargetId?: string;
+  ambientUntilTick?: number;
+  ambientNextTick?: number;
+  ambientSeed?: number;
+  coffeeCup?: boolean;
   waitTicks: number;
   screenX: number;
   screenY: number;
@@ -324,12 +330,6 @@ const NAP_BEDS: TilePt[] = [
   { c: 24.0, r: 25.6 }, { c: 28.6, r: 25.6 }, { c: 33.2, r: 25.6 }, { c: 37.8, r: 25.6 },
   { c: 24.0, r: 28.8 }, { c: 28.6, r: 28.8 }, { c: 33.2, r: 28.8 }, { c: 37.8, r: 28.8 },
   { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
-];
-// Outer courtyard garden stroll waypoints for resting/canteen bosses
-const GARDEN_WALK_POINTS: TilePt[] = [
-  { c: -1.8, r: 10 }, { c: -1.8, r: 22 }, { c: -1.8, r: 32 },
-  { c: 10, r: 35.8 }, { c: 24, r: 35.8 }, { c: 38, r: 35.8 },
-  { c: 43.8, r: 28 }, { c: 43.8, r: 16 }, { c: 43.8, r: 5 },
 ];
 const PLANTS: TilePt[] = [
   { c: 1.2, r: 1.2 }, { c: 40.5, r: 1.2 }, { c: 1.2, r: 19.2 }, { c: 40.5, r: 19.2 },
@@ -637,13 +637,348 @@ function animateRealEvent(ev: LiveOfficeEvent) {
   const from = resolveChar(ev.from);
   const to = resolveChar(ev.to);
   if (!from || !to || from.id === to.id || from.resting) return;
-  from.path = [{ c: to.c, r: Math.min(ROWS - 1.5, to.r + 1.1) }];
+
+  cancelAmbientPair(from);
+  from.ambientMode = undefined;
+  from.ambientTargetId = undefined;
+  from.ambientUntilTick = undefined;
+  from.ambientNextTick = undefined;
+  if (!to.pendingMode) {
+    cancelAmbientPair(to);
+    to.ambientMode = undefined;
+    to.ambientTargetId = undefined;
+    to.ambientUntilTick = undefined;
+    to.ambientNextTick = undefined;
+    to.path = [];
+    to.state = homeState(to);
+    to.bubble = { text: "Đã nhận thông tin", ttl: 90, tone: "reply" };
+  }
+
+  const approach = { c: to.c, r: Math.min(ROWS - 1.5, to.r + 1.1) };
+  from.path = routeBetween(from, approach, from.zone, to.zone);
   from.state = ev.kind === "handoff" ? "handoff" : "walk";
   from.targetId = to.id;
   from.pendingMode = ev.kind;
-  from.pendingMsg = `${ev.projectName} ${ev.text}`;
+  // Activity bubbles are local status summaries, never the event's message content.
+  from.pendingMsg = ev.kind === "handoff" ? "Đang bàn giao" : "Đang phối hợp";
   from.carrying = ev.kind === "handoff" ? { color: "#fbbf24" } : undefined;
-  from.bubble = { text: `${ev.projectName} → ${agentName(to)}`, ttl: 100, tone: "handoff" };
+  from.bubble = { text: from.pendingMsg, ttl: 100, tone: "handoff" };
+}
+
+function stableAnimationSeed(id: string): number {
+  let hash = 2166136261;
+  for (let index = 0; index < id.length; index += 1) {
+    hash ^= id.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function homeState(c: OfficeChar): CharState {
+  return c.zone === "nap" ? "nap"
+    : c.zone === "canteen" ? "canteen"
+    : c.resting ? "rest"
+    : c.busy ? "type"
+    : "idle";
+}
+
+function compactRoute(start: TilePt, waypoints: TilePt[]): TilePt[] {
+  const path: TilePt[] = [];
+  let previous = start;
+  for (const point of waypoints) {
+    if (Math.hypot(point.c - previous.c, point.r - previous.r) < 0.3) continue;
+    path.push({ c: point.c, r: point.r });
+    previous = point;
+  }
+  return path;
+}
+
+function officeLane(row: number): number {
+  if (row <= 5.5) return 5.15;
+  if (row <= 10) return 9.35;
+  if (row <= 15.5) return 15.1;
+  return 19.1;
+}
+
+function officeRoute(start: TilePt, end: TilePt): TilePt[] {
+  const startLane = officeLane(start.r);
+  const endLane = officeLane(end.r);
+  const waypoints: TilePt[] = [{ c: start.c, r: startLane }];
+  if (Math.abs(startLane - endLane) > 0.5) {
+    // The central column follows the wide door openings between office wings.
+    waypoints.push({ c: 18.8, r: startLane }, { c: 18.8, r: endLane });
+  }
+  waypoints.push({ c: end.c, r: endLane }, end);
+  return compactRoute(start, waypoints);
+}
+
+function cafeRoute(start: TilePt, end: TilePt): TilePt[] {
+  // Keep traffic in the clear left aisle; tables remain untouched as assigned seats.
+  const aisle = 5.2;
+  return compactRoute(start, [
+    { c: aisle, r: start.r },
+    { c: aisle, r: end.r },
+    end,
+  ]);
+}
+
+function napRoute(start: TilePt, end: TilePt): TilePt[] {
+  const aisle = 22.2;
+  return compactRoute(start, [
+    { c: aisle, r: start.r },
+    { c: aisle, r: end.r },
+    end,
+  ]);
+}
+
+function routeBetween(start: OfficeChar, end: TilePt, fromZone: OfficeZone, toZone: OfficeZone): TilePt[] {
+  if (fromZone === toZone) {
+    if (fromZone === "office") return officeRoute(start, end);
+    if (fromZone === "canteen") return cafeRoute(start, end);
+    return napRoute(start, end);
+  }
+
+  const waypoints: TilePt[] = [];
+  let cursor: TilePt = { c: start.c, r: start.r };
+  const append = (point: TilePt) => {
+    if (Math.hypot(point.c - cursor.c, point.r - cursor.r) < 0.3) return;
+    waypoints.push(point);
+    cursor = point;
+  };
+  const appendMany = (points: TilePt[]) => points.forEach(append);
+
+  if (fromZone === "office") {
+    appendMany(officeRoute(cursor, { c: 18.8, r: 19.1 }));
+  } else if (fromZone === "canteen") {
+    // Reach the cross-building aisle without cutting through dining tables.
+    append({ c: 5.2, r: cursor.r });
+    append({ c: 5.2, r: 24.5 });
+    append({ c: 18.8, r: 24.5 });
+    append({ c: 18.8, r: 26.2 });
+  } else {
+    append({ c: 22.2, r: cursor.r });
+    append({ c: 22.2, r: 26.2 });
+    append({ c: 18.8, r: 26.2 });
+  }
+
+  if (toZone === "office") {
+    append({ c: 18.8, r: 19.1 });
+    appendMany(officeRoute(cursor, end));
+  } else if (toZone === "canteen") {
+    if (fromZone !== "canteen") {
+      append({ c: 18.8, r: 24.5 });
+      append({ c: 5.2, r: 24.5 });
+    }
+    append({ c: 5.2, r: end.r });
+    append(end);
+  } else {
+    append({ c: 18.8, r: 26.2 });
+    append({ c: 22.2, r: 26.2 });
+    append({ c: 22.2, r: end.r });
+    append(end);
+  }
+  return compactRoute({ c: start.c, r: start.r }, waypoints);
+}
+
+function scheduleAmbient(c: OfficeChar, delay: number): void {
+  c.ambientSeed ??= stableAnimationSeed(c.id);
+  c.ambientNextTick = simTick + delay + (c.ambientSeed % 70);
+}
+
+function cancelAmbientPair(c: OfficeChar): void {
+  if (!c.ambientTargetId) return;
+  const other = chars.value.find(candidate => candidate.id === c.ambientTargetId);
+  if (other && other.ambientTargetId === c.id) {
+    other.ambientTargetId = undefined;
+    other.ambientUntilTick = undefined;
+    if (other.ambientMode === "cafe-talk") {
+      other.ambientMode = "cafe-return";
+      other.path = cafeRoute(other, other.home);
+      other.state = "walk";
+    } else if (other.ambientMode === "cafe-reply") {
+      other.ambientMode = undefined;
+      other.state = "canteen";
+      scheduleAmbient(other, 90);
+    }
+  }
+  c.ambientTargetId = undefined;
+}
+
+function startOfficeWander(c: OfficeChar): void {
+  c.ambientSeed ??= stableAnimationSeed(c.id);
+  const direction = ((c.ambientSeed + Math.floor(simTick / 180)) % 2 === 0) ? 1 : -1;
+  const offset = 1.6 + (c.ambientSeed % 4) * 0.45;
+  const target = {
+    c: Math.max(1.8, Math.min(COLS - 1.8, c.home.c + direction * offset)),
+    r: officeLane(c.home.r),
+  };
+  c.path = officeRoute(c, target);
+  c.ambientMode = "office-wander";
+  c.state = "walk";
+}
+
+function startCafeConversation(c: OfficeChar): boolean {
+  let partner: OfficeChar | undefined;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const candidate of chars.value) {
+    if (
+      candidate.id === c.id ||
+      candidate.zone !== "canteen" ||
+      !candidate.online ||
+      candidate.resting ||
+      candidate.pendingMode ||
+      candidate.ambientMode ||
+      candidate.path.length > 0 ||
+      candidate.id === selectedId.value ||
+      candidate.id === dragChar.value?.id ||
+      candidate.id === dragCandidate.value?.id
+    ) continue;
+    const distance = Math.hypot(candidate.c - c.c, candidate.r - c.r);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      partner = candidate;
+    }
+  }
+  if (!partner) return false;
+
+  const approach = {
+    c: Math.max(5.3, partner.home.c - 1.35),
+    r: partner.home.r + 0.55,
+  };
+  c.ambientMode = "cafe-talk";
+  c.ambientTargetId = partner.id;
+  c.path = cafeRoute(c, approach);
+  c.state = "walk";
+  partner.ambientMode = "cafe-reply";
+  partner.ambientTargetId = c.id;
+  partner.ambientUntilTick = simTick + 260;
+  return true;
+}
+
+function startCafeActivity(c: OfficeChar): void {
+  c.ambientSeed ??= stableAnimationSeed(c.id);
+  if (!c.coffeeCup) {
+    c.ambientMode = "coffee-run";
+    c.path = cafeRoute(c, { c: 5.2, r: 22.5 });
+    c.state = "walk";
+    c.bubble = { text: "Đi lấy cà phê", ttl: 70, tone: "normal" };
+    return;
+  }
+  if (!startCafeConversation(c)) scheduleAmbient(c, 110);
+}
+
+function finishAmbientPath(c: OfficeChar): void {
+  switch (c.ambientMode) {
+    case "coffee-run":
+      c.coffeeCup = true;
+      c.ambientMode = "coffee-seat";
+      c.path = cafeRoute(c, c.home);
+      c.state = "walk";
+      return;
+    case "coffee-seat":
+      c.ambientMode = undefined;
+      c.state = "canteen";
+      c.bubble = { text: "Cà phê sẵn sàng", ttl: 65, tone: "normal" };
+      scheduleAmbient(c, 150);
+      return;
+    case "office-wander":
+      c.ambientMode = "office-pause";
+      c.ambientUntilTick = simTick + 24;
+      c.state = homeState(c);
+      return;
+    case "office-return":
+      c.ambientMode = undefined;
+      c.state = homeState(c);
+      scheduleAmbient(c, 130);
+      return;
+    case "cafe-talk": {
+      c.state = "talk";
+      c.bubble = { text: "Nghỉ một chút nhé?", ttl: 100, tone: "normal" };
+      c.ambientUntilTick = simTick + 68;
+      const partner = chars.value.find(candidate => candidate.id === c.ambientTargetId);
+      if (partner?.ambientMode === "cafe-reply" && partner.ambientTargetId === c.id) {
+        partner.state = "talk";
+        partner.bubble = { text: "Mọi thứ vẫn ổn!", ttl: 100, tone: "reply" };
+        partner.ambientUntilTick = simTick + 68;
+      }
+      return;
+    }
+    case "cafe-return":
+      c.ambientMode = undefined;
+      c.ambientTargetId = undefined;
+      c.state = "canteen";
+      scheduleAmbient(c, 160);
+      return;
+    default:
+      return;
+  }
+}
+
+function drawSpeechBubbles(ctx: CanvasRenderingContext2D, list: OfficeChar[]): void {
+  const pending = list
+    .filter(c => c.bubble)
+    .sort((a, b) =>
+      (a.id === selectedId.value ? -1 : 0) - (b.id === selectedId.value ? -1 : 0) ||
+      a.screenY - b.screenY ||
+      a.id.localeCompare(b.id),
+    )
+    .slice(0, 12);
+  const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const gap = 5;
+  const overlaps = (a: { x: number; y: number; w: number; h: number }) =>
+    placed.some(b =>
+      !(a.x + a.w + gap <= b.x || b.x + b.w + gap <= a.x ||
+        a.y + a.h + gap <= b.y || b.y + b.h + gap <= a.y),
+    );
+
+  ctx.font = "bold 10px sans-serif";
+  for (const c of pending) {
+    const text = c.bubble!.text.slice(0, 28);
+    const width = Math.min(142, Math.max(72, ctx.measureText(text).width + 14));
+    const height = 22;
+    const centerX = c.screenX;
+    const anchorY = c.screenY - 58 * camZoom.value;
+    const candidates = [
+      { x: centerX - width / 2, y: anchorY - height - 4 },
+      { x: centerX - width / 2, y: anchorY - height * 2 - 10 },
+      { x: centerX - width / 2, y: anchorY - height * 3 - 16 },
+      { x: centerX - width - 16, y: anchorY - height - 4 },
+      { x: centerX + 16, y: anchorY - height - 4 },
+      { x: centerX - width / 2, y: anchorY + 10 },
+    ];
+    let rect: { x: number; y: number; w: number; h: number } | undefined;
+    for (const candidate of candidates) {
+      const next = {
+        x: Math.max(6, Math.min(CANVAS_W - width - 6, candidate.x)),
+        y: Math.max(6, Math.min(CANVAS_H - height - 6, candidate.y)),
+        w: width,
+        h: height,
+      };
+      if (!overlaps(next)) {
+        rect = next;
+        break;
+      }
+    }
+    if (!rect) continue;
+    placed.push(rect);
+
+    ctx.strokeStyle = c.bubble!.tone === "handoff" ? "#d97706" : "#475569";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(Math.max(rect.x + 10, Math.min(rect.x + rect.w - 10, centerX)), rect.y + rect.h);
+    ctx.lineTo(centerX, anchorY + 5);
+    ctx.stroke();
+    ctx.fillStyle = c.bubble!.tone === "handoff" ? "#fef3c7" : "#f8fafc";
+    ctx.strokeStyle = c.bubble!.tone === "reply" ? "#0f766e" : "#334155";
+    ctx.beginPath();
+    ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#0f172a";
+    ctx.textAlign = "center";
+    ctx.fillText(text, rect.x + rect.w / 2, rect.y + 14);
+    ctx.textAlign = "left";
+  }
 }
 
 function shortActor(id: string): string {
@@ -830,54 +1165,124 @@ async function copyChatId(id: string) {
 }
 
 let simTick = 0;
+let reduceMotion = false;
+let ambientStartsThisTick = 0;
+let motionQuery: MediaQueryList | undefined;
+
+function syncMotionPreference(): void {
+  reduceMotion = motionQuery?.matches ?? false;
+}
 
 function stepAnimation() {
   simTick += 1;
-  const speed = 0.14;
+  ambientStartsThisTick = 0;
+  const speed = reduceMotion ? 0.56 : 0.14;
   for (const c of chars.value) {
-    c.animFrame += 1;
+    if (!reduceMotion) c.animFrame += 1;
     if (c.bubble) {
       c.bubble.ttl -= 1;
       if (c.bubble.ttl <= 0) c.bubble = undefined;
     }
+
+    const eventDriven = c.pendingMode !== undefined;
+    const held = c.id === dragChar.value?.id || c.id === dragCandidate.value?.id;
+    if (held || (c.id === selectedId.value && !eventDriven)) continue;
+
+    const officeActivity = c.ambientMode === "office-wander" ||
+      c.ambientMode === "office-pause" || c.ambientMode === "office-return";
+    const cafeActivity = c.ambientMode === "coffee-run" ||
+      c.ambientMode === "coffee-seat" || c.ambientMode === "cafe-talk" ||
+      c.ambientMode === "cafe-reply" || c.ambientMode === "cafe-return";
+    if (!eventDriven && ((officeActivity && c.zone !== "office") || (cafeActivity && c.zone !== "canteen"))) {
+      cancelAmbientPair(c);
+      c.ambientMode = undefined;
+      c.ambientUntilTick = undefined;
+      c.path = [];
+      c.state = homeState(c);
+    }
+
     if (c.path.length > 0) {
       const next = c.path[0]!;
-      const dc = next.c - c.c, dr = next.r - c.r;
-      const dist = Math.hypot(dc, dr);
-      if (dist <= speed) {
-        c.c = next.c; c.r = next.r; c.path.shift();
+      const dc = next.c - c.c;
+      const dr = next.r - c.r;
+      const distance = Math.hypot(dc, dr);
+      if (distance <= speed) {
+        c.c = next.c;
+        c.r = next.r;
+        c.path.shift();
       } else {
-        c.c += (dc / dist) * speed;
-        c.r += (dr / dist) * speed;
+        c.c += (dc / distance) * speed;
+        c.r += (dr / distance) * speed;
       }
+
       if (c.path.length === 0) {
         if (c.pendingMode === "handoff" || c.pendingMode === "talk") {
           c.state = "talk";
           c.carrying = undefined;
-          c.bubble = { text: c.pendingMsg ?? "Hoạt động Bridge", ttl: 120, tone: "handoff" };
+          c.bubble = { text: c.pendingMsg ?? "Đang phối hợp", ttl: 100, tone: "handoff" };
+          const recipient = chars.value.find(candidate => candidate.id === c.targetId);
+          if (recipient && !recipient.pendingMode) {
+            recipient.bubble = { text: "Đã nhận thông tin", ttl: 85, tone: "reply" };
+          }
           c.pendingMode = "return";
-          c.waitTicks = 60;
+          c.waitTicks = reduceMotion ? 4 : 38;
         } else if (c.pendingMode === "return") {
           c.pendingMode = undefined;
           c.targetId = undefined;
-          c.state = c.zone === "nap" ? "nap" : c.zone === "canteen" ? "canteen" : c.resting ? "rest" : c.busy ? "type" : "idle";
+          c.state = homeState(c);
+          scheduleAmbient(c, 130);
+        } else {
+          finishAmbientPath(c);
         }
       }
       continue;
     }
+
     if (c.pendingMode === "return") {
       c.waitTicks -= 1;
       if (c.waitTicks <= 0) {
-        c.path = [{ c: c.home.c, r: c.home.r }];
+        c.path = routeBetween(c, c.home, c.zone, c.zone);
         c.state = "walk";
       }
-    } else if (c.kind === "boss" && (c.zone === "canteen" || c.zone === "nap") && !c.resting && simTick % 160 === (c.animFrame % 160) && Math.random() < 0.18) {
-      // Occasional peaceful stroll around the outer garden promenade & back
-      const wp = GARDEN_WALK_POINTS[(simTick + c.animFrame) % GARDEN_WALK_POINTS.length]!;
-      c.path = [wp];
+      continue;
+    }
+
+    if (c.ambientMode === "office-pause" && simTick >= (c.ambientUntilTick ?? 0)) {
+      c.ambientMode = "office-return";
+      c.path = officeRoute(c, c.home);
       c.state = "walk";
-      c.pendingMode = "return";
-      c.waitTicks = 90;
+      continue;
+    }
+    if (c.ambientMode === "cafe-talk" && simTick >= (c.ambientUntilTick ?? 0)) {
+      c.ambientMode = "cafe-return";
+      c.path = cafeRoute(c, c.home);
+      c.state = "walk";
+      continue;
+    }
+    if (c.ambientMode === "cafe-reply") {
+      if (simTick >= (c.ambientUntilTick ?? 0)) {
+        c.ambientMode = undefined;
+        c.ambientTargetId = undefined;
+        c.state = "canteen";
+        scheduleAmbient(c, 140);
+      }
+      continue;
+    }
+    if (c.ambientMode) continue;
+    if (reduceMotion || c.kind === "owner" || !c.online || c.resting) continue;
+
+    c.ambientSeed ??= stableAnimationSeed(c.id);
+    if (c.ambientNextTick === undefined) {
+      c.ambientNextTick = simTick + (c.ambientSeed % 90);
+    }
+    if (simTick < c.ambientNextTick || ambientStartsThisTick >= 3) continue;
+
+    if (c.zone === "canteen") {
+      startCafeActivity(c);
+      ambientStartsThisTick += 1;
+    } else if (c.zone === "office") {
+      startOfficeWander(c);
+      ambientStartsThisTick += 1;
     }
   }
 }
@@ -997,7 +1402,7 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
   const walking = c.path.length > 0 && !overrideScreen;
   const typing = c.state === "type" && !overrideScreen;
   const sleeping = c.resting || c.state === "nap";
-  const bob = typing ? Math.sin(c.animFrame * 0.4) * 1.4 * s : walking ? Math.abs(Math.sin(c.animFrame * 0.35)) * -3 * s : 0;
+  const bob = reduceMotion ? 0 : typing ? Math.sin(c.animFrame * 0.4) * 1.4 * s : walking ? Math.abs(Math.sin(c.animFrame * 0.35)) * -3 * s : 0;
 
   // Selection / hover ring
   if (!overrideScreen && (c.id === selectedId.value || hoveredChar.value?.id === c.id)) {
@@ -1053,8 +1458,8 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
     ctx.fillRect(px + 2.5 * s, py - 31.5 * s, 2 * s, 2.5 * s);
   }
 
-  // Coffee mug in Canteen
-  if (c.state === "canteen" && !overrideScreen) {
+  // A cup appears only after this agent has visited the coffee bar.
+  if (c.coffeeCup && !overrideScreen) {
     ctx.fillStyle = "#f8fafc";
     ctx.fillRect(px + 6.5 * s, py - 13 * s, 4.5 * s, 5 * s);
     ctx.fillStyle = "#92400e";
@@ -1161,24 +1566,6 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
     ctx.fillText(text, rect.x + rect.w / 2, rect.y + rect.h - 3.5);
     ctx.textAlign = "left";
   }
-}
-
-function drawBubble(ctx: CanvasRenderingContext2D, c: OfficeChar) {
-  if (!c.bubble) return;
-  const text = c.bubble.text.slice(0, 34);
-  ctx.font = "bold 9px sans-serif";
-  const tw = Math.max(52, ctx.measureText(text).width + 12);
-  const bx = Math.max(8, Math.min(CANVAS_W - tw - 8, Math.round(c.screenX - tw / 2)));
-  const by = Math.max(8, Math.round(c.screenY - 62 * camZoom.value));
-  ctx.fillStyle = c.bubble.tone === "handoff" ? "#fef3c7" : "#f8fafc";
-  ctx.strokeStyle = c.bubble.tone === "handoff" ? "#d97706" : "#334155";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.roundRect(bx, by, tw, 18, 5);
-  ctx.fill();
-  ctx.stroke();
-  ctx.fillStyle = "#0f172a";
-  ctx.fillText(text, bx + 6, by + 12);
 }
 
 function renderOffice() {
@@ -1299,7 +1686,7 @@ function renderOffice() {
   scene.sort((a, b) => a.depth - b.depth);
   for (const item of scene) item.draw();
   drawDeconflictedLabels(ctx, visibleChars.value);
-  for (const ch of visibleChars.value) drawBubble(ctx, ch);
+  drawSpeechBubbles(ctx, visibleChars.value);
 
   // Floating dragged Boss under cursor
   if (dragChar.value) {
@@ -1311,6 +1698,9 @@ let timer: number | undefined;
 let rafId = 0;
 
 onMounted(() => {
+  motionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  syncMotionPreference();
+  motionQuery?.addEventListener?.("change", syncMotionPreference);
   syncRealAgents(props.liveAgents);
   renderOffice();
   timer = window.setInterval(() => {
@@ -1338,6 +1728,7 @@ watch(() => props.liveActivity, (list) => {
 }, { deep: true });
 
 onBeforeUnmount(() => {
+  motionQuery?.removeEventListener?.("change", syncMotionPreference);
   if (timer !== undefined) clearInterval(timer);
   if (rafId) cancelAnimationFrame(rafId);
 });
