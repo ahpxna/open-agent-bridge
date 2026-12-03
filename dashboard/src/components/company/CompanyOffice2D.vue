@@ -441,6 +441,7 @@ function loadDeskPlacements() {
     }
     deskPlacements.value = desks;
     displacedHomes.value = displaced;
+    if (raw !== JSON.stringify({ version: 1, desks, displaced })) saveDeskPlacements();
   } catch {
     deskPlacements.value = {};
     displacedHomes.value = {};
