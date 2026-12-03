@@ -101,6 +101,7 @@ const tabs = [
   { to: "/", label: "agents" },
   { to: "/inbox", label: "inbox" },
   { to: "/plans", label: "plans" },
+  { to: "/pipelines", label: "pipeline" },
   { to: "/control/workers", label: "Điều khiển" },
 ];
 
