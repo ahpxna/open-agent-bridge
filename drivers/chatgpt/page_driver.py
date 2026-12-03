@@ -166,7 +166,9 @@ PAGE_STATE_FN = r"""() => {
   // Only the outermost mark of a message counts, and only the copy on screen
   // when the page also holds a hidden one.
   const USER_MSG = '[data-user-message-bubble="true"], [data-markdown-text-tone="user-message"]';
-  const MSG = `[data-message-author-role], ${USER_MSG}, [data-markdown-text-style="assistant-message"]`;
+  // A thinking model's step headers ("Designed ...") use the assistant style in a tertiary
+  // tone; they are not the reply, which would otherwise be read while ChatGPT still works.
+  const MSG = `[data-message-author-role], ${USER_MSG}, [data-markdown-text-style="assistant-message"]:not([data-markdown-text-tone="tertiary"])`;
   const roleOf = (m) => m.getAttribute('data-message-author-role')
     || (m.matches(USER_MSG) ? 'user' : 'assistant');
   const marked = qa(MSG);

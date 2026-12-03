@@ -27,6 +27,12 @@ TARGET = "bridge-owned-page"
 MAX_THREAD_TURNS = 40
 BIND_URL_WAIT_SECONDS = 600
 SIDEBAR_SCAN_LIMIT = 5
+#: Page and menu hiccups before a send (common with several busy tabs) get a fresh tab.
+PRE_SEND_RETRYABLE = frozenset({
+    "page_not_ready", "page_unreadable", "page_goto_timeout", "composer_missing", "model_menu_closed",
+    "model_not_confirmed", "effort_not_confirmed", "composer_write_unverified", "composer_content_mismatch",
+    "send_not_ready", "chat_not_idle", "wrong_target"})
+PRE_SEND_ATTEMPTS = 3
 COMPOSER_ATTEMPTS = 3
 SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "1.5")))
 CLOSE_TAB_AFTER_SEND = os.getenv("OAB_CHATGPT_CLOSE_TAB_AFTER_SEND", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -325,7 +331,7 @@ def wait_for_answer(page, marker, assistants_before=None):
         if not url:
             raise Blocked("conversation_not_saved")
         text = str(state.get("lastText") or "")
-        if text != last:
+        if text != last or state.get("streaming"):
             last, stable_since = text, time.monotonic()
         # marker_matches(state, marker) above already proves our unique SHA-256 marker is the
         # newest user message, so lastRole == "assistant" proves the reply follows our turn
@@ -909,11 +915,20 @@ def service_turn(root, port, creation_lock, pause, request, dispatch_lock=None):
             # Playwright's sync API is thread-affine: each ask has its own
             # connection and SQLite handle, but shares the browser and profile.
             with sync_playwright() as pw:
-                with ask_page(pw, port, creation_lock, pause) as page:
-                    result = execute_turn(
-                        db, HeadlessTransport(page, pause), request,
-                        dispatch_lock=dispatch_lock, close_after_bind=CLOSE_TAB_AFTER_SEND,
-                    )
+                for attempt in range(PRE_SEND_ATTEMPTS):
+                    try:
+                        with ask_page(pw, port, creation_lock, pause) as page:
+                            result = execute_turn(
+                                db, HeadlessTransport(page, pause), request,
+                                dispatch_lock=dispatch_lock, close_after_bind=CLOSE_TAB_AFTER_SEND,
+                            )
+                        break
+                    except Exception as exc:
+                        # Nothing was sent until the turn is journaled, so a fresh tab may try again.
+                        if (attempt == PRE_SEND_ATTEMPTS - 1 or failure_kind(exc) not in PRE_SEND_RETRYABLE
+                                or db.execute("SELECT 1 FROM turns WHERE id=?", (request["messageId"],)).fetchone()):
+                            raise
+                        time.sleep(5 * (attempt + 1))
                 # Tab is now closed immediately after binding /c/<uuid>; reopen periodically to collect.
                 if isinstance(result, dict) and "_bound_url" in result:
                     return poll_bound_reply(
