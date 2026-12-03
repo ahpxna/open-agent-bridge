@@ -192,6 +192,11 @@ function appendAskHistory(piece: PipelinePiece, ask: ChatGPTAsk, now: () => numb
   piece.history.push({at: now(), event: "chatgpt ask", detail: ask.messageId});
 }
 
+function reviewBackoffMs(piece: PipelinePiece): number {
+  const misses = piece.history.filter(entry => entry.event === "review awaiting").length;
+  return Math.min(30 * 60_000, REVIEW_BACKOFF_MIN_MS * 2 ** Math.max(0, misses - 1));
+}
+
 function latestAsk(piece: PipelinePiece): ChatGPTAsk | undefined {
   const event = [...piece.history].reverse().find(item => item.event === "chatgpt ask" && item.detail);
   return event && piece.thread
@@ -269,7 +274,7 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
     }
   }
 
-  async function sendAsk(state: PipelineState, piece: PipelinePiece, prompt: string): Promise<ChatGPTAsk> {
+  async function sendAsk(state: PipelineState, piece: PipelinePiece, prompt: string, status?: PieceStatus): Promise<ChatGPTAsk> {
     const askResult = await ask(
       process.env.AGENT_BRIDGE_REGISTRY ?? "http://localhost:4999",
       ("pipeline-" + state.runId).slice(0, 64),
@@ -277,16 +282,16 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
       threadName(piece, state),
     );
     appendAskHistory(piece, askResult, now);
-    await record(state, piece, "chatgpt ask sent", "message " + askResult.messageId);
+    await record(state, piece, "chatgpt ask sent", "message " + askResult.messageId, status);
     return askResult;
   }
 
-  async function sendAskWithRetry(state: PipelineState, piece: PipelinePiece, prompt: string): Promise<ChatGPTAsk> {
+  async function sendAskWithRetry(state: PipelineState, piece: PipelinePiece, prompt: string, status?: PieceStatus): Promise<ChatGPTAsk> {
     try {
-      return await sendAsk(state, piece, prompt);
+      return await sendAsk(state, piece, prompt, status);
     } catch (firstError) {
       try {
-        return await sendAsk(state, piece, prompt);
+        return await sendAsk(state, piece, prompt, status);
       } catch (secondError) {
         throw new Error("ChatGPT ask failed twice: " + String(secondError), {cause: firstError});
       }
@@ -436,7 +441,7 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
       }
     }
     if (piece.status === "awaiting_review" && piece.lastReview) {
-      const remaining = REVIEW_BACKOFF_MIN_MS - (now() - piece.lastReview.at);
+      const remaining = reviewBackoffMs(piece) - (now() - piece.lastReview.at);
       if (remaining > 0) await sleep(remaining);
     }
     let worktree = await prepareWorktree(state, piece, runDir);
@@ -446,8 +451,8 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
       const review = await runReview(state, piece, worktree, reviewLock);
       if (review.verdict === "missing") {
         await record(state, piece, "review awaiting", "Codex did not provide a usable review", "awaiting_review");
-        const retryAt = (piece.lastReview?.at ?? now()) + REVIEW_BACKOFF_MIN_MS;
-        await sleep(Math.max(REVIEW_BACKOFF_MIN_MS, retryAt - now()));
+        const retryAt = (piece.lastReview?.at ?? now()) + reviewBackoffMs(piece);
+        await sleep(Math.max(0, retryAt - now()));
         runTestSuite = false;
         continue;
       }
@@ -489,8 +494,7 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
     const queued = state.pieces.filter((piece: PipelinePiece) => piece.status === "queued");
     await Promise.all(queued.map(async (piece: PipelinePiece) => {
       try {
-        await sendAskWithRetry(state, piece, dispatchPrompt(state, piece));
-        await record(state, piece, "piece dispatched", "ChatGPT ask sent", "sent");
+        await sendAskWithRetry(state, piece, dispatchPrompt(state, piece), "sent");
       } catch (error) {
         await markStuck(state, piece, "ChatGPT ask failed after one retry: " + String(error));
       }
