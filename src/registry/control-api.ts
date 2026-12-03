@@ -41,7 +41,7 @@ const provider = z.enum(['gemini', 'codex', 'claude', 'antigravity']);
 const jsonEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const pipelineRunState = z.enum(['READY', 'STUCK', 'QUEUED', 'WAITING_PR', 'TESTING', 'REVIEWING', 'WAITING_UPDATE']);
 const pipelineCheckStatus = z.enum(['pending', 'passed', 'failed', 'error']);
-const unsafePipelineText = /(?:\bprompt\b|\b(?:stdout|stderr|traceback|stack trace|raw test output|log path)\b|(?:^|[\s;&|])(?:\$|#)?\s*(?:npm|pnpm|yarn|git|node|python|bash|sh|curl|wget|rm|mv|cp|chmod|sudo|cat|echo|grep|find|pytest|vitest|tsc|cargo|docker|ls|pwd|tail|head|awk|sed|go|make|mkdir|touch|env|export|open|kill|ps)\s|(?:\/(?:Users|home|tmp|var|private|workspace|workspaces|mnt)\/)|(?:&&|\|\||[;<>\x60]))/i;
+const unsafePipelineText = /(?:\bprompt\b|\b(?:stdout|stderr|traceback|stack trace|raw test output|log path)\b|(?:^|[;&|])\s*(?:[$#]\s*)?(?:npm|pnpm|yarn|git|node|python|bash|sh|curl|wget|rm|mv|cp|chmod|sudo|cat|echo|grep|find|pytest|vitest|tsc|cargo|docker|ls|pwd|tail|head|awk|sed|mkdir|touch|env|export|kill|ps)\s|\b(?:npm|pnpm|yarn|git|node|python|bash|sh|curl|wget)\s+(?:run|test|install|exec|push|commit|checkout|clone|status|diff|log|build)\b|(?:\/(?:Users|home|tmp|var|private|workspace|workspaces|mnt)\/)|(?:^|\s)(?:~\/|\.\.?\/|(?:logs?|runtime|tmp|artifacts?)\/)|(?:&&|\|\||[;<>\x60]))/i;
 const pipelineLine = (max: number) => z.string().trim().min(1).max(max)
   .refine(value => !/[\r\n\0]/.test(value) && !unsafePipelineText.test(value));
 const pipelineDate = z.string().trim().min(1).max(64)
