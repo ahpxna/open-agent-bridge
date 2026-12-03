@@ -6,6 +6,7 @@ import {
   classifyReviewResult,
   createPipelineRunner,
   diffFailures,
+  extractPullRequestUrl,
   isReviewReady,
 } from "../pipeline/runner.js";
 
@@ -83,6 +84,12 @@ describe("pipeline runner helpers", () => {
     expect(missing.verdict).toBe("missing");
     expect(isReviewReady(missing.verdict, [])).toBe(false);
     expect(classifyReviewResult({code: 0, output: "quota limit reached"}).verdict).toBe("missing");
+  });
+
+  it("extracts the first PR URL and removes trailing punctuation", () => {
+    expect(extractPullRequestUrl(
+      "Opened https://github.com/ahpxna/open-agent-bridge/pull/42, then https://github.com/ahpxna/open-agent-bridge/pull/43",
+    )).toBe("https://github.com/ahpxna/open-agent-bridge/pull/42");
   });
 
   it("subtracts only failures already listed for the base branch", () => {
