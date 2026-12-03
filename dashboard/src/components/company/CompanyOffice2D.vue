@@ -347,13 +347,13 @@ const NAP_BEDS: TilePt[] = [
   { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
 ];
 
-// Stable IDs identify physical desk slots, not their occupants or rendered labels.
+// Stable IDs identify physical desk locations, not occupants, array order, or rendered labels.
 const DESK_SLOTS: DeskSlot[] = [
-  ...BOSS_SLOTS.map((home, index) => ({
-    id: `executive-${index + 1}`, home, width: 2.2, wing: "boss" as const,
+  ...BOSS_SLOTS.map(home => ({
+    id: `executive-${home.c}-${home.r}`, home, width: 2.2, wing: "boss" as const,
   })),
-  ...STAFF_SLOTS.map((home, index) => ({
-    id: `staff-${index + 1}`, home, width: 1.8, wing: "staff" as const,
+  ...STAFF_SLOTS.map(home => ({
+    id: `staff-${home.c}-${home.r}`, home, width: 1.8, wing: "staff" as const,
   })),
 ];
 const DESK_STORAGE_KEY = "open-agent-bridge:company-office:desk-placements:v1";
@@ -693,6 +693,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     const displaced = displacedHomes.value[a.id];
     const home = manualDesk?.home ?? displaced?.home ?? requestedHome;
     const zone = manualDesk ? "office" : displaced?.zone ?? requestedZone;
+    reservedHomes.add(homeKey(home));
     const old = prevById.get(a.id);
     const prev = old && sameBinding(old, a) ? old : undefined;
     const baseState: CharState = zone === "nap" ? "nap"
@@ -743,13 +744,20 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     }
   };
 
-  const napSpot = (idx: number): TilePt => {
-    if (availableNapBeds.length === 0) {
-      return { c: 24 + (idx % 4) * 4.6, r: 22.4 + Math.floor(idx / 4) * 3.2 + 0.4 };
+  const napSpot = (startIdx: number): TilePt => {
+    let idx = startIdx;
+    while (true) {
+      let candidate: TilePt;
+      if (availableNapBeds.length === 0) {
+        candidate = { c: 24 + (idx % 4) * 4.6, r: 22.4 + Math.floor(idx / 4) * 3.2 + 0.4 };
+      } else {
+        const base = availableNapBeds[idx % availableNapBeds.length]!;
+        const layer = Math.floor(idx / availableNapBeds.length);
+        candidate = layer === 0 ? base : { c: base.c + layer * 0.9, r: base.r + layer * 0.35 };
+      }
+      if (!reservedHomes.has(homeKey(candidate))) return candidate;
+      idx += 1;
     }
-    const base = availableNapBeds[idx % availableNapBeds.length]!;
-    const layer = Math.floor(idx / availableNapBeds.length);
-    return layer === 0 ? base : { c: base.c + layer * 0.9, r: base.r + layer * 0.35 };
   };
 
   for (const a of owners) place(a, { c: 4, r: 3.8 }, "office", 0);
@@ -817,8 +825,12 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
     } else if (extraStaffDeskIdx < extraStaffDesks.length) {
       home = extraStaffDesks[extraStaffDeskIdx++]!.home;
     } else {
-      const overflow = staffOverflowIdx++;
+      let overflow = staffOverflowIdx++;
       home = { c: 4.5 + (overflow % 7) * 5.5, r: 18.8 + Math.floor(overflow / 7) * 1.5 };
+      while (reservedHomes.has(homeKey(home))) {
+        overflow = staffOverflowIdx++;
+        home = { c: 4.5 + (overflow % 7) * 5.5, r: 18.8 + Math.floor(overflow / 7) * 1.5 };
+      }
     }
     place(a, home, "office", staffSeed++);
   }
@@ -1086,6 +1098,11 @@ function onCanvasWheel(ev: WheelEvent) {
 function onStageLeave() {
   if (activePointerId !== null) return;
   hoveredChar.value = null;
+  dragCandidate.value = null;
+  dragChar.value = null;
+  overChairZone.value = false;
+  overDeskId.value = null;
+  isPanning.value = false;
 }
 
 function canSetChair(a: LiveOfficeAgent): boolean {
@@ -1546,7 +1563,7 @@ function renderOffice() {
   const glowStroke = chairDrag
     ? (overChairZone.value ? "#fbbf24" : "rgba(251, 191, 36, 0.85)")
     : "rgba(251, 191, 36, 0.4)";
-  drawIsoQuad(ctx, CHAIR_GRID.c1, CHAIR_GRID.r1, CHAIR_GRID.c2, CHAIR_GRID.r2, 1, glowFill, glowStroke, dragChar.value ? 2.5 : 1.2);
+  drawIsoQuad(ctx, CHAIR_GRID.c1, CHAIR_GRID.r1, CHAIR_GRID.c2, CHAIR_GRID.r2, 1, glowFill, glowStroke, chairDrag ? 2.5 : 1.2);
   draw3DDesk(ctx, 4.6, 3.3, 2.6, "#fbbf24");
 
   // Zone 3D Floor Labels
