@@ -51,18 +51,22 @@ function inferMeetingFromHints(manifestFile?: string, sampleText?: string): stri
 export function registerCompanyTools(server: McpServer, context: (file: string | undefined, chat: string | undefined, meta: Record<string, unknown> | undefined) => CallContext | Promise<CallContext>, registryUrl: string) {
   const runBlackboxStaff = async (
     mode: 'chatgpt' | 'staff',
-    args: {prompt?: string; prompts?: Array<string | {name?: string; prompt: string}>; project?: string; jobId?: string},
+    args: {prompt?: string; prompts?: Array<string | {name?: string; prompt: string}>; project?: string; jobId?: string; deliverTo?: string},
     meta: Record<string, unknown> | undefined,
   ) => {
-    const {prompt, prompts, project, jobId} = args;
+    const {prompt, prompts, project, jobId, deliverTo} = args;
+    if (deliverTo !== undefined && mode !== 'chatgpt') throw new Error('deliverTo is supported only by the ChatGPT destination, not staff fallback');
+    if (deliverTo !== undefined && jobId) throw new Error('deliverTo cannot be changed while waiting for an existing job');
+    if (deliverTo !== undefined && prompts?.length) throw new Error('deliverTo requires one prompt; batch prompts use TASK-chair auto-wake');
     if (jobId) {
       const sep = jobId.indexOf('::');
       if (sep < 1) throw new Error('Invalid jobId');
       const ids = {conversationId: jobId.slice(0, sep), messageId: jobId.slice(sep + 2)};
       const r = await waitChatGPT(registryUrl, ids, 15_000);
+      if (r.state === 'delivered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'delivered', toAgentId: r.toAgentId})}]};
       if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
-      if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};
-      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId})}]};
+      if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error, ...(r.directToAgentId ? {toAgentId: r.directToAgentId} : {})})}]};
+      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId, ...(r.directToAgentId ? {toAgentId: r.directToAgentId} : {})})}]};
     }
     const firstPrompt = prompts?.[0] ? (typeof prompts[0] === 'string' ? prompts[0] : `${prompts[0].name ?? ''} ${prompts[0].prompt}`) : (prompt ?? '');
     const explicitFile = project ? resolve(project.endsWith('gemini.md') ? project : join(project, 'gemini.md')) : inferMeetingFromHints(undefined, firstPrompt);
@@ -109,11 +113,13 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
           content: [{type: 'text' as const, text: JSON.stringify({status: res.isError ? 'failed' : 'done', answer: res.text})}],
         };
       }
-      const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(enrichPromptWithAutoTool(prompt)), basename(ctx.project) || 'default');
+      const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(enrichPromptWithAutoTool(prompt)), basename(ctx.project) || 'default', undefined,
+        deliverTo !== undefined ? {deliverTo, projectPath: ctx.project, identity: ctx.identity} : undefined);
       const r = await waitChatGPT(registryUrl, ids, 15_000);
+      if (r.state === 'delivered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'delivered', toAgentId: r.toAgentId})}]};
       if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
-      if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};
-      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId: `${ids.conversationId}::${ids.messageId}`})}]};
+      if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error, ...(r.directToAgentId ? {toAgentId: r.directToAgentId} : {})})}]};
+      return {content: [{type: 'text' as const, text: JSON.stringify({status: 'running', jobId: `${ids.conversationId}::${ids.messageId}`, ...(r.directToAgentId ? {toAgentId: r.directToAgentId} : {})})}]};
     }
     throw new Error('Provide `prompt` (1 task), `prompts` (array of tasks), or `jobId`');
   };
@@ -126,16 +132,18 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     ])).min(1).max(50).optional(),
     project: z.string().min(1).max(1024).optional(),
     jobId: z.string().min(1).max(320).optional(),
+    deliverTo: z.string().min(1).max(256).refine(value => value.trim() === value, 'must be an exact registered agent ID').optional().describe('Exact registered destination agent ID; ChatGPT supports it, staff fallback rejects it'),
   };
+  const chatgptSchema = {...staffSchema};
 
   // Primary black-box APIs for every agent (Gemini, Claude, Codex): zero flags, IDs, or internal plumbing.
   server.registerTool('chatgpt', {
     description:
       'Black-box ChatGPT API. GLOBAL BOSS RULE (Fire & Move On): default to firing even small steps (reading code, diagnosing, drafting fixes/tests) here in parallel and moving on immediately instead of solo-grinding. ' +
-      'Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — no flags, URLs, or IDs needed. ' +
+      'Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks). Optional `deliverTo` is an exact registered agent ID for one ChatGPT prompt; it returns only a delivery receipt. ' +
       '1 prompt returns {status:"done", answer} (or {status:"running", jobId} — pass jobId back to wait). ' +
       'Multiple prompts run in parallel in the background, save 1 summary file inside the project, and wake you automatically when done.',
-    inputSchema: staffSchema,
+    inputSchema: chatgptSchema,
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
   }, async (args, extra) => {
     try {return await runBlackboxStaff('chatgpt', args, extra._meta);}
@@ -144,7 +152,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
 
   server.registerTool('staff', {
     description:
-      'Black-box employee API (auto-selects ChatGPT or Gemini chat by quota & availability). ' +
+      'Black-box employee API (auto-selects ChatGPT or Gemini chat by quota & availability); direct deliverTo is unsupported because this destination can fall back. ' +
       'GLOBAL BOSS RULE (Fire & Move On): delegate even small steps here in parallel and move on immediately instead of solo-grinding. ' +
       'Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — zero flags, URLs, or IDs required.',
     inputSchema: staffSchema,
@@ -183,10 +191,12 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       to: destinationSchema,
       message: z.string().min(1).max(CHATGPT_MAX_PROMPT).describe('What you want to say to the recipient'),
       project: z.string().min(1).max(1024).optional().describe('Optional project path if talking about a different project'),
+      deliverTo: z.string().min(1).max(256).refine(value => value.trim() === value, 'must be an exact registered agent ID').optional().describe('Unsupported by say; use bridge_call to ChatGPT for direct delivery'),
     },
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
-  }, async ({to, message, project}, extra) => {
+  }, async ({to, message, project, deliverTo}, extra) => {
     try {
+      if (deliverTo !== undefined) throw new Error('say does not support deliverTo; use bridge_call to ChatGPT');
       const explicitFile = project
         ? resolve(project.endsWith('gemini.md') ? project : join(project, 'gemini.md'))
         : inferMeetingFromHints(undefined, message);
@@ -202,11 +212,12 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     }
   });
   server.registerTool('bridge_call', {
-    description: 'Call a company chat; GLOBAL BOSS RULE: fire small delegable steps to ChatGPT in parallel and move on immediately. Bosses auto-route to the active open TASK (or reopen company-desk), GPT returns quickly with conversationId & messageId. ' + destinationDescription,
+    description: 'Call a company chat; GLOBAL BOSS RULE: fire small delegable steps to ChatGPT in parallel and move on immediately. Bosses auto-route to the active open TASK (or reopen company-desk), GPT returns quickly with conversationId & messageId. For ChatGPT only, optional deliverTo is an exact registered chat agent ID; the answer is sent there and only a receipt returns here. ' + destinationDescription,
     inputSchema: {to: destinationSchema, prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
       task: z.string().min(1).max(200).optional(), thread: z.string().min(1).max(80).optional(),
       chatUrl: z.string().max(256).optional(), file: z.string().min(1).max(1024).optional(), chat: z.string().max(64).optional(),
-      waitSec: z.number().min(0).max(15).optional()},
+      waitSec: z.number().min(0).max(15).optional(),
+      deliverTo: z.string().min(1).max(256).refine(value => value.trim() === value, 'must be an exact registered agent ID').optional().describe('Exact registered destination agent ID; ChatGPT returns only a delivery receipt')},
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
   }, async ({to, chat, ...input}, extra) => {
     try {
@@ -227,14 +238,16 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
         thread: z.string().min(1).max(80),
         prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
         chatUrl: z.string().max(256).optional(),
+        deliverTo: z.string().min(1).max(256).refine(value => value.trim() === value, 'must be an exact registered agent ID').optional(),
       })).min(1).max(50).optional(),
       manifestFile: z.string().min(1).max(1024).optional(),
       task: z.string().min(1).max(200).optional(),
       file: z.string().min(1).max(1024).optional(),
       chat: z.string().max(64).optional(),
+      deliverTo: z.string().min(1).max(256).refine(value => value.trim() === value, 'must be an exact registered agent ID').optional(),
     },
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
-  }, async ({items, manifestFile, task, file, chat}, extra) => {
+  }, async ({items, manifestFile, task, file, chat, deliverTo}, extra) => {
     try {
       let list = items;
       if (!list && manifestFile) {
@@ -242,6 +255,9 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
         list = Array.isArray(raw) ? raw : raw.items;
       }
       if (!list || list.length === 0) throw new Error('Provide non-empty items array or manifestFile');
+      if (deliverTo !== undefined || list.some(item => item.deliverTo !== undefined)) {
+        throw new Error('bridge_batch does not support deliverTo; use bridge_call for one exact ChatGPT destination');
+      }
       const resolvedFile = file ?? inferMeetingFromHints(manifestFile, `${list[0]?.thread ?? ''} ${list[0]?.prompt ?? ''}`);
       // Inline items and JSON manifests share boss alias normalization.
       // Leave employee targets and the dispatcher's per-item error handling intact.
@@ -277,10 +293,13 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       return {isError: true, content: [{type: 'text' as const, text: error instanceof Error ? error.message : String(error)}]};
     }
   });
-  server.registerTool('bridge_wait', {description: 'Wait up to timeoutSec (default 15, max 20) for GPT.',
-    inputSchema: {conversationId: z.string().min(1).max(200), messageId: z.string().min(1).max(100), timeoutSec: z.number().min(1).max(20).optional()},
+  server.registerTool('bridge_wait', {description: 'Wait up to timeoutSec (default 15, max 20) for GPT; destination is fixed by the original ask.',
+    inputSchema: {conversationId: z.string().min(1).max(200), messageId: z.string().min(1).max(100),
+      timeoutSec: z.number().min(1).max(20).optional(),
+      deliverTo: z.string().min(1).max(256).refine(value => value.trim() === value, 'must be an exact registered agent ID').optional().describe('Cannot change a destination after the ask is sent')},
     annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}},
-  async ({conversationId, messageId, timeoutSec}) => {
+  async ({conversationId, messageId, timeoutSec, deliverTo}) => {
+    if (deliverTo !== undefined) return {isError: true, content: [{type: 'text' as const, text: 'bridge_wait cannot change deliverTo; it is bound when bridge_call sends the ask'}]};
     const ids = {conversationId, messageId};
     return {content: [{type: 'text' as const, text: gptResult(await waitChatGPT(registryUrl, ids, Math.round((timeoutSec ?? 15) * 1000)), ids).text}]};
   });

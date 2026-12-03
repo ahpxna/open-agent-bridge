@@ -26,7 +26,12 @@ export function registerCallCommand(program: Command): void {
     .option('--registry-url <url>', 'Registry URL', 'http://localhost:4999')
     .action(async (jsonFile: string, opts: {task?: string; file?: string; registryUrl: string}) => {
       try {
-        const items = JSON.parse(readFileSync(jsonFile, 'utf8')) as BatchCallItem[];
+        const rawItems = JSON.parse(readFileSync(jsonFile, 'utf8')) as unknown;
+        if (!Array.isArray(rawItems)) throw new Error('Batch manifest must be an array');
+        if (rawItems.some(item => item && typeof item === 'object' && 'deliverTo' in item)) {
+          throw new Error('oab call batch does not support deliverTo; use oab gpt --deliver-to for one exact destination');
+        }
+        const items = rawItems as BatchCallItem[];
         const caller = (() => { try { return cliCaller(); } catch { return {author: 'Gemini', caller: 'cli-batch'}; } })();
         const result = await dispatchBatchCall(items, {task: opts.task, file: opts.file}, {
           ...caller, project: process.cwd(), identity: process.env.AGENT_BRIDGE_IDENTITY ?? 'global', registryUrl: opts.registryUrl,

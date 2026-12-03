@@ -15,6 +15,15 @@ import { buildDiscoveredClientAgentId } from "./chat-discovery.js";
 import { CLAUDE_RESUME_TEXT, ClaudeQuotaResumer, type ClaudeLimitStop } from "./claude-resume.js";
 import { mountControlApi, type ControlOptions } from "./control-api.js";
 import { loadCodexPolicy } from "../gemini-web/codex-policy.js";
+import { companyRuntime } from "../gemini-web/company-roster.js";
+import {
+  bindDirectDeliveryTarget,
+  directDeliveryIds,
+  directDeliveryResting,
+  isChatGPTWorker,
+  isDirectDeliveryBinding,
+  matchesDirectDeliveryBinding,
+} from "./direct-delivery.js";
 import { clearBatchMark, markBatch, noteForSession, quietNotice } from "../shared/quiet-notes.js";
 import { buildHeldDigest } from "./held-digest.js";
 import { confirmOnMac, formatUserCommand, pickCommandTarget, type UserCommandInput } from "./user-command.js";
@@ -738,7 +747,63 @@ export class RegistryServer {
         res.status(400).json({ error: "fromAgentId, kind and content are required" });
         return;
       }
+      const requestedDeliverTo = body.meta?.deliverTo;
+      if (body.meta?.directDelivery !== undefined) {
+        res.status(400).json({error: "directDelivery metadata is registry-owned"});
+        return;
+      }
       body.meta = this.registryMeta(body, req.get("x-oab-internal") === this.internalKey);
+      if (requestedDeliverTo !== undefined) {
+        if (typeof requestedDeliverTo !== "string" || !requestedDeliverTo ||
+            requestedDeliverTo.trim() !== requestedDeliverTo) {
+          res.status(400).json({error: "deliverTo must be one exact registered agent ID"});
+          return;
+        }
+        if (body.kind !== "chat" || body.expectsResponse !== true || body.taskId) {
+          res.status(400).json({error: "direct delivery requires a response-bearing ChatGPT chat ask without a TASK"});
+          return;
+        }
+        const worker = body.toAgentId ? this.store.get(body.toAgentId) : undefined;
+        if (!isChatGPTWorker(worker) || !this.agentWsMap.has(worker.agentId)) {
+          res.status(409).json({error: "CHATGPT_WORKER_OFFLINE"});
+          return;
+        }
+        const target = this.store.get(requestedDeliverTo);
+        const bound = bindDirectDeliveryTarget(target, worker);
+        if (!bound.ok) {
+          let code = bound.code;
+          if (!target) {
+            const {liveIds, liveSessions} = this.liveSets();
+            if (this.directory.findOfflineById(requestedDeliverTo, liveIds, liveSessions)) code = "DESTINATION_OFFLINE";
+          }
+          res.status(409).json({error: code});
+          return;
+        }
+        if (!target || !this.agentWsMap.has(target.agentId)) {
+          res.status(409).json({error: "DESTINATION_OFFLINE"});
+          return;
+        }
+        if ((body.identity ?? "global") !== (worker.identity ?? "global")) {
+          res.status(409).json({error: "REQUEST_IDENTITY_MISMATCH"});
+          return;
+        }
+        try {
+          if (directDeliveryResting(bound.binding, companyRuntime())) {
+            res.status(409).json({error: "TARGET_RESTING"});
+            return;
+          }
+        } catch {
+          res.status(409).json({error: "COMPANY_STATE_UNAVAILABLE"});
+          return;
+        }
+        const meta = {...(body.meta ?? {})};
+        for (const key of ["directDelivery", "wakeIfOffline", "queuedOffline", "targetProvider",
+          "targetSessionId", "targetCodexTwin", "targetProject", "senderWakeRun", "claudeQuotaResume", "userRemoteCommand"]) {
+          delete meta[key];
+        }
+        body.identity = worker.identity ?? "global";
+        body.meta = {...meta, directDelivery: bound.binding};
+      }
 
       const revived = body.conversationId
         ? this.channelStore.reviveConversation(body.conversationId)
@@ -937,6 +1002,118 @@ export class RegistryServer {
         ...(wakeReceipt ? { wake: wakeReceipt } : {}),
         deduplicated: !created,
       });
+    });
+
+    this.app.post("/channel/messages/:conversationId/:messageId/deliver", (req, res) => {
+      const {conversationId, messageId} = req.params;
+      const body = req.body as {fromAgentId?: string; content?: string};
+      if (typeof body?.fromAgentId !== "string" || !body.fromAgentId ||
+          typeof body.content !== "string" || !body.content.trim() || body.content.length > 250_000) {
+        res.status(400).json({error: "fromAgentId and a non-empty verified answer are required"});
+        return;
+      }
+      const request = this.channelStore.getMessage(messageId);
+      if (!request || request.conversationId !== conversationId || request.toAgentId !== body.fromAgentId ||
+          request.expectsResponse !== true || !isDirectDeliveryBinding(request.meta?.directDelivery)) {
+        res.status(403).json({error: "DIRECT_DELIVERY_REQUEST_NOT_AUTHORIZED"});
+        return;
+      }
+      const previous = this.channelStore.getConversation(conversationId)?.acknowledgements
+        .filter(a => a.messageId === messageId && typeof a.detail === "string" && a.detail.startsWith("direct-delivery:"))
+        .at(-1);
+      if (previous) {
+        if (previous.state === "answered" && previous.detail?.startsWith("direct-delivery:delivered:")) {
+          res.json({status: "delivered", toAgentId: previous.detail.slice("direct-delivery:delivered:".length)});
+        } else {
+          res.json({status: "failed", error: previous.detail?.slice("direct-delivery:failed:".length) ?? "DIRECT_DELIVERY_FAILED"});
+        }
+        return;
+      }
+
+      const binding = request.meta!.directDelivery as import("./direct-delivery.js").DirectDeliveryBinding;
+      const worker = this.store.get(body.fromAgentId);
+      const target = this.store.get(binding.targetAgentId);
+      let failure: string | undefined;
+      if ((request.identity ?? "global") !== binding.identity) {
+        failure = "DIRECT_DELIVERY_IDENTITY_MISMATCH";
+      } else if (!isChatGPTWorker(worker) || worker.agentId !== request.toAgentId || !this.agentWsMap.has(worker.agentId)) {
+        failure = "CHATGPT_WORKER_REBOUND";
+      } else if (!target || !target.healthy || !this.agentWsMap.has(binding.targetAgentId)) {
+        failure = "DESTINATION_OFFLINE";
+      } else if (!matchesDirectDeliveryBinding(target, worker, binding)) {
+        failure = "DESTINATION_REBOUND";
+      } else {
+        try {
+          if (directDeliveryResting(binding, companyRuntime())) failure = "TARGET_RESTING";
+        } catch {
+          failure = "COMPANY_STATE_UNAVAILABLE";
+        }
+      }
+
+      const recordReceipt = (state: ChannelAck["state"], detail: string) => {
+        const ack = this.channelStore.addAck({
+          conversationId,
+          messageId,
+          state,
+          actorId: "registry",
+          actorType: "registry",
+          timestamp: Date.now(),
+          detail,
+        });
+        this.eventBus.broadcast({type: "channel.ack", timestamp: new Date().toISOString(), data: ack});
+      };
+      if (failure) {
+        recordReceipt("failed", "direct-delivery:failed:" + failure);
+        res.json({status: "failed", error: failure});
+        return;
+      }
+
+      const ids = directDeliveryIds(body.fromAgentId, conversationId, messageId);
+      const existing = this.channelStore.getMessage(ids.messageId);
+      const existingCorrelation = existing?.meta?.directDelivery as
+        {requestConversationId?: unknown; requestMessageId?: unknown} | undefined;
+      let delivery = existing;
+      if (existing && (existing.conversationId !== ids.conversationId ||
+          existing.fromAgentId !== body.fromAgentId || existing.toAgentId !== binding.targetAgentId ||
+          existing.content !== body.content ||
+          existingCorrelation?.requestConversationId !== conversationId ||
+          existingCorrelation?.requestMessageId !== messageId)) {
+        recordReceipt("failed", "direct-delivery:failed:DELIVERY_IDEMPOTENCY_CONFLICT");
+        res.json({status: "failed", error: "DELIVERY_IDEMPOTENCY_CONFLICT"});
+        return;
+      }
+      if (!delivery) {
+        delivery = this.channelStore.createMessage({
+          conversationId: ids.conversationId,
+          messageId: ids.messageId,
+          fromAgentId: body.fromAgentId,
+          fromAgentName: "ChatGPT",
+          toAgentId: binding.targetAgentId,
+          kind: "chat",
+          content: body.content,
+          expectsResponse: false,
+          requiresAck: false,
+          identity: binding.identity,
+          meta: {directDelivery: {
+            requestConversationId: conversationId,
+            requestMessageId: messageId,
+            requesterAgentId: request.fromAgentId,
+          }},
+        }).message;
+      }
+      const sent = this.sendToAgent(binding.targetAgentId, {
+        type: "channel.message",
+        timestamp: new Date().toISOString(),
+        data: delivery,
+      });
+      if (!sent) {
+        this.channelStore.suppressConversation(ids.conversationId);
+        recordReceipt("failed", "direct-delivery:failed:DESTINATION_OFFLINE");
+        res.json({status: "failed", error: "DESTINATION_OFFLINE"});
+        return;
+      }
+      recordReceipt("answered", "direct-delivery:delivered:" + binding.targetAgentId);
+      res.json({status: "delivered", toAgentId: binding.targetAgentId});
     });
 
     this.app.post("/channel/acks", (req, res) => {

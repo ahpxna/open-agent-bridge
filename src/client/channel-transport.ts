@@ -112,6 +112,25 @@ export class ChannelTransport {
     return response.json() as Promise<ChannelMessage>;
   }
 
+  async deliverDirectAnswer(params: {
+    conversationId: string;
+    messageId: string;
+    fromAgentId: string;
+    content: string;
+  }): Promise<{status: "delivered" | "failed"; toAgentId?: string; error?: string}> {
+    const response = await fetch(
+      `${this.registryUrl}/channel/messages/${encodeURIComponent(params.conversationId)}/${encodeURIComponent(params.messageId)}/deliver`,
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(params),
+      },
+    );
+    if (!response.ok) throw new Error(`Direct delivery failed: ${response.status}`);
+    return response.json() as Promise<{status: "delivered" | "failed"; toAgentId?: string; error?: string}>;
+  }
+
   async postChannelAck(ack: Omit<ChannelAck, "timestamp"> & { timestamp?: number }): Promise<void> {
     const response = await fetch(`${this.registryUrl}/channel/acks`, {
       method: "POST",
