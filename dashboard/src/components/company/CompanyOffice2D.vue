@@ -347,7 +347,6 @@ interface DepartmentBounds {
 
 interface OfficeProject {
   key: string;
-  name: string;
   label: string;
 }
 
@@ -399,8 +398,8 @@ function normalizeProjectKey(value: string): string {
 function projectDisplayName(value: string): string {
   const cleaned = value.trim().replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
   const parts = cleaned.split("/").filter(Boolean);
-  const display = parts.length > 1 ? parts.slice(-2).join("/") : (parts[0] ?? cleaned);
-  return display.length > 22 ? "…" + display.slice(-21) : display;
+  const display = parts[parts.length - 1] ?? cleaned;
+  return display.length > 18 ? "…" + display.slice(-17) : display;
 }
 
 function stableKeyHash(value: string): number {
@@ -425,7 +424,7 @@ function officeProjects(): OfficeProject[] {
   }
   return [...byKey.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, name]) => ({ key, name, label: projectDisplayName(name) }));
+    .map(([key, name]) => ({ key, label: projectDisplayName(name) }));
 }
 
 function syncProjectDepartmentSlots(projects: OfficeProject[]) {
@@ -516,12 +515,14 @@ function drawDepartmentLabels(ctx: CanvasRenderingContext2D, projects: OfficePro
     const slot = projectDepartmentSlotByKey.get(project.key);
     if (slot === undefined) continue;
     const bounds = projectDepartmentBounds(slot);
-    const point = toIso(bounds.c1 + 0.18, bounds.r2 - 0.2, 2);
-    const count = props.liveAgents.filter(agent => normalizeProjectKey(agent.projectName) === project.key).length;
-    const label = "PROJECT · " + project.label + " · " + count;
+    const titlePoint = toIso(bounds.c1 + 0.18, bounds.r2 - 1.05, 2);
+    const namePoint = toIso(bounds.c1 + 0.18, bounds.r2 - 0.15, 2);
     const maxWidth = Math.max(28, (bounds.c2 - bounds.c1 - 0.25) * (ISO_W / 2) * camZoom.value);
     ctx.fillStyle = slot < PROJECT_DEPARTMENT_SLOTS.length ? "#bfdbfe" : "#a7f3d0";
-    ctx.fillText(label, point.x, point.y, maxWidth);
+    ctx.fillText("PROJECT", titlePoint.x, titlePoint.y, maxWidth);
+    ctx.font = Math.max(6, Math.round(6.5 * scale)) + "px monospace";
+    ctx.fillText(project.label, namePoint.x, namePoint.y, maxWidth);
+    ctx.font = "bold " + projectFont + "px monospace";
   }
 
   for (const department of WORKING_DEPARTMENTS) {
