@@ -346,6 +346,7 @@ interface DepartmentBounds {
 }
 
 interface OfficeProject {
+  id: string;
   key: string;
   label: string;
 }
@@ -392,7 +393,7 @@ const WORKING_DEPARTMENTS = [
 const projectDepartmentSlotByKey = new Map<string, number>();
 
 function normalizeProjectKey(value: string): string {
-  return value.trim().replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "").toLowerCase();
+  return value.trim().replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
 }
 
 function projectDisplayName(value: string): string {
@@ -424,13 +425,13 @@ function officeProjects(): OfficeProject[] {
   }
   return [...byKey.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, name]) => ({ key, label: projectDisplayName(name) }));
+    .map(([key, name]) => ({ id: "project:" + key, key, label: projectDisplayName(name) }));
 }
 
 function syncProjectDepartmentSlots(projects: OfficeProject[]) {
   const occupied = new Set(projectDepartmentSlotByKey.values());
   for (const project of projects) {
-    if (projectDepartmentSlotByKey.has(project.key)) continue;
+    if (projectDepartmentSlotByKey.has(project.id)) continue;
     const start = stableKeyHash(project.key) % PROJECT_DEPARTMENT_SLOTS.length;
     let slot = -1;
     for (let offset = 0; offset < PROJECT_DEPARTMENT_SLOTS.length; offset += 1) {
@@ -444,7 +445,7 @@ function syncProjectDepartmentSlots(projects: OfficeProject[]) {
       slot = PROJECT_DEPARTMENT_SLOTS.length;
       while (occupied.has(slot)) slot += 1;
     }
-    projectDepartmentSlotByKey.set(project.key, slot);
+    projectDepartmentSlotByKey.set(project.id, slot);
     occupied.add(slot);
   }
 }
@@ -478,7 +479,7 @@ function roleMatchesDepartment(roleLabel: string, departmentId: string): boolean
 
 function drawDepartmentFloors(ctx: CanvasRenderingContext2D, projects: OfficeProject[]) {
   for (const project of projects) {
-    const slot = projectDepartmentSlotByKey.get(project.key);
+    const slot = projectDepartmentSlotByKey.get(project.id);
     if (slot === undefined) continue;
     const bounds = projectDepartmentBounds(slot);
     drawIsoQuad(
@@ -497,7 +498,7 @@ function drawDepartmentFloors(ctx: CanvasRenderingContext2D, projects: OfficePro
   drawIsoQuad(ctx, 15.45, 9.48, 20.0, 11.48, 0, "rgba(148, 163, 184, 0.16)");
   drawIsoQuad(ctx, 0.5, 10.78, 41.5, 11.48, 0, "rgba(148, 163, 184, 0.12)");
 
-  if (projects.some(project => (projectDepartmentSlotByKey.get(project.key) ?? 0) >= PROJECT_DEPARTMENT_SLOTS.length)) {
+  if (projects.some(project => (projectDepartmentSlotByKey.get(project.id) ?? 0) >= PROJECT_DEPARTMENT_SLOTS.length)) {
     // The overflow annex sits on the existing right-hand promenade; the corridor stays beside its bays.
     drawIsoQuad(ctx, 41.75, 7.0, 42.12, 34.0, 0, "rgba(148, 163, 184, 0.12)");
     drawIsoQuad(ctx, 46.12, 7.0, 46.42, 34.0, 0, "rgba(148, 163, 184, 0.12)");
@@ -512,7 +513,7 @@ function drawDepartmentLabels(ctx: CanvasRenderingContext2D, projects: OfficePro
   ctx.font = "bold " + projectFont + "px monospace";
 
   for (const project of projects) {
-    const slot = projectDepartmentSlotByKey.get(project.key);
+    const slot = projectDepartmentSlotByKey.get(project.id);
     if (slot === undefined) continue;
     const bounds = projectDepartmentBounds(slot);
     const titlePoint = toIso(bounds.c1 + 0.18, bounds.r2 - 1.05, 2);
