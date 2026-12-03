@@ -1,7 +1,7 @@
 import express, {type Express, type Request, type Response} from 'express';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {existsSync, readFileSync} from 'node:fs';
+import {closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {NativeWorkflow, USER_UI, digest, type Plan, type Change, type NativeRoute} from '../gemini-web/native-workflow.js';
@@ -39,6 +39,85 @@ export interface ControlOptions {
 const text = z.string().trim().min(1).max(4000);
 const provider = z.enum(['gemini', 'codex', 'claude', 'antigravity']);
 const jsonEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const pipelineRunState = z.enum(['READY', 'STUCK', 'QUEUED', 'WAITING_PR', 'TESTING', 'REVIEWING', 'WAITING_UPDATE']);
+const pipelineCheckStatus = z.enum(['pending', 'passed', 'failed', 'error']);
+const unsafePipelineText = /(?:\bprompt\b|\b(?:stdout|stderr|traceback|stack trace|raw test output|log path)\b|(?:^|[\s;&|])(?:\$|#)?\s*(?:npm|pnpm|yarn|git|node|python|bash|sh|curl|wget|rm|mv|cp|chmod|sudo|cat|echo|grep|find|pytest|vitest|tsc|cargo|docker|ls|pwd|tail|head|awk|sed|go|make|mkdir|touch|env|export|open|kill|ps)\s|(?:\/(?:Users|home|tmp|var|private|workspace|workspaces|mnt)\/)|(?:&&|\|\||[;<>\x60])/i;
+const pipelineLine = (max: number) => z.string().trim().min(1).max(max)
+  .refine(value => !/[\r\n\0]/.test(value) && !unsafePipelineText.test(value));
+const pipelineDate = z.string().trim().min(1).max(64)
+  .refine(value => !/[\r\n\0]/.test(value) && Number.isFinite(Date.parse(value)));
+const pipelinePieceSummarySchema = z.object({
+  id: pipelineLine(128),
+  thread: pipelineLine(160),
+  branch: pipelineLine(200),
+  round: z.union([z.number().int().min(0).max(10000), pipelineLine(32)]),
+  state: pipelineRunState,
+  testStatus: pipelineCheckStatus,
+  reviewStatus: pipelineCheckStatus,
+  prUrl: z.string().trim().url().max(2048).refine(value => {
+    try { return new URL(value).protocol === 'https:'; } catch { return false; }
+  }).optional(),
+  head: z.string().trim().regex(/^[a-f0-9]{7,64}$/i).optional(),
+});
+const pipelineRunSummarySchema = z.object({
+  id: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
+  task: pipelineLine(160),
+  repo: pipelineLine(200),
+  baseBranch: pipelineLine(200),
+  state: pipelineRunState,
+  createdAt: pipelineDate,
+  updatedAt: pipelineDate,
+  pieces: z.array(pipelinePieceSummarySchema).max(500),
+});
+type PipelineRunSummary = z.infer<typeof pipelineRunSummarySchema>;
+
+function readPipelineRuns(runtime: string): {runs: PipelineRunSummary[]} {
+  try {
+    const runtimeInfo = lstatSync(runtime);
+    if (!runtimeInfo.isDirectory() || runtimeInfo.isSymbolicLink()) return {runs: []};
+    const root = join(runtime, 'pr-pipelines');
+    const rootInfo = lstatSync(root);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return {runs: []};
+
+    const entries = readdirSync(root, {withFileTypes: true})
+      .filter(entry => entry.isDirectory() && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(entry.name))
+      .slice(0, 500);
+    const found: PipelineRunSummary[] = [];
+    for (const entry of entries) {
+      let descriptor: number | undefined;
+      try {
+        const directory = join(root, entry.name);
+        const directoryInfo = lstatSync(directory);
+        if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) continue;
+        const summaryPath = join(directory, 'summary.json');
+        const summaryInfo = lstatSync(summaryPath);
+        if (!summaryInfo.isFile() || summaryInfo.isSymbolicLink() || summaryInfo.size > 64 * 1024) continue;
+        descriptor = openSync(summaryPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        const openedInfo = fstatSync(descriptor);
+        if (!openedInfo.isFile() || openedInfo.size > 64 * 1024) continue;
+        const parsed = pipelineRunSummarySchema.safeParse(JSON.parse(readFileSync(descriptor, 'utf8')));
+        if (!parsed.success || parsed.data.id !== entry.name) continue;
+        found.push({...parsed.data, pieces: parsed.data.pieces.slice(0, 50)});
+      } catch {
+        // A missing, malformed, replaced, or inaccessible run is isolated from the rest.
+      } finally {
+        if (descriptor !== undefined) closeSync(descriptor);
+      }
+    }
+
+    found.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const runs: PipelineRunSummary[] = [];
+    for (const run of found.slice(0, 50)) {
+      const candidate = [...runs, run];
+      if (Buffer.byteLength(JSON.stringify({runs: candidate}), 'utf8') > 512 * 1024) break;
+      runs.push(run);
+    }
+    return {runs};
+  } catch {
+    return {runs: []};
+  }
+}
+
 
 export function mountControlApi(app: Express, options: ControlOptions = {}) {
   const home = options.home ?? homedir(), runtime = options.runtime ?? join(home, 'AgentBridge/runtime');
@@ -87,6 +166,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   const get = (path: string, fn: (req: Request) => unknown | Promise<unknown>) => api.get(path, async (req, res) => {
     try { res.json(publicValue(await fn(req))); } catch (e) { fail(res, e); }
   });
+  get('/pipeline-runs', () => readPipelineRuns(runtime));
   const write = (path: string, fn: (req: Request) => unknown | Promise<unknown>) => api.post(path, async (req, res) => {
     const run = tail.then(async () => { assertNoSecrets(req.body); return fn(req); });
     tail = run.catch(() => undefined);
