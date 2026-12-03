@@ -20,8 +20,7 @@ type Register = (program: Command) => void;
 type Loader = () => Promise<Register>;
 
 // Every command module, in help order, with the top-level commands it registers.
-// Each bridge process (registry, relay, gateway, every chat's `mcp start`) loads only its own
-// module; loading all of them costs every process about 50 MB more.
+// Each bridge process loads only its own module; loading all of them costs every process about 50 MB more.
 const MODULES: Array<[string[], Loader]> = [
   // Setup & lifecycle (the low-friction surface)
   [["init"], async () => (await import("./commands/init.js")).registerInitCommand],
@@ -50,6 +49,7 @@ const MODULES: Array<[string[], Loader]> = [
   [["top-chats"], async () => (await import("./commands/top-chats.js")).registerTopChatsCommand],
   [["order"], async () => (await import("./commands/order.js")).registerOrderCommand],
   [["dashboard"], async () => (await import("./commands/dashboard.js")).registerDashboardCommand],
+  [["pipeline"], async () => (await import("./commands/pipeline.js")).registerPipelineCommand],
   [["codex"], async () => (await import("./commands/codex.js")).registerCodexCommand],
   [["chatgpt"], async () => (await import("./commands/chatgpt.js")).registerChatGPTCommand],
   [["antigravity"], async () => (await import("./commands/antigravity.js")).registerAntigravityCommand],
