@@ -74,12 +74,12 @@ describe("verifyPr", () => {
       });
 
       const unexplainedResult = await verifyPr(
-        { ...input, testCommand: "printf 'runner failed\\n'; exit 2" },
+        { ...input, testCommand: "printf 'OAB_FAIL tests/test_old.py::test_old\\nrunner error: harness crashed\\n'; exit 1" },
         () => undefined,
       );
       expect(unexplainedResult.testStatus).toBe("error");
       expect(unexplainedResult.reviewStatus).toBe("passed");
-      expect(unexplainedResult.error).toContain("nonzero test exit");
+      expect(unexplainedResult.error).toContain("runner or infrastructure failure");
     } finally {
       vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
