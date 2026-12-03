@@ -429,6 +429,72 @@ function sameBinding(a: LiveOfficeAgent, b: LiveOfficeAgent): boolean {
     canonicalRole(a) === canonicalRole(b) && a.codexTwin === b.codexTwin && a.codexHome === b.codexHome;
 }
 
+const FALLBACK_FIRST_NAMES = [
+  "Avery", "Jordan", "Riley", "Morgan", "Taylor", "Casey", "Quinn", "Rowan",
+  "Sage", "Ellis", "Emery", "Reese", "Cameron", "Finley", "Hayden", "Jamie",
+  "Kai", "Logan", "Parker", "Robin", "Skyler", "Tatum", "Alex", "Drew",
+];
+const FALLBACK_LAST_NAMES = [
+  "Bennett", "Chen", "Brooks", "Patel", "Rivera", "Kim", "Reed", "Foster",
+  "Nguyen", "Carter", "Hayes", "Perry", "Sullivan", "Turner", "Ward", "Bailey",
+  "Cooper", "Diaz", "Ellis", "Fletcher", "Gray", "Hughes", "James", "Morris",
+];
+
+function safeHumanLabel(value: string | undefined): string | undefined {
+  const label = value?.trim().replace(/\s+/g, " ");
+  if (!label || label.length > 32 || /\p{N}/u.test(label) ||
+      /\b(?:codex|claude|gemini|chatgpt|openai|agent|assistant|bot|worker|staff|owner|desktop|cli|session|thread|project|system|model|runtime|unknown|unverified)\b/i.test(label) ||
+      !/^[\p{L}][\p{L} .'-]*$/u.test(label)) return undefined;
+  if (label.split(" ").length > 3) return undefined;
+  return label;
+}
+
+function stableNameHash(value: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+  }
+  return hash >>> 0;
+}
+
+const overheadNames = computed(() => {
+  const assigned = new Map<string, string>();
+  const used = new Set<string>();
+  const ordered = [...chars.value].sort((a, b) => a.id.localeCompare(b.id));
+
+  // Reserve safe upstream human labels first so fallback names never displace them.
+  for (const agent of ordered) {
+    const label = safeHumanLabel(agent.name);
+    const key = label?.toLowerCase();
+    if (label && key && !used.has(key)) {
+      assigned.set(agent.id, label);
+      used.add(key);
+    }
+  }
+
+  const capacity = FALLBACK_FIRST_NAMES.length * FALLBACK_LAST_NAMES.length;
+  for (const agent of ordered) {
+    if (assigned.has(agent.id)) continue;
+    const start = stableNameHash(agent.id) % capacity;
+    for (let offset = 0; offset < capacity; offset += 1) {
+      const index = (start + offset) % capacity;
+      const first = FALLBACK_FIRST_NAMES[index % FALLBACK_FIRST_NAMES.length]!;
+      const last = FALLBACK_LAST_NAMES[Math.floor(index / FALLBACK_FIRST_NAMES.length)]!;
+      const candidate = `${first} ${last}`;
+      const key = candidate.toLowerCase();
+      if (used.has(key)) continue;
+      assigned.set(agent.id, candidate);
+      used.add(key);
+      break;
+    }
+  }
+  return assigned;
+});
+
+function overheadName(a: LiveOfficeAgent): string {
+  return overheadNames.value.get(a.id) ?? "Avery Bennett";
+}
+
 function agentName(a: LiveOfficeAgent): string {
   if (a.provider !== "codex") return a.name;
   const role = canonicalRole(a);
@@ -436,15 +502,29 @@ function agentName(a: LiveOfficeAgent): string {
 }
 
 function shirtFor(a: LiveOfficeAgent): string {
-  if (a.provider === "codex") {
-    const role = canonicalRole(a);
-    return role === "codex-cli" ? "#ea580c" : role === "codex" ? "#7c3aed" : "#64748b";
-  }
   if (a.provider === "owner") return "#0f172a";
-  if (a.provider === "gemini") return "#2563eb";
-  if (a.provider === "claude") return "#059669";
-  if (a.provider === "chatgpt") return "#10b981";
+  if (a.provider === "claude") return "#D97757";
+  if (a.provider === "codex" || a.provider === "chatgpt") return "#10A37F";
+  if (a.provider === "gemini" || a.provider === "gemini-chat") return "#4285F4";
   return "#0ea5e9";
+}
+
+function providerBrandFill(
+  ctx: CanvasRenderingContext2D,
+  a: LiveOfficeAgent,
+  left: number,
+  right: number,
+  y: number,
+): string | CanvasGradient | undefined {
+  if (a.provider === "gemini" || a.provider === "gemini-chat") {
+    const gradient = ctx.createLinearGradient(left, y, right, y);
+    gradient.addColorStop(0, "#4285F4");
+    gradient.addColorStop(1, "#9B72CB");
+    return gradient;
+  }
+  if (a.provider === "claude") return "#D97757";
+  if (a.provider === "codex" || a.provider === "chatgpt") return "#10A37F";
+  return undefined;
 }
 
 function bossPlacementPriority(a: LiveOfficeAgent, projectRecency: Map<string, number>): number {
@@ -1022,8 +1102,8 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
   ctx.fillRect(px - 4.5 * s, py - 6 * s, 3.5 * s, 7 * s);
   ctx.fillRect(px + 1 * s, py - 6 * s, 3.5 * s, 7 * s);
 
-  // Shirt body (left/right 3D shading)
-  ctx.fillStyle = c.shirt;
+  // Shirt body uses the provider's exact brand treatment.
+  ctx.fillStyle = providerBrandFill(ctx, c, px - 6.5 * s, px + 6.5 * s, py - 15 * s) ?? c.shirt;
   ctx.fillRect(px - 6.5 * s, py - 15 * s, 13 * s, 10 * s);
   ctx.fillStyle = "rgba(0,0,0,0.22)";
   ctx.fillRect(px, py - 15 * s, 6.5 * s, 10 * s);
@@ -1072,16 +1152,7 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
 }
 
 function compactTagText(c: OfficeChar): string {
-  if (c.kind === "owner") return c.name;
-  const proj = c.projectName.replace(/^\//, "");
-  if (camZoom.value >= 1.5 || c.id === selectedId.value || hoveredChar.value?.id === c.id) {
-    return `${agentName(c)} · ${proj}`.slice(0, 26);
-  }
-  const roleShort = c.provider === "gemini" ? "Gem"
-    : c.provider === "claude" ? "Cla"
-    : c.provider === "codex" ? (canonicalRole(c) === "codex-cli" ? "CLI" : "Cdx")
-    : "GPT";
-  return `${roleShort}·${proj.slice(0, 11)}`;
+  return overheadName(c);
 }
 
 function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[]) {
@@ -1150,15 +1221,22 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
     const isFocus = c.id === selectedId.value || hoveredChar.value?.id === c.id;
     ctx.fillStyle = isFocus ? "rgba(15, 23, 42, 0.96)" : "rgba(15, 23, 42, 0.85)";
     ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    const brandFill = providerBrandFill(ctx, c, rect.x, rect.x + rect.w, rect.y + rect.h / 2);
     ctx.strokeStyle = isFocus ? "#fbbf24"
-      : c.provider === "gemini" ? "rgba(59,130,246,0.75)"
-      : c.provider === "claude" ? "rgba(16,185,129,0.75)"
-      : c.crown ? "rgba(251,191,36,0.8)" : "rgba(148,163,184,0.35)";
+      : brandFill ?? (c.crown ? "rgba(251,191,36,0.8)" : "rgba(148,163,184,0.35)");
     ctx.lineWidth = isFocus ? 1.5 : 1;
     ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
-    ctx.fillStyle = c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : "#f1f5f9";
     ctx.textAlign = "center";
-    ctx.fillText(text, rect.x + rect.w / 2, rect.y + rect.h - 3.5);
+    const textX = rect.x + rect.w / 2;
+    const textY = rect.y + rect.h - 3.5;
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = Math.max(2.5, fontSize * 0.32);
+    ctx.strokeStyle = "rgba(2, 6, 23, 0.98)";
+    ctx.strokeText(text, textX, textY);
+    ctx.fillStyle = brandFill ?? (c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : "#f1f5f9");
+    ctx.fillText(text, textX, textY);
+    ctx.restore();
     ctx.textAlign = "left";
   }
 }
