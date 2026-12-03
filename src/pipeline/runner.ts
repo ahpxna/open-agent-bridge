@@ -215,8 +215,8 @@ function dispatchPrompt(state: PipelineState, piece: PipelinePiece): string {
     "Reply ONLY with the PR URL and <=6 lines (what changed, how you tested).",
   ].join("\n");
   const dependencies = state.pieces
-    .filter(candidate => piece.dependsOn.includes(candidate.n))
-    .map(candidate => "REFERENCE ONLY: code against their interfaces, do not implement them\n" + candidate.brief);
+    .filter((candidate: PipelinePiece) => piece.dependsOn.includes(candidate.n))
+    .map((candidate: PipelinePiece) => "REFERENCE ONLY: code against their interfaces, do not implement them\n" + candidate.brief);
   return [header, piece.brief, ...dependencies, "Leave no technical debt; keep the code clean."].join("\n\n");
 }
 
@@ -486,8 +486,8 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
     const testLock = join(lockDir, "test-suite.lock");
     const reviewLock = join(lockDir, "codex-review.lock");
 
-    const queued = state.pieces.filter(piece => piece.status === "queued");
-    await Promise.all(queued.map(async piece => {
+    const queued = state.pieces.filter((piece: PipelinePiece) => piece.status === "queued");
+    await Promise.all(queued.map(async (piece: PipelinePiece) => {
       try {
         await sendAskWithRetry(state, piece, dispatchPrompt(state, piece));
         await record(state, piece, "piece dispatched", "ChatGPT ask sent", "sent");
@@ -496,7 +496,7 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
       }
     }));
 
-    await Promise.all(state.pieces.map(async piece => {
+    await Promise.all(state.pieces.map(async (piece: PipelinePiece) => {
       try {
         await processPiece(state, piece, runDir, testLock, reviewLock);
       } catch (error) {

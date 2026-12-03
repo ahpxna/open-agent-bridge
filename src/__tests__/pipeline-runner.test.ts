@@ -24,7 +24,7 @@ function fixture(options: {maxRounds?: number; status?: string; reviewSequence?:
   mkdirSync(runDir, {recursive: true});
   const piece = {
     n: 1, title: "Runner", slug: "runner", wave: 1, branch: "tp/runner",
-    dependsOn: [], brief: "Implement the runner.", thread: "runner-thread",
+    dependsOn: [], brief: "Implement the runner.", thread: "runner-thread", prUrl: undefined,
     status: options.status ?? "queued", round: 0, history: [],
   };
   const state = {
