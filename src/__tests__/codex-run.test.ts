@@ -32,6 +32,16 @@ const reading = (primary: number | null, secondary: number | null, extra: Partia
   ({at: 0, primary, secondary, primaryResetsAt: null, secondaryResetsAt: null, reached: false, ...extra});
 
 describe('oab codex run', () => {
+  it.each([
+    {label:'review --base main', args:['--', 'review', '--base', 'main']},
+    {label:'exec review --base main', args:['--', 'exec', 'review', '--base', 'main']},
+  ])('passes $label to Codex without exec-only flags', async ({args}) => {
+    const f=fixture(), {exec,done}=f.run(0, '', args, {reading:()=>null});
+    expect(await done).toBe(0);
+    expect(exec.mock.calls[0][1]).toEqual(['review', '--base', 'main']);
+    expect(exec.mock.calls[0][3].OAB_CODEX_PROGRESS).toContain(join(f.root, 'progress'));
+  });
+
   it('passes the exit code through and records a usage limit account-wide with one outage notice', async () => {
     const f = fixture(), {exec, done} = f.run(1, 'working...\nERROR: You\'ve hit your usage limit. Upgrade to Pro or try again at 2:14 PM.\n');
     const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
