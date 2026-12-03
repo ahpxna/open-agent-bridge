@@ -175,6 +175,14 @@ function assertKeys(value: Record<string, unknown>, allowed: string[], label: st
   if (unknown.length) throw new Error(label + ' has unknown field(s): ' + unknown.join(', '));
 }
 
+function hasControlCharacters(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function readLocalText(path: string, maxBytes: number): string {
   let fd: number | undefined;
   try {
@@ -218,7 +226,7 @@ function parseBaseline(value: unknown, configPath: string): string[] {
   if (!Array.isArray(entries)) throw new Error('baseFailList file must contain a JSON array or one ID per line');
   const result: string[] = [];
   for (const entry of entries) {
-    if (typeof entry !== 'string' || !entry.trim() || entry.length > 500 || /[\u0000-\u001f\u007f]/.test(entry)) {
+    if (typeof entry !== 'string' || !entry.trim() || entry.length > 500 || hasControlCharacters(entry)) {
       throw new Error('baseFailList contains an invalid test ID');
     }
     const id = entry.trim();
@@ -293,7 +301,7 @@ function validateManifest(value: unknown): PipelineManifestItem[] {
     const branch = entry.branch;
     const role = entry.role === undefined ? 'implementation' : entry.role;
     const chatUrl = entry.chatUrl;
-    if (typeof thread !== 'string' || !thread.trim() || thread.length > 160 || /[\u0000-\u001f\u007f]/.test(thread)) {
+    if (typeof thread !== 'string' || !thread.trim() || thread.length > 160 || hasControlCharacters(thread)) {
       throw new Error('Manifest item ' + index + ' has an invalid thread alias');
     }
     const slug = thread.trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -429,8 +437,17 @@ function saveJournal(runDir: string, journal: PipelineJournal): void {
 
 function safeText(value: unknown, max = MAX_FINDING_CHARS): string {
   if (typeof value !== 'string') return '';
-  return value.replace(/\u001b\[[0-9;]*m/g, '')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  let clean = '';
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x1b && value[index + 1] === '[') {
+      index += 2;
+      while (index < value.length && !/[A-Za-z]/.test(value[index]!)) index += 1;
+      continue;
+    }
+    clean += code < 0x20 || code === 0x7f ? ' ' : value[index];
+  }
+  return clean.replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
 function boundedList(value: unknown): string[] {
@@ -1044,7 +1061,7 @@ export async function runPrPipeline(
   const config = loadConfig(input.pipelinePath);
   const items = validateManifest(input.items);
   const task = input.task.trim();
-  if (!task || task.length > 120 || /[\u0000-\u001f\u007f]/.test(task)) throw new Error('A valid --task ID is required with --pipeline');
+  if (!task || task.length > 120 || hasControlCharacters(task)) throw new Error('A valid --task ID is required with --pipeline');
 
   const meetingFile = input.file ? resolve(input.file) : meetingRoom(context.project);
   if (!meetingFile) throw new Error('No gemini.md meeting room found; pass --file <path> with --pipeline');
