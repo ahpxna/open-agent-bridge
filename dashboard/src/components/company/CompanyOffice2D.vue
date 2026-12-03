@@ -1575,7 +1575,7 @@ function renderOffice() {
     ctx.fillStyle = color;
     ctx.fillText(text, p.x, p.y);
   };
-  labelAt(1.8, 7.1, dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR THRONE", "#fbbf24");
+  labelAt(1.8, 7.1, chairDrag ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR THRONE", "#fbbf24");
   labelAt(11.5, 1.3, "🏢 BAN LANH DAO ACTIVE (GEMINI / CHAIR / ACTIVE)", "rgba(251, 191, 36, 0.88)");
   labelAt(2.2, 11.7, "⚡ SAN NHAN VIEN & BATCH (CHATGPT / GEMINI CHAT)", "rgba(125, 211, 252, 0.85)");
   labelAt(1.8, 21.0, "☕ CAN TIN & CA PHE (DU AN IT DUNG)", "rgba(252, 211, 77, 0.9)");
@@ -1640,7 +1640,7 @@ function renderOffice() {
   drawDeconflictedLabels(ctx, visibleChars.value);
   for (const ch of visibleChars.value) drawBubble(ctx, ch);
 
-  // Floating dragged Boss under cursor
+  // Floating dragged agent under cursor
   if (dragChar.value) {
     draw3DCharacter(ctx, dragChar.value, { x: dragPos.value.x, y: dragPos.value.y + 12 * camZoom.value });
   }
