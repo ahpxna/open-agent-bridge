@@ -987,6 +987,19 @@ def serve_active(args, root, pause):
             raise
         anchor.goto("about:blank")
         emit({"ok": True})
+        closing = threading.Event()
+        if transport_kind == "chrome-cdp":
+            # A browser that died (killed to free RAM, crashed) leaves every later ask failing at
+            # connect_over_cdp; exit so the bridge starts a fresh worker and browser.
+            chrome_dir = root / "chrome"
+
+            def watch_browser():
+                while not closing.wait(5):
+                    if not pause.reason and find_chrome_pid(chrome_dir, port) is None and not closing.is_set():
+                        print("[chatgpt] browser exited; worker restarting", file=sys.stderr, flush=True)
+                        os._exit(75)
+
+            threading.Thread(target=watch_browser, daemon=True).start()
 
         def work(request, conv, mid):
             try:
@@ -1013,6 +1026,7 @@ def serve_active(args, root, pause):
                     else:
                         active_threads.add(conv)
                         pool.submit(work, request, conv, mid)
+            closing.set()
     return 0
 
 

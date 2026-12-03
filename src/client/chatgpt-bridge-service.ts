@@ -27,7 +27,10 @@ export interface WorkerResult {
   recoverable?: boolean;
 }
 const FULL_SCAN_MS = 5 * 60_000;
-export const DEFAULT_CHATGPT_PARALLEL = Infinity;
+/** Each ChatGPT tab costs ~400-600 MB of RAM; more asks wait in FIFO. Override: --max-parallel / OAB_CHATGPT_MAX_PARALLEL. */
+export const DEFAULT_CHATGPT_PARALLEL = 3;
+/** A worker that dies after it was ready is restarted at most this many times per hour. */
+const MAX_WORKER_RESTARTS_PER_HOUR = 5;
 export const BACKOFF_SCHEDULE_MS = [60_000, 120_000, 240_000, 480_000, 900_000] as const;
 export const GIVE_UP_MS = 45 * 60_000;
 const RETRY_DELAYS_MS = BACKOFF_SCHEDULE_MS;
@@ -169,6 +172,7 @@ export class ChatGPTBridgeService {
   private stopped = false;
   private stopping?: Promise<void>;
   private worker?: ChildProcess;
+  private restarts: number[] = [];
   private rescan = false;
   private pauseKind?: string;
   private readonly pending = new Map<string, { resolve: (result: WorkerResult) => void; reject: (error: Error) => void }>();
@@ -206,7 +210,7 @@ export class ChatGPTBridgeService {
         for (const p of this.pending.values()) p.reject(error);
         this.pending.clear();
         child.stdin?.end();
-        if (ready && !this.stopped) void this.stop().catch(() => { process.exitCode = 1; });
+        if (ready && !this.stopped) this.restartWorker(child);
       };
       child.on("error", fail);
       child.stdin?.on("error", fail);
@@ -248,6 +252,29 @@ export class ChatGPTBridgeService {
         }
       });
     });
+  }
+
+  /** The worker (and its Chrome) died after it was ready: start a fresh one instead of leaving the
+   * peer registered but dead. In-flight asks were already failed as uncertain (never resent). A
+   * worker that cannot start again, or crashes too often, stops the service as before. */
+  private restartWorker(dead: ChildProcess): void {
+    if (this.worker === dead) this.worker = undefined;
+    const now = Date.now();
+    this.restarts = this.restarts.filter(t => now - t < 3_600_000);
+    if (this.restarts.length >= MAX_WORKER_RESTARTS_PER_HOUR) {
+      console.error("[chatgpt] worker keeps dying; stopping");
+      void this.stop().finally(() => { process.exitCode = 1; });
+      return;
+    }
+    this.restarts.push(now);
+    console.error("[chatgpt] worker exited; starting a fresh worker and browser in 5 s");
+    setTimeout(() => {
+      if (this.stopped) return;
+      this.startWorker().then(() => this.kick(), (err: unknown) => {
+        console.error("[chatgpt] worker restart failed:", err instanceof Error ? err.message : String(err));
+        void this.stop().finally(() => { process.exitCode = 1; });
+      });
+    }, 5_000);
   }
 
   private workerTurn(request: { messageId: string } & Record<string, unknown>): Promise<WorkerResult> {
@@ -298,7 +325,7 @@ export class ChatGPTBridgeService {
     this.kick();
   }
   private kick(): void {
-    if (this.stopped) return;
+    if (this.stopped || !this.worker) return;
     if (this.running) { this.rescan = true; return; }
     this.running = this.scan().catch((err: unknown) => {
       console.error("[chatgpt] registry scan failed:", err instanceof Error ? err.name : "error");
