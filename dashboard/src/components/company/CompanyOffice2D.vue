@@ -677,8 +677,12 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   }
   const reservedDeskIds = new Set(Object.keys(deskPlacements.value));
   const reservedHomes = new Set(Object.values(displacedHomes.value).map(entry => homeKey(entry.home)));
-  const availableBossSlots = DESK_SLOTS.filter(slot => slot.wing === "boss" && !reservedDeskIds.has(slot.id));
-  const availableStaffSlots = DESK_SLOTS.filter(slot => slot.wing === "staff" && !reservedDeskIds.has(slot.id));
+  const availableBossSlots = DESK_SLOTS.filter(slot =>
+    slot.wing === "boss" && !reservedDeskIds.has(slot.id) && !reservedHomes.has(homeKey(slot.home)),
+  );
+  const availableStaffSlots = DESK_SLOTS.filter(slot =>
+    slot.wing === "staff" && !reservedDeskIds.has(slot.id) && !reservedHomes.has(homeKey(slot.home)),
+  );
   const availableCanteenSlots = CANTEEN_SLOTS.filter(home => !reservedHomes.has(homeKey(home)));
   const availableNapBeds = NAP_BEDS.filter(home => !reservedHomes.has(homeKey(home)));
 
