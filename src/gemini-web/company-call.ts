@@ -13,7 +13,7 @@ import {bossDisplayName, type BossRole} from './boss-roles.js';
 import {classifyRegistrationBossRole, sessionContext} from './session-router.js';
 import {CompanyRouter, enrichPromptWithAutoTool} from './company-router.js';
 
-export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number; structuredReceipt?: boolean}
+export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number; structuredReceipt?: boolean; deliverTo?: string}
 export interface CallContext {
   author: string; caller: string; project: string; identity: string; registryUrl: string; runtime?: string;
   /** MCP worker validates its selected meeting before any filesystem write. */
@@ -138,12 +138,23 @@ function bossCall(role: BossRole, input: CallInput, context: CallContext): CallR
   return {text: 'logged'};
 }
 export function gptResult(r: ChatGPTPoll, ids: Pick<ChatGPTAsk, 'conversationId' | 'messageId'>): CallResult {
-  return {text: r.state === 'answered' ? r.reply : r.state === 'failed' ? 'ChatGPT failed: ' + r.error :
-    'pending; call bridge_wait with conversationId=' + ids.conversationId + ' messageId=' + ids.messageId, ...(r.state === 'failed' ? {isError: true} : {})};
+  if (r.state === 'answered') return {text: r.reply};
+  if (r.state === 'delivered') return {text: 'delivered directly to ' + r.toAgentId};
+  if (r.state === 'failed') return {text: (r.directToAgentId ? 'direct delivery to ' + r.directToAgentId + ' failed: ' : 'ChatGPT failed: ') + r.error, isError: true};
+  return {text: (r.directToAgentId ? 'direct delivery pending to ' + r.directToAgentId + '; ' : 'pending; ') +
+    'call bridge_wait with conversationId=' + ids.conversationId + ' messageId=' + ids.messageId};
 }
 async function chatgptCall(input: CallInput, context: CallContext): Promise<CallResult> {
+  if (input.deliverTo !== undefined && input.task) throw Error('deliverTo cannot be combined with --task; direct delivery does not wake a TASK chair');
   const file = input.task ? callMeeting(input, context) : undefined;
-  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(input.prompt)), input.thread ?? (basename(context.project) || 'default'), input.chatUrl);
+  const ids = await askChatGPT(
+    context.registryUrl,
+    context.caller,
+    buildPrompt(enrichPromptWithAutoTool(input.prompt)),
+    input.thread ?? (basename(context.project) || 'default'),
+    input.chatUrl,
+    input.deliverTo !== undefined ? {deliverTo: input.deliverTo, projectPath: context.project, identity: context.identity} : undefined,
+  );
   if (file) {
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
     const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
@@ -227,6 +238,10 @@ export const callTargetNames: [string, ...string[]] = [targetNames[0]!, ...targe
 export async function dispatchCall(to: string, input: CallInput, context: CallContext): Promise<CallResult> {
   const name = to === 'gpt' ? 'chatgpt' : to;
   if (!Object.hasOwn(CALL_TARGETS, name)) throw Error('Unknown call target: ' + to);
+  if (input.deliverTo !== undefined && (typeof input.deliverTo !== 'string' ||
+      !input.deliverTo || input.deliverTo.trim() !== input.deliverTo)) throw Error('deliverTo must be one exact registered agent ID');
+  if (input.deliverTo !== undefined && name !== 'chatgpt') throw Error('deliverTo is supported only for the ChatGPT destination');
+  if (input.deliverTo !== undefined && input.task) throw Error('deliverTo cannot be combined with --task; direct delivery does not wake a TASK chair');
   if (!input.prompt.trim()) throw Error('empty prompt');
   return CALL_TARGETS[name as CallTarget](input, context);
 }

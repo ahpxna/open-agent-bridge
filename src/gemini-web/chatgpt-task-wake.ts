@@ -20,6 +20,9 @@ const LOGIN_FAILURE = /login_required|challenge/i;
 /** Logs a TASK answer as a tagged ChatGPT line, so the bridge wakes that TASK's chair with it.
  * The full answer goes to a file inside the meeting file's own project folder; the line carries its head and the path. */
 export function logChatGPTAnswer(file: string, task: string, peer: string, ids: {conversationId: string; messageId: string}, r: ChatGPTPoll): void {
+  if (r.state === 'delivered' || ('directToAgentId' in r && r.directToAgentId)) {
+    throw Error('This ask is bound to direct delivery; it cannot be copied into a TASK or wake its chair');
+  }
   let text: string;
   if (r.state === 'answered') {
     const answersDir = join(dirname(file), 'runtime', 'chatgpt-answers');

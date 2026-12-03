@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChannelMessage } from "../types/messages.js";
+import {isDirectDeliveryBinding} from "../registry/direct-delivery.js";
 import { ChannelClientRuntime } from "./channel-client-runtime.js";
 import { ChannelTransport } from "./channel-transport.js";
 import { RegistryClient } from "./registry-client.js";
@@ -343,7 +344,8 @@ export class ChatGPTBridgeService {
       if (this.stopped) return;
       const snap = await this.registry.getChannelConversation(conversationId);
       if (!snap) { this.watched.delete(conversationId); continue; }
-      const terminal = new Set(snap.acknowledgements.filter(a => a.actorId === this.agentId &&
+      const terminal = new Set(snap.acknowledgements.filter(a =>
+        (a.actorId === this.agentId || (a.actorId === "registry" && a.detail?.startsWith("direct-delivery:"))) &&
         (a.state === "answered" || a.state === "failed")).map(a => a.messageId));
       for (const messageId of terminal) this.clearRetry(messageId);
       const open = snap.messages.some(m => acceptsChatGPT(m, this.agentId, this.o.identity) && !terminal.has(m.messageId));
@@ -462,7 +464,30 @@ export class ChatGPTBridgeService {
       this.clearRetry(m.messageId);
       return;
     }
-    // Stable message ID uses registry's existing idempotent create contract.
+    if (m.meta?.directDelivery !== undefined || m.meta?.deliverTo !== undefined) {
+      if (!isDirectDeliveryBinding(m.meta.directDelivery) ||
+          (m.meta.deliverTo !== undefined && m.meta.deliverTo !== m.meta.directDelivery.targetAgentId)) {
+        await this.ack(m, "failed", "Direct delivery binding unavailable or inconsistent; answer not sent");
+        this.clearRetry(m.messageId);
+        return;
+      }
+      if (!result.reply.trim() || result.reply.length > 250_000) {
+        await this.ack(m, "failed", "Direct delivery answer was empty or exceeded the delivery size limit; not sent");
+        this.clearRetry(m.messageId);
+        return;
+      }
+      // The registry revalidates this binding and resting state at the delivery boundary.
+      // It stores the answer in a separate target-only conversation and a receipt on this ask.
+      await this.transport.deliverDirectAnswer({
+        conversationId: m.conversationId,
+        messageId: m.messageId,
+        fromAgentId: this.agentId,
+        content: result.reply,
+      });
+      this.clearRetry(m.messageId);
+      return;
+    }
+    // Ordinary asks keep their existing polling-compatible reply in the ask conversation.
     await this.transport.postChannelMessage({
       messageId: replyId(this.agentId, m), conversationId: m.conversationId,
       fromAgentId: this.agentId, toAgentId: m.fromAgentId, replyTo: m.messageId,
@@ -475,7 +500,9 @@ export class ChatGPTBridgeService {
   }
   stop(): Promise<void> {
     this.stopped = true;
-    return this.stopping ??= this.shutdown();
+    const stopping = this.stopping ?? this.shutdown();
+    this.stopping = stopping;
+    return stopping;
   }
   private async shutdown(): Promise<void> {
     if (this.timer) clearInterval(this.timer);

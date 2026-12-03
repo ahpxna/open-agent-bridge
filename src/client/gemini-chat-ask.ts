@@ -1,12 +1,13 @@
 import {request} from 'node:http';
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
-import type {ChatGPTPoll} from './chatgpt-ask.js';
 
 export interface GeminiChatInput { prompt: string; thread: string; chatUrl?: string; code?: string }
 export interface GeminiChatAsk { conversationId: string; messageId: string; model: string }
-export type GeminiChatPoll = Exclude<ChatGPTPoll, {state: 'answered'}> |
-  {state: 'answered'; reply: string; model: string};
+export type GeminiChatPoll =
+  | {state: 'pending'}
+  | {state: 'failed'; error: string}
+  | {state: 'answered'; reply: string; model: string};
 
 export function geminiChatSocket(stateDir = dirname(resolve(process.env.OAB_GEMINI_STATE ??
   join(homedir(), 'AgentBridge', 'runtime', 'gemini-web.sqlite')))): string {
