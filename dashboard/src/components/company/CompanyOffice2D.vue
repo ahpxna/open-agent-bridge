@@ -331,7 +331,6 @@ const NAP_BEDS: TilePt[] = [
   { c: 24.0, r: 28.8 }, { c: 28.6, r: 28.8 }, { c: 33.2, r: 28.8 }, { c: 37.8, r: 28.8 },
   { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
 ];
-// Outer courtyard garden stroll waypoints for resting/canteen bosses
 const PLANTS: TilePt[] = [
   { c: 1.2, r: 1.2 }, { c: 40.5, r: 1.2 }, { c: 1.2, r: 19.2 }, { c: 40.5, r: 19.2 },
   { c: 1.2, r: 32.8 }, { c: 20.5, r: 32.8 }, { c: 40.5, r: 32.8 },
@@ -751,7 +750,10 @@ function routeBetween(start: OfficeChar, end: TilePt, fromZone: OfficeZone, toZo
   if (fromZone === "office") {
     appendMany(officeRoute(cursor, { c: 18.8, r: 19.1 }));
   } else if (fromZone === "canteen") {
+    // Reach the cross-building aisle without cutting through dining tables.
     append({ c: 5.2, r: cursor.r });
+    append({ c: 5.2, r: 24.5 });
+    append({ c: 18.8, r: 24.5 });
     append({ c: 18.8, r: 26.2 });
   } else {
     append({ c: 22.2, r: cursor.r });
@@ -763,7 +765,10 @@ function routeBetween(start: OfficeChar, end: TilePt, fromZone: OfficeZone, toZo
     append({ c: 18.8, r: 19.1 });
     appendMany(officeRoute(cursor, end));
   } else if (toZone === "canteen") {
-    append({ c: 18.8, r: 26.2 });
+    if (fromZone !== "canteen") {
+      append({ c: 18.8, r: 24.5 });
+      append({ c: 5.2, r: 24.5 });
+    }
     append({ c: 5.2, r: end.r });
     append(end);
   } else {
@@ -1181,6 +1186,19 @@ function stepAnimation() {
     const eventDriven = c.pendingMode !== undefined;
     const held = c.id === dragChar.value?.id || c.id === dragCandidate.value?.id;
     if (held || (c.id === selectedId.value && !eventDriven)) continue;
+
+    const officeActivity = c.ambientMode === "office-wander" ||
+      c.ambientMode === "office-pause" || c.ambientMode === "office-return";
+    const cafeActivity = c.ambientMode === "coffee-run" ||
+      c.ambientMode === "coffee-seat" || c.ambientMode === "cafe-talk" ||
+      c.ambientMode === "cafe-reply" || c.ambientMode === "cafe-return";
+    if (!eventDriven && ((officeActivity && c.zone !== "office") || (cafeActivity && c.zone !== "canteen"))) {
+      cancelAmbientPair(c);
+      c.ambientMode = undefined;
+      c.ambientUntilTick = undefined;
+      c.path = [];
+      c.state = homeState(c);
+    }
 
     if (c.path.length > 0) {
       const next = c.path[0]!;
