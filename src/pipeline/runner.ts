@@ -98,7 +98,7 @@ async function withFileLock<T>(path: string, work: () => Promise<T>, sleep: (ms:
         let lock: {pid?: number; at?: number} = {};
         try { lock = JSON.parse(readFileSync(path, "utf8")) as {pid?: number; at?: number}; } catch { /* malformed lock */ }
         const age = Date.now() - (typeof lock.at === "number" ? lock.at : before.mtimeMs);
-        stale = (typeof lock.pid === "number" && !pidIsAlive(lock.pid)) || age > LOCK_STALE_MS;
+        stale = typeof lock.pid === "number" ? !pidIsAlive(lock.pid) : age > LOCK_STALE_MS;
         if (stale && statSync(path).ino === before.ino) unlinkSync(path);
       } catch (statError) {
         if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
@@ -202,7 +202,8 @@ function latestAsk(piece: PipelinePiece): ChatGPTAsk | undefined {
 function threadName(piece: PipelinePiece, state: PipelineState): string {
   const current = piece.thread?.trim();
   if (current?.startsWith("gpt-")) return current.slice(4);
-  return current || ((state.config.threadPrefix || "pipeline") + "-" + state.runId + "-" + piece.slug);
+  const name = current || ((state.config.threadPrefix || "pipeline") + " tp" + String(piece.n).padStart(2, "0"));
+  return name + " " + state.runId;
 }
 
 function dispatchPrompt(state: PipelineState, piece: PipelinePiece): string {
@@ -293,10 +294,9 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
   }
 
   async function waitForInitialPr(state: PipelineState, piece: PipelinePiece, prompt: string): Promise<string | undefined> {
-    const timeoutMs = Math.max(1, state.config.noPrTimeoutMin) * 60_000;
-    const deadline = now() + timeoutMs;
+    const deadline = now() + Math.max(0, state.config.noPrTimeoutMin) * 60_000;
     let retried = false;
-    while (now() < deadline) {
+    for (;;) {
       const handle = latestAsk(piece);
       if (!handle) return undefined;
       let answer: ChatGPTPoll;
@@ -311,16 +311,16 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
         try { await sendAsk(state, piece, prompt); }
         catch { return undefined; }
       }
-      await sleep(Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - now())));
+      const remaining = deadline - now();
+      if (remaining <= 0) return undefined;
+      await sleep(Math.min(POLL_INTERVAL_MS, remaining));
     }
-    return undefined;
   }
 
   async function waitForFixAnswer(state: PipelineState, piece: PipelinePiece, prompt: string): Promise<boolean> {
-    const timeoutMs = Math.max(1, state.config.noPrTimeoutMin) * 60_000;
-    const deadline = now() + timeoutMs;
+    const deadline = now() + Math.max(0, state.config.noPrTimeoutMin) * 60_000;
     let retried = false;
-    while (now() < deadline) {
+    for (;;) {
       const handle = latestAsk(piece);
       if (!handle) return false;
       let answer: ChatGPTPoll;
@@ -333,9 +333,10 @@ export function createPipelineRunner(dependencies: PipelineRunnerDependencies): 
         try { await sendAsk(state, piece, prompt); }
         catch { return false; }
       }
-      await sleep(Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - now())));
+      const remaining = deadline - now();
+      if (remaining <= 0) return false;
+      await sleep(Math.min(POLL_INTERVAL_MS, remaining));
     }
-    return false;
   }
 
   async function git(root: string, args: string[]): Promise<void> {
