@@ -1038,7 +1038,7 @@ function onCanvasPointerDown(ev: PointerEvent) {
 }
 
 function onCanvasPointerMove(ev: PointerEvent) {
-  if (activePointerId !== null && ev.pointerId !== activePointerId) return;
+  if (!ev.isPrimary || (activePointerId !== null && ev.pointerId !== activePointerId)) return;
   const pt = canvasCoords(ev);
   if (!pt) return;
   if (isPanning.value) {
@@ -1092,7 +1092,7 @@ function clearPointerInteraction(ev: PointerEvent, releaseCapture: boolean) {
 }
 
 function onCanvasPointerUp(ev: PointerEvent) {
-  if (activePointerId !== null && ev.pointerId !== activePointerId) return;
+  if (!ev.isPrimary || (activePointerId !== null && ev.pointerId !== activePointerId)) return;
   const pt = canvasCoords(ev);
   const dragged = dragChar.value;
   if (dragged && pt) {
@@ -1107,11 +1107,11 @@ function onCanvasPointerUp(ev: PointerEvent) {
 }
 
 function onCanvasPointerCancel(ev: PointerEvent) {
-  clearPointerInteraction(ev, true);
+  if (ev.isPrimary) clearPointerInteraction(ev, true);
 }
 
 function onCanvasLostPointerCapture(ev: PointerEvent) {
-  clearPointerInteraction(ev, false);
+  if (ev.isPrimary) clearPointerInteraction(ev, false);
 }
 
 function onCanvasWheel(ev: WheelEvent) {
