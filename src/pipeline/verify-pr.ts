@@ -643,6 +643,7 @@ function codexEnvironment(): NodeJS.ProcessEnv {
     "XDG_STATE_HOME",
     "CODEX_HOME",
     "OAB_CODEX_CLI_HOME",
+    "OAB_CODEX_BINARY",
     "AGENT_BRIDGE_IDENTITY",
   ]);
   const env: NodeJS.ProcessEnv = {};
