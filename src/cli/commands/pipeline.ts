@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
+import { resolveCliEntry } from "../lib/runtime.js";
 import {
   listRuns,
   loadState,
@@ -110,9 +111,8 @@ function runIdentifier(project: string, date: Date): string {
 }
 
 function cliEntry(): string {
-  const invoked = process.argv[1];
-  if (invoked && invoked.endsWith(".js")) return resolve(invoked);
-  return resolve(moduleDirectory, "../../../dist/cli/index.js");
+  const installedEntry = resolveCliEntry();
+  return existsSync(installedEntry) ? installedEntry : resolve(moduleDirectory, "../../../dist/cli/index.js");
 }
 
 function spawnRunner(runId: string): void {
