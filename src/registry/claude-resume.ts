@@ -68,6 +68,9 @@ export function parseClaudeResetAt(text: string, hitAt: number): number | undefi
 }
 
 const LIMIT_TEXT = /\bhit your (?:\w+ )?limit\b|\busage limit reached\b|\blimit reached\b/i;
+/** Claude Code also tags "<model> requires usage credits. Switch to another model" as rate_limit:
+ *  that never resets on its own, so continuing only repeats the same error. */
+const NO_RESET_TEXT = /\brequires usage credits\b|\bswitch to another model\b/i;
 const LOCAL_COMMAND = /^\s*<(?:command-|local-command-)/;
 const TAIL_BYTES = 128 * 1024;
 
@@ -101,7 +104,9 @@ function isTurn(e: TranscriptEntry): boolean {
 }
 
 function isLimitError(e: TranscriptEntry): boolean {
-  return e.type === "assistant" && e.isApiErrorMessage === true && (e.error === "rate_limit" || LIMIT_TEXT.test(entryText(e)));
+  if (e.type !== "assistant" || e.isApiErrorMessage !== true) return false;
+  const text = entryText(e);
+  return !NO_RESET_TEXT.test(text) && (e.error === "rate_limit" || LIMIT_TEXT.test(text));
 }
 
 interface TailScan {
