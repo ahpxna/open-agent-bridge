@@ -19,7 +19,7 @@
         <div class="top-head-left">
           <h2>Ban Giám Đốc ({{ data?.bosses?.length ?? 4 }} Sếp) — Điều khiển</h2>
           <div class="owner-stats">
-            <span class="pill pill--gold">Chair: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
+            <span class="pill pill--gold">Chair: <strong>{{ data?.state?.defaultChair?.role?.toUpperCase() || "—" }}</strong></span>
             <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
               ChatGPT: <strong>{{ data?.chatgptOnline ? "Online" : "Offline" }}</strong>
             </span>
