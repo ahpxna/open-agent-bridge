@@ -200,6 +200,16 @@ export class ChannelStore {
     return { conversationId, messages, acknowledgements };
   }
 
+  /** Read the persisted ask/ack history, not batch manifests or peer presence. */
+  chatgptConversations(): ChannelConversationSnapshot[] {
+    return this.listConversations()
+      .filter(entry => entry.conversationId.startsWith("gpt-"))
+      .flatMap(entry => {
+        const snapshot = this.getConversation(entry.conversationId);
+        return snapshot ? [snapshot] : [];
+      });
+  }
+
   listConversations(filter?: { pendingOnly?: boolean }): ChannelConversationListEntry[] {
     // Every inbox poll lists all conversations. One grouped pass per table (served by the
     // conversation indexes) gives each conversation a stamp; only a conversation whose stamp

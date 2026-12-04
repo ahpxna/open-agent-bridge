@@ -1,5 +1,5 @@
 // REST client for the registry API
-const BASE = import.meta.env.VITE_REGISTRY_URL ?? "http://localhost:4999";
+const BASE = import.meta.env.VITE_REGISTRY_URL ?? "";
 
 import type { ChannelConversationListEntry, ChannelConversationSnapshot, ChannelMessagePayload, RegistryAgent } from "@/types";
 
