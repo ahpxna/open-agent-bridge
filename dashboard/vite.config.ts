@@ -23,7 +23,21 @@ export default defineConfig(({ command }) => ({
       "/agents": "http://localhost:4999",
       "/health": "http://localhost:4999",
       "/events": "http://localhost:4999",
-      "/api": "http://localhost:4999",
+      "/api": {
+        target: "http://localhost:4999",
+        changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on("proxyReq", (proxyReq, req) => {
+            if (
+              req.headers.host === "localhost:5173" &&
+              req.headers.origin === "http://localhost:5173" &&
+              req.headers["sec-fetch-site"] === "same-origin"
+            ) {
+              proxyReq.setHeader("Origin", "http://localhost:4999");
+            }
+          });
+        },
+      },
       "/ws": {
         target: "ws://localhost:4999",
         ws: true,

@@ -472,8 +472,24 @@ async function load() {
   loading.value = true;
   error.value = "";
   try {
-    data.value = await control.request("/company");
-    if (data.value?.projects?.length && !data.value.projects.includes(form.project)) {
+    const response = await control.request("/company");
+    if (
+      !response ||
+      typeof response !== "object" ||
+      Array.isArray(response) ||
+      !response.state ||
+      typeof response.state !== "object" ||
+      Array.isArray(response.state) ||
+      !Array.isArray(response.state.staff)
+    ) {
+      throw new Error(
+        typeof response?.error === "string"
+          ? response.error
+          : "Registry returned an invalid company response",
+      );
+    }
+    data.value = response;
+    if (data.value.projects?.length && !data.value.projects.includes(form.project)) {
       form.project = data.value.projects[0];
     }
   } catch (e: any) {
