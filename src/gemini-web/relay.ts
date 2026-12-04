@@ -183,7 +183,7 @@ export class GeminiWebRelay {
     }catch{return undefined;}
   }
   /** A callerless ChatGPT completion belongs to the exact chair named in From, never the active company chair. */
-  private async wakeChatGPTCompletion(w:MeetingWake,watch:MeetingWatch,clients:LiveClient[],resting:Set<string>,statePath:string):Promise<void>{
+  private async wakeChatGPTCompletion(w:MeetingWake,watch:MeetingWatch,clients:LiveClient[],resting:ReadonlySet<BossRole|undefined>,statePath:string):Promise<void>{
     if(this.meetingWakeResumes.has(w.event))return;
     const o=this.options;
     const origin=w.provider==='codex'&&w.session?resolveCodexThreadOrigin(w.session):undefined;
