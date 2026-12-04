@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { registerArgonTools } from './argon-tools.js';
 import {registerCompanyTools} from './company-tools.js';
+import {taskWakeCaller} from '../gemini-web/chatgpt-task-wake.js';
 import { installCompactToolHelp } from './tool-help.js';
 import { detectProjectType } from "../agent/project-detector.js";
 import { RegistryClient } from "../client/registry-client.js";
@@ -1485,9 +1486,16 @@ export class McpAgentBridge {
       for (const deadline = Date.now() + 10_000; !this.clientRegistration && Date.now() < deadline;) await new Promise(r => setTimeout(r, 100));
       await this.bindRequestSession(meta);
       const a = this.clientRegistration, session = a?.sessionContext;
-      if (!a || !session || (session.provider !== 'claude' && session.provider !== 'codex')) throw Error('Exact Claude or Codex chat identity required');
+      if (!a) throw Error('MCP client registration is not ready; retry this tool call');
+      const identity = a.identity ?? 'global';
+      if (!session || (session.provider !== 'claude' && session.provider !== 'codex') || this.clientProfile.id !== session.provider) {
+        // Gemini-native and other unbound MCP callers remain callerless: transport metadata and chat labels are not registry session bindings.
+        return {author: a.clientInfo?.clientName ?? 'MCP client', caller: a.agentId, project: a.projectPath,
+          identity, registryUrl: this.options.registryUrl};
+      }
       const name = session.provider === 'claude' ? 'Claude' : 'Codex';
-      return {author: name + ' (' + session.sessionId + ')', caller: session.sessionId, project: a.projectPath, identity: a.identity ?? 'global', registryUrl: this.options.registryUrl};
+      return {author: name + ' (' + session.sessionId + ')', caller: session.sessionId, project: a.projectPath, identity,
+        registryUrl: this.options.registryUrl, taskWakeCaller: taskWakeCaller(identity, {}, {provider:session.provider,sessionId:session.sessionId})};
     }, this.options.registryUrl);
     registerArgonTools(this.server,async meta=>{
       // A call can arrive while a freshly (re)started bridge is still registering its chat.

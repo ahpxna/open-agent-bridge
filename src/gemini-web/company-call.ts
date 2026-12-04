@@ -12,12 +12,15 @@ import {bossTags, companyBoss, companyRuntime, COMPANY_DESK, readCompany} from '
 import {bossDisplayName, type BossRole} from './boss-roles.js';
 import {classifyRegistrationBossRole, sessionContext} from './session-router.js';
 import {CompanyRouter, enrichPromptWithAutoTool} from './company-router.js';
+import {writeTaskWakeRecord, type TaskWakeCaller} from './chatgpt-task-wake.js';
 
 export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number; structuredReceipt?: boolean}
 export interface CallContext {
   author: string; caller: string; project: string; identity: string; registryUrl: string; runtime?: string;
   /** MCP worker validates its selected meeting before any filesystem write. */
   meeting?: (file?: string) => string;
+  /** Exact registry session captured by the dispatching CLI or verified MCP client. */
+  taskWakeCaller?: TaskWakeCaller;
 }
 export interface CallResult {text: string; isError?: boolean}
 export function cliCaller(env = process.env): {author: string; caller: string} {
@@ -145,11 +148,14 @@ async function chatgptCall(input: CallInput, context: CallContext): Promise<Call
   const file = input.task ? callMeeting(input, context) : undefined;
   const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(input.prompt)), input.thread ?? (basename(context.project) || 'default'), input.chatUrl);
   if (file) {
+    writeTaskWakeRecord(file,input.task!,ids,context.taskWakeCaller);
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
     const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
       '--task', input.task!, '--meeting', file, '--registry-url', context.registryUrl], {detached: true, stdio: 'ignore'});
     child.unref();
-    return {text: 'sent; the answer will be logged to TASK ' + input.task + ' and wake its chair'};
+    return {text: context.taskWakeCaller
+      ? 'sent; the answer will be logged to TASK ' + input.task + ' and wake the dispatching session'
+      : 'sent; the answer will be logged to TASK ' + input.task + ' and wake its chair'};
   }
   const ms = Math.round((input.waitSec ?? 2) * 1000);
   return gptResult(ms > 0 ? await waitChatGPT(context.registryUrl, ids, ms) : {state: 'pending'}, ids);
@@ -251,15 +257,17 @@ export async function dispatchBatchCall(
 ): Promise<BatchCallResult> {
   if (!Array.isArray(items) || items.length === 0) throw Error('items must be a non-empty array');
   const dispatched: BatchCallResult['dispatched'] = [];
-  const task = opts.task?.trim() || COMPANY_DESK;
+  const explicitTask = opts.task?.trim();
+  const task = explicitTask || COMPANY_DESK;
+  const wakeOwner = explicitTask ? context.taskWakeCaller : undefined;
   let meetingFile: string | undefined;
   try {
-    meetingFile = callMeeting({prompt: items[0]!.prompt, task, file: opts.file}, context, !opts.task);
+    meetingFile = callMeeting({prompt: items[0]!.prompt, task, file: opts.file}, context, !explicitTask);
     if (!existsSync(meetingFile)) {
       try {writeFileSync(meetingFile, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
       catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
     }
-    if (!opts.task) {
+    if (!explicitTask) {
       appendLog(meetingFile, task, context.author, `Queued ${items.length} batch tasks`, undefined, {createStanding: true});
     }
   } catch {
@@ -273,7 +281,7 @@ export async function dispatchBatchCall(
         const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl);
         tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
-          text: meetingFile ? `queued -> ${ids.conversationId} (AUTO-WAKE ARMED: bridge will wake the TASK's chair when done; do NOT ask user to message back)` : `queued -> ${ids.conversationId}:${ids.messageId}`});
+          text: meetingFile ? `queued -> ${ids.conversationId} (AUTO-WAKE ARMED: ${wakeOwner ? 'the dispatching session' : 'the TASK chair'} will be woken when done; do NOT ask user to message back)` : `queued -> ${ids.conversationId}:${ids.messageId}`});
       } else {
         const res = await dispatchCall(target, {prompt: item.prompt, task, thread: item.thread, chatUrl: item.chatUrl, file: opts.file, waitSec: 0}, context);
         dispatched.push({thread: item.thread, text: res.text, isError: res.isError});
@@ -287,7 +295,7 @@ export async function dispatchBatchCall(
     mkdirSync(batchDir, {recursive: true, mode: 0o700});
     const batchId = `${task}-batch-${Date.now()}-${randomUUID().slice(0, 8)}`;
     const manifestPath = join(batchDir, `${batchId}.json`);
-    writeFileSync(manifestPath, JSON.stringify({batchId, task, meetingFile, registryUrl: context.registryUrl, items: tracked}, null, 2), {mode: 0o600});
+    writeFileSync(manifestPath, JSON.stringify({batchId, task, meetingFile, registryUrl: context.registryUrl, ...(wakeOwner ? {caller:wakeOwner} : {}), items: tracked}, null, 2), {mode: 0o600});
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
     const child = spawn(process.execPath, [cli, 'call', 'batch-wait', manifestPath], {detached: true, stdio: 'ignore'});
     child.unref();

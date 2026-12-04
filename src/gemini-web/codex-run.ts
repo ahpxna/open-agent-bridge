@@ -47,6 +47,8 @@ export interface CodexRunOptions {
   lane?:string;
   /** Optional task ID (e.g. A04) used for queue deduplication and status logs inside a lane. */
   taskId?:string;
+  /** Disable automatic quota continuation for one-shot, fail-closed resume requests. */
+  autoResume?:boolean;
   /** Optional explicit progress file path. */
   progressFile?:string;
 }
@@ -584,7 +586,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
           :`${who} has used ${pct(primary)} of its 5-hour window and ${pct(secondary)} of its weekly window (limits for starting: ${CODEX_PREFLIGHT.primary}% / ${CODEX_PREFLIGHT.secondary}%)`;
         const reset=Math.max(outage?.expiresAt??0,reading?Math.max((secondary??0)>=CODEX_PREFLIGHT.secondary?reading.secondaryResetsAt??0:0,(primary??0)>=CODEX_PREFLIGHT.primary?reading.primaryResetsAt??0:0,reading.reached?codexReadingReset(reading)??0:0):0);
         let queued='';
-        if(Number.isFinite(reset)&&reset>now()&&reset<=now()+CODEX_MAX_OUTAGE_MS){
+        if(o.autoResume!==false&&Number.isFinite(reset)&&reset>now()&&reset<=now()+CODEX_MAX_OUTAGE_MS){
           const prompt=shape.prompt!==null?execArgs[shape.prompt]:!process.stdin.isTTY?envelope+readFileSync(0,'utf8'):null;
           if(prompt){
             const thread=shape.thread??existingLane?.thread_id??'queued:'+randomUUID(),due=reset+60_000;
@@ -626,7 +628,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
     }
     if(!limit)return code;
     const due=shortCodexReset(limit,now(),home);
-    if(due&&thread&&/^[0-9a-f-]{36}$/i.test(thread)){
+    if(o.autoResume!==false&&due&&thread&&/^[0-9a-f-]{36}$/i.test(thread)){
       const q=new CodexResumeQueue(statePath);
       try{q.enqueue({thread,cwd:runCwd,home,codexTwin:twin,binary,args:codexResumeArgs(execArgs,thread),env,due,identity,reason:limit,laneKey,taskId});}finally{q.close();}
       const notice=`${who} chat ${thread} resumes automatically at ${new Date(due).toISOString()} on the same account; progress file ${progressFile}`;

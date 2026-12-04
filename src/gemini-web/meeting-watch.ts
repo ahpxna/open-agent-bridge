@@ -18,6 +18,9 @@ export interface MeetingTask {key:string; id:string; status:string; provider?:'c
   start:number; end:number; log?:number; geminiText:string[];}
 /** A worker's Log line (Gemini or ChatGPT): tagged ones wake the chair, not another worker. */
 export const GEMINI_LOG_LINE=/^\s*-\s*\[[^\]]*\]\s*(?:Gemini|ChatGPT)(?:\s*\([^)]*\))?:/;
+export const CHATGPT_LOG=/^\s*-\s*\[[^\]]*\]\s*ChatGPT(?:\s*\([^)]*\))?:/i;
+export const DIRECT_CHATGPT_LOG=/^\s*-\s*\[[^\]]*\]\s*ChatGPT\s*\([^)]*;\s*direct wake\):/i;
+export const HELD_CHAIR_LOG=/^\s*-\s*\[[^\]]*\]\s*bridge:\s*chair \S+ not reachable; wake held$/i;
 const UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const SESSION=new RegExp('\\bsession\\s+(?:local_)?('+UUID+')\\b','i');
 const PAREN_SESSION=new RegExp('\\(\\s*(?:local_)?('+UUID+')\\s*\\)','i');
@@ -247,7 +250,7 @@ export function chairTarget(clients:Client[],identity:string,file:string,task:Pi
 /** A chair to wake: Gemini added Log lines to its TASK. Kept until delivered or a day old. */
 export interface MeetingWake {event:string; file:string; key:string; id:string; status:string; provider:'claude'|'codex'; bossRole?:BossRole; codexTwin?:CodexTwin; chair?:string; session?:string; worktree?:string; fresh:number; lines?:string[]; since:number;
   /** Set when the TASK names no chair: the TASK whose chair was used instead. */
-  inferredFrom?:string;}
+  inferredFrom?:string; chatgptCompletion?:true; resumeAttemptedAt?:number; heldLogged?:true; heldNotified?:true;}
 const WAKE_LINES_MAX=2_000;
 const WAKE_TAG=/@(codex(?:[ \t]+|-)(?:desktop|cli)|claude|codex|gemini|chair)(?![\w-])/gi;
 function taggedForChair(line:string,task:MeetingTask):boolean{
@@ -295,6 +298,20 @@ function readMeetingFile(file:string):{sig:string;text:string}|undefined{
 
 interface FileState {sig:string; tasks:Record<string,string[]>; statuses?:Record<string,string>; undelivered?:Record<string,string[]>;}
 interface State {files:Record<string,FileState>; pending:MeetingWake[]; branchHints?:Record<string,number>;}
+const OPEN_STATUS_RE=/^(open|doing)\b/i;
+function migratePendingWakes(pending:MeetingWake[]):MeetingWake[]{
+  const migrated:MeetingWake[]=[];
+  for(const wake of pending){
+    const lines=wake.lines??[];
+    const chatgpt=lines.filter(line=>CHATGPT_LOG.test(line)&&!DIRECT_CHATGPT_LOG.test(line)&&!HELD_CHAIR_LOG.test(line));
+    const gemini=lines.filter(line=>!CHATGPT_LOG.test(line)&&!DIRECT_CHATGPT_LOG.test(line)&&!HELD_CHAIR_LOG.test(line));
+    if(!chatgpt.length){if(gemini.length||!lines.length)migrated.push({...wake,lines:gemini.length?gemini:wake.lines,fresh:gemini.length||wake.fresh,chatgptCompletion:undefined});continue;}
+    if(!gemini.length){migrated.push({...wake,lines:chatgpt,fresh:chatgpt.length,chatgptCompletion:true});continue;}
+    migrated.push({...wake,event:wake.event+':gemini',lines:gemini,fresh:gemini.length,chatgptCompletion:undefined});
+    migrated.push({...wake,event:wake.event+':chatgpt',lines:chatgpt,fresh:chatgpt.length,chatgptCompletion:true});
+  }
+  return migrated;
+}
 /** Watches the gemini.md files of live chats' projects. The first read of a file is its baseline. A
  * changed file is read once it has been still for `settleMs` (or after `maxWaitMs` of steady writing),
  * so one Gemini run makes one wake. Wakes are saved before delivery and removed once delivered; the
@@ -303,7 +320,7 @@ export class MeetingWatch {
   private state:State={files:{},pending:[],branchHints:{}};
   private changedAt=new Map<string,number>();
   constructor(private statePath:string,private settleMs=30_000,private maxWaitMs=120_000,private now=()=>Date.now()){
-    try{const s=JSON.parse(readFileSync(statePath,'utf8')) as Partial<State>;this.state={files:s.files??{},pending:s.pending??[],branchHints:s.branchHints??{}};}
+    try{const s=JSON.parse(readFileSync(statePath,'utf8')) as Partial<State>;const pending=migratePendingWakes(s.pending??[]);this.state={files:s.files??{},pending,branchHints:s.branchHints??{}};if(JSON.stringify(pending)!==JSON.stringify(s.pending??[]))this.commit(this.state);}
     catch{/* no state yet: every file starts as a baseline */}
   }
   /** The meeting room of each live chat. */
@@ -314,6 +331,15 @@ export class MeetingWatch {
   }
   scan(files:string[], routed:(file:string,line:string)=>boolean=()=>false):void{
     const next:State=structuredClone(this.state);let dirty=false;
+    const queueChatGPT=(file:string,t:MeetingTask,line:string,now:number)=>{
+      if(!t.provider||!OPEN_STATUS_RE.test(t.status))return;
+      const marker=/\[wake ([0-9a-f]{64})\]/i.exec(line)?.[1];
+      const suffix=marker??createHash('sha256').update(JSON.stringify([file,t.key,line])).digest('hex');
+      const event='chatgpt-'+suffix;
+      if(next.pending.some(w=>w.event===event||(w.file===file&&w.key===t.key&&w.lines?.includes(line))))return;
+      next.pending.push({event,file,key:t.key,id:t.id,status:t.status,provider:t.provider,bossRole:t.bossRole,codexTwin:t.codexTwin,
+        chair:t.chair,session:t.session,worktree:t.worktree,fresh:1,lines:[line],since:now,chatgptCompletion:true});
+    };
     for(const file of files){
       let sig:string,mtimeMs:number;
       try{const st=lstatSync(file);if(!st.isFile())continue;sig=signature(st);mtimeMs=st.mtimeMs;}catch{continue;}
@@ -331,14 +357,28 @@ export class MeetingWatch {
         const prevStatuses=before.statuses??{},prevUndelivered=before.undelivered??{};
         for(const t of tasks){
           const fresh=freshLines(Object.hasOwn(before.tasks,t.key)?before.tasks[t.key]:[],t.gemini);
-          const carried=[...(Object.hasOwn(prevUndelivered,t.key)?prevUndelivered[t.key]:[]),...fresh.map(i=>t.geminiText[i]).filter(line=>!routed(file,line))];
+          const freshText=fresh.map(i=>t.geminiText[i]).filter((line):line is string=>typeof line==='string');
+          for(const line of freshText){
+            if(CHATGPT_LOG.test(line)&&!DIRECT_CHATGPT_LOG.test(line)&&!HELD_CHAIR_LOG.test(line))queueChatGPT(file,t,line,now);
+          }
+          const carriedPrevious=(Object.hasOwn(prevUndelivered,t.key)?prevUndelivered[t.key]:[])
+            .filter(line=>!CHATGPT_LOG.test(line)&&!DIRECT_CHATGPT_LOG.test(line)&&!HELD_CHAIR_LOG.test(line));
+          const freshGemini=freshText.filter(line=>!CHATGPT_LOG.test(line)&&!DIRECT_CHATGPT_LOG.test(line)&&!HELD_CHAIR_LOG.test(line));
+          const carried=[...carriedPrevious,...freshGemini.filter(line=>!routed(file,line))];
           if(!carried.length)continue;
           const prevStatus=Object.hasOwn(prevStatuses,t.key)?prevStatuses[t.key]:'';
           const statusTerminal=TERMINAL_STATUS.test(t.status)&&!TERMINAL_STATUS.test(prevStatus);
           const tagged=carried.some(line=>taggedForChair(line,t));
           if(!t.provider||(!tagged&&!statusTerminal)){nextUndelivered[t.key]=carried;continue;}
           // Do not infer a chair for Gemini-only or ambiguous From declarations.
-          if(t.provider)next.pending.push({event:randomUUID(),file,key:t.key,id:t.id,status:t.status,provider:t.provider,bossRole:t.bossRole,codexTwin:t.codexTwin,chair:t.chair,session:t.session,worktree:t.worktree,fresh:carried.length,lines:carried,since:now});
+          next.pending.push({event:randomUUID(),file,key:t.key,id:t.id,status:t.status,provider:t.provider,bossRole:t.bossRole,codexTwin:t.codexTwin,
+            chair:t.chair,session:t.session,worktree:t.worktree,fresh:carried.length,lines:carried,since:now});
+        }
+      }else{
+        // The first scan remains a baseline except for newly marked callerless completions.
+        for(const t of tasks)for(const line of t.geminiText){
+          if(CHATGPT_LOG.test(line)&&!DIRECT_CHATGPT_LOG.test(line)&&!HELD_CHAIR_LOG.test(line)&&/\[wake [0-9a-f]{64}\]/i.test(line))
+            queueChatGPT(file,t,line,now);
         }
       }
       next.files[file]={sig,tasks:Object.fromEntries(tasks.map(t=>[t.key,t.gemini])),statuses:Object.fromEntries(tasks.map(t=>[t.key,t.status])),undelivered:nextUndelivered};
@@ -351,6 +391,18 @@ export class MeetingWatch {
   current(w:MeetingWake):boolean{
     const read=readMeetingFile(w.file);if(!read)return false;
     return !w.inferredFrom&&parseMeetingFile(read.text).some(t=>t.key===w.key&&t.provider===w.provider&&t.codexTwin===w.codexTwin&&t.session===w.session&&t.chair===w.chair&&t.worktree===w.worktree);
+  }
+  /** Atomically patches one persisted wake; a guard makes one-shot actions cross-process idempotent. */
+  patchPending(event:string,patch:Partial<Pick<MeetingWake,'resumeAttemptedAt'|'heldLogged'|'heldNotified'>>,guardField?:'resumeAttemptedAt'|'heldLogged'|'heldNotified'):boolean{
+    let current:State;
+    try{current=JSON.parse(readFileSync(this.statePath,'utf8')) as State;}catch{return false;}
+    if(!current||!Array.isArray(current.pending)||!current.files)return false;
+    const index=current.pending.findIndex(w=>w.event===event);
+    if(index<0)return false;
+    if(guardField&&current.pending[index]?.[guardField]){this.state=current;return false;}
+    const pending=[...current.pending];pending[index]={...pending[index]!,...patch};
+    this.commit({...current,pending});
+    return true;
   }
   /** Removes a wake once delivered (or given up on). */
   done(w:MeetingWake):void{this.commit({...this.state,pending:this.state.pending.filter(p=>p.event!==w.event)});}

@@ -84,6 +84,22 @@ describe('meeting-file', () => {
     expect(muts).toBe(2);
   });
 
+  it('appendLog once deduplicates an exact author and body prefix without changing the current digest', () => {
+    dir = mkdtempSync(join(tmpdir(), 'meeting-file-once-'));
+    const file = join(dir, 'gemini.md');
+    writeFileSync(file, ['# gemini.md', '', '## TASK t-once · status: open', '### Log', '- [11-26 12:00] Claude: start', ''].join('\n'));
+    const once = {author: 'ChatGPT (peer; direct wake)', prefix: '[wake abc123]'};
+    const first = appendLog(file, 't-once', once.author, '[wake abc123] original completion', undefined,
+      {now: () => new Date(2026, 10, 26, 22, 15).getTime(), once});
+    const replay = appendLog(file, 't-once', once.author, '[wake abc123] replay with different text', undefined,
+      {now: () => new Date(2026, 10, 26, 22, 16).getTime(), once});
+    const after = readFileSync(file, 'utf8');
+    expect(replay).toBe(first);
+    expect(after.match(/ChatGPT \(peer; direct wake\):/g)).toHaveLength(1);
+    expect(after).toContain('[wake abc123] original completion');
+    expect(after).not.toContain('replay with different text');
+  });
+
   it('archiveDone moves old done tasks to gemini-archive/<yyyy-mm>.md, skips duplicates and fresh/open tasks', () => {
     dir = mkdtempSync(join(tmpdir(), 'meeting-file-archive-'));
     const file = join(dir, 'gemini.md');

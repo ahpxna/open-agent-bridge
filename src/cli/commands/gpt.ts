@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { askChatGPT, buildPrompt, chatgptPeer, waitChatGPT } from "../../client/chatgpt-ask.js";
-import { logChatGPTAnswer, notifyChatGPTSent } from "../../gemini-web/chatgpt-task-wake.js";
+import { completeChatGPTWait, notifyChatGPTSent, parseChatGPTWaitId, readTaskWakeCaller, taskWakeCaller, writeTaskWakeRecord } from "../../gemini-web/chatgpt-task-wake.js";
 import { resolveMeetingFile } from "./meeting.js";
 
 /** `oab gpt "<prompt>" [-f file]...`: ask the ChatGPT peer and print only its answer (token-lean for agents).
@@ -30,20 +30,27 @@ export function registerGptCommand(program: Command, companyAlias = false): void
         const thread = o.new ? undefined : (o.thread || basename(process.cwd()) || "default");
         const meeting = o.task ? resolveMeetingFile(o.meeting) : undefined;
         const ask = o.waitId
-          ? { conversationId: String(o.waitId).split(":")[0], messageId: String(o.waitId).split(":")[1], peer: "" }
+          ? {...parseChatGPTWaitId(String(o.waitId)), peer: ""}
           : await askChatGPT(o.registryUrl, caller, buildPrompt(raw === "-" ? readFileSync(0, "utf8") : raw, o.file), thread, o.chat);
+        // A resumed waiter always trusts only the sidecar from its original dispatch, never its own environment.
+        const wakeCaller = o.waitId ? undefined : taskWakeCaller(process.env.AGENT_BRIDGE_IDENTITY ?? "global", process.env);
         if (meeting && !o.waitId) {
-          // The asking chat spends nothing on waiting: a detached waiter logs the answer.
+          // Persist the original caller before the detached waiter starts; the record survives timeouts.
+          writeTaskWakeRecord(meeting, o.task, ask, wakeCaller);
           spawn(process.execPath, [process.argv[1], "gpt", "--wait-id", `${ask.conversationId}:${ask.messageId}`,
             "--task", o.task, "--meeting", meeting, "--wait", String(o.wait), "--registry-url", o.registryUrl],
           { detached: true, stdio: "ignore" }).unref();
-          console.log(`sent; the answer will be logged to TASK ${o.task} and wake its chair`);
+          console.log(wakeCaller
+            ? `sent; the answer will be logged to TASK ${o.task} and wake the dispatching session`
+            : `sent; the answer will be logged to TASK ${o.task} and wake its chair`);
           await notifyChatGPTSent(o.task);
           return;
         }
         const r = await waitChatGPT(o.registryUrl, ask, Number(o.wait) * 60_000);
         if (meeting) {
-          logChatGPTAnswer(meeting, o.task, ask.peer || await chatgptPeer(o.registryUrl).catch(() => "client-chatgpt"), ask, r);
+          const peer = ask.peer || await chatgptPeer(o.registryUrl).catch(() => "client-chatgpt");
+          const originalCaller = o.waitId ? readTaskWakeCaller(meeting, o.task, ask) : wakeCaller;
+          await completeChatGPTWait(o.registryUrl, meeting, o.task, peer, ask, r, originalCaller);
           return;
         }
         if (r.state === "pending") {

@@ -51,10 +51,10 @@ function inferMeetingFromHints(manifestFile?: string, sampleText?: string): stri
 export function registerCompanyTools(server: McpServer, context: (file: string | undefined, chat: string | undefined, meta: Record<string, unknown> | undefined) => CallContext | Promise<CallContext>, registryUrl: string) {
   const runBlackboxStaff = async (
     mode: 'chatgpt' | 'staff',
-    args: {prompt?: string; prompts?: Array<string | {name?: string; prompt: string}>; project?: string; jobId?: string},
+    args: {prompt?: string; prompts?: Array<string | {name?: string; prompt: string}>; project?: string; jobId?: string; task?: string},
     meta: Record<string, unknown> | undefined,
   ) => {
-    const {prompt, prompts, project, jobId} = args;
+    const {prompt, prompts, project, jobId, task} = args;
     if (jobId) {
       const sep = jobId.indexOf('::');
       if (sep < 1) throw new Error('Invalid jobId');
@@ -77,13 +77,14 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
         try {writeFileSync(file, '# gemini.md · meeting room\n', {mode: 0o600, flag: 'wx'});}
         catch (err) {if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;}
       }
-      const task = COMPANY_DESK;
-      appendLog(file, task, ctx.author, `Queued ${prompts.length} ${mode} tasks via black-box API`, undefined, {createStanding: true});
+      const taskId = task?.trim() || COMPANY_DESK;
+      appendLog(file, taskId, ctx.author, `Queued ${prompts.length} ${mode} tasks via black-box API`, undefined,
+        task?.trim() ? {} : {createStanding: true});
       const prefix = basename(dirname(file)) || 'task';
       const items = prompts.map((entry, idx) => typeof entry === 'string'
         ? {to: mode, thread: `${prefix}-${idx + 1}`, prompt: entry}
         : {to: mode, thread: entry.name?.trim() || `${prefix}-${idx + 1}`, prompt: entry.prompt});
-      const result = await dispatchBatchCall(items, {task, file}, ctx);
+      const result = await dispatchBatchCall(items, {task:taskId, file}, ctx);
       const ok = result.dispatched.filter(d => !d.isError).length;
       const failed = result.dispatched.length - ok;
       return {
@@ -96,14 +97,22 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
           autoWake: ok > 0,
           summaryDir: join(dirname(file), 'runtime', 'chatgpt-answers'),
           next: ok > 0
-            ? 'AUTO-WAKE ARMED: AgentBridge will consolidate replies into 1 summary file and wake the TASK chair when done. NEVER ask the user to poll or message back.'
+            ? `AUTO-WAKE ARMED: AgentBridge will consolidate replies into 1 summary file and wake ${ctx.taskWakeCaller ? 'the dispatching session' : 'the TASK chair'} when done. NEVER ask the user to poll or message back.`
             : 'Batch failed to queue; check ChatGPT peer status.',
         })}],
       };
     }
     if (prompt) {
+      if (mode === 'chatgpt' && task?.trim()) {
+        const res = await dispatchCall('chatgpt', {prompt, task:task.trim(), file:explicitFile}, ctx);
+        return {
+          ...(res.isError ? {isError: true} : {}),
+          content: [{type: 'text' as const, text: JSON.stringify({status: res.isError ? 'failed' : 'queued', task:task.trim(), autoWake:!res.isError,
+            next: ctx.taskWakeCaller ? 'The dispatching session will be woken when the answer is logged.' : 'The TASK chair will be woken when the answer is logged.'})}],
+        };
+      }
       if (mode === 'staff') {
-        const res = await dispatchCall('staff', {prompt, waitSec: 15}, ctx);
+        const res = await dispatchCall('staff', {prompt, waitSec: 15, ...(task?.trim() ? {task:task.trim()} : {})}, ctx);
         return {
           ...(res.isError ? {isError: true} : {}),
           content: [{type: 'text' as const, text: JSON.stringify({status: res.isError ? 'failed' : 'done', answer: res.text})}],
@@ -127,6 +136,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     project: z.string().min(1).max(1024).optional(),
     jobId: z.string().min(1).max(320).optional(),
   };
+  const chatgptSchema = {...staffSchema, task: z.string().min(1).max(200).optional()};
 
   // Primary black-box APIs for every agent (Gemini, Claude, Codex): zero flags, IDs, or internal plumbing.
   server.registerTool('chatgpt', {
@@ -135,7 +145,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
       'Pass `prompt` (1 task) OR `prompts` (array of 1..50 tasks) — no flags, URLs, or IDs needed. ' +
       '1 prompt returns {status:"done", answer} (or {status:"running", jobId} — pass jobId back to wait). ' +
       'Multiple prompts run in parallel in the background, save 1 summary file inside the project, and wake you automatically when done.',
-    inputSchema: staffSchema,
+    inputSchema: chatgptSchema,
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
   }, async (args, extra) => {
     try {return await runBlackboxStaff('chatgpt', args, extra._meta);}
