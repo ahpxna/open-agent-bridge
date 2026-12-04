@@ -23,6 +23,7 @@ export default defineConfig(({ command }) => ({
       "/agents": "http://localhost:4999",
       "/health": "http://localhost:4999",
       "/events": "http://localhost:4999",
+      "/api": "http://localhost:4999",
       "/ws": {
         target: "ws://localhost:4999",
         ws: true,
