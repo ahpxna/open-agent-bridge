@@ -109,7 +109,7 @@ type ResumeRow={id:string;thread:string;home:string;body:string;state:string;pid
 const activeQueueStates="('pending','launching','running')";
 const bootTime=()=>{try{return Date.now()-uptime()*1000;}catch{return null;}};
 const alive=(pid:number|undefined|null)=>{try{if(pid){process.kill(pid,0);return true;}}catch(e){return (e as NodeJS.ErrnoException).code==='EPERM';}return false;};
-type HomeLease={home:string;token:string;pid:number;child_pid:number|null};
+type HomeLease={token:string;home:string;thread:string|null;pid:number;child_pid:number|null};
 export interface CodexResumeScope {home:string;identity:string;cwd:string;}
 function queueScopeMatches(row:ResumeRow,scope:CodexResumeScope):boolean{
   try{
@@ -134,16 +134,25 @@ function verifiedRollout(thread:string,cwd:string,home:string):boolean{
     return meta?.id===thread&&typeof meta.cwd==='string'&&canonicalCodexHome(meta.cwd)===cwd;
   }catch{return false;}
 }
-function activeHomeLease(db:DatabaseSync,home:string):boolean{
-  const lease=db.prepare('SELECT * FROM codex_home_runs WHERE home=?').get(home) as HomeLease|undefined;
-  if(!lease)return false;
-  if(alive(lease.pid)||alive(lease.child_pid))return true;
-  db.prepare('DELETE FROM codex_home_runs WHERE home=? AND token=?').run(home,lease.token);
-  return false;
+/** Live foreground runs on one home; leases of dead processes are dropped. */
+function liveHomeRuns(db:DatabaseSync,home:string):HomeLease[]{
+  const leases=db.prepare('SELECT * FROM codex_run_slots WHERE home=?').all(home) as unknown as HomeLease[];
+  return leases.filter(lease=>{
+    if(alive(lease.pid)||alive(lease.child_pid))return true;
+    db.prepare('DELETE FROM codex_run_slots WHERE token=?').run(lease.token);
+    return false;
+  });
 }
-function activeHomeQueue(db:DatabaseSync,home:string):boolean{
-  const rows=db.prepare("SELECT home FROM codex_resumes WHERE state IN ('launching','running')").all() as {home:string}[];
-  return rows.some(row=>canonicalCodexHome(row.home)===home);
+function activeHomeLease(db:DatabaseSync,home:string):boolean{return liveHomeRuns(db,home).length>0;}
+function activeQueueRuns(db:DatabaseSync,home:string):{thread:string}[]{
+  const rows=db.prepare("SELECT home,thread FROM codex_resumes WHERE state IN ('launching','running')").all() as {home:string;thread:string}[];
+  return rows.filter(row=>canonicalCodexHome(row.home)===home);
+}
+function activeHomeQueue(db:DatabaseSync,home:string):boolean{return activeQueueRuns(db,home).length>0;}
+/** Parallel fresh runs per Codex home; only the same thread is exclusive. */
+export function codexMaxParallel(env:NodeJS.ProcessEnv=process.env):number{
+  const n=Number.parseInt(env.OAB_CODEX_MAX_PARALLEL??'',10);
+  return Number.isInteger(n)&&n>0?n:3;
 }
 function queueLog(path:string|null):string{
   if(!path)return '';
@@ -224,7 +233,7 @@ function openResumeDb(statePath:string):DatabaseSync {
   const db=new DatabaseSync(path);chmodSync(path,0o600);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS codex_resumes(id TEXT PRIMARY KEY,thread TEXT NOT NULL,home TEXT NOT NULL,due INTEGER NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL,pid INTEGER,log TEXT,lane_key TEXT);
-    CREATE TABLE IF NOT EXISTS codex_home_runs(home TEXT PRIMARY KEY,token TEXT NOT NULL,pid INTEGER NOT NULL,child_pid INTEGER);
+    CREATE TABLE IF NOT EXISTS codex_run_slots(token TEXT PRIMARY KEY,home TEXT NOT NULL,thread TEXT,pid INTEGER NOT NULL,child_pid INTEGER);
     CREATE TABLE IF NOT EXISTS codex_lanes(lane_key TEXT PRIMARY KEY,lane_name TEXT NOT NULL,identity TEXT NOT NULL,repo_root TEXT NOT NULL,cwd TEXT NOT NULL,home TEXT NOT NULL,thread_id TEXT,state TEXT NOT NULL,active_pid INTEGER,last_task_id TEXT,turn_count INTEGER NOT NULL DEFAULT 0,reason TEXT,progress_file TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);`);
   db.exec('BEGIN IMMEDIATE');
   try{
@@ -321,23 +330,25 @@ export class CodexResumeQueue {
   private db:DatabaseSync;
   constructor(private statePath:string){this.db=openResumeDb(statePath);}
   close(){this.db.close();}
-  /** Foreground run and queue launch must reserve the same canonical home atomically.
-   * Pending recovery is not a writer and never blocks this reservation. */
-  acquireHomeRun(home:string):string|null{
+  /** Reserve a foreground run slot atomically. Up to `max` runs share one home; a thread
+   * already resumed by a live run or queue launch stays exclusive. Pending recovery never blocks. */
+  acquireHomeRun(home:string,thread:string|null=null,max=codexMaxParallel()):{token:string}|{refused:'thread'|'full';active:number}{
     home=canonicalCodexHome(home);
     this.db.exec('BEGIN IMMEDIATE');
     try{
-      if(activeHomeLease(this.db,home)||activeHomeQueue(this.db,home)){this.db.exec('COMMIT');return null;}
+      const runs=liveHomeRuns(this.db,home),queued=activeQueueRuns(this.db,home),active=runs.length+queued.length;
+      const refused=thread&&(runs.some(r=>r.thread===thread)||queued.some(r=>r.thread===thread))?'thread':active>=max?'full':null;
+      if(refused){this.db.exec('COMMIT');return {refused,active};}
       const token=randomUUID();
-      this.db.prepare('INSERT INTO codex_home_runs(home,token,pid,child_pid) VALUES(?,?,?,NULL)').run(home,token,process.pid);
-      this.db.exec('COMMIT');return token;
+      this.db.prepare('INSERT INTO codex_run_slots(token,home,thread,pid,child_pid) VALUES(?,?,?,?,NULL)').run(token,home,thread,process.pid);
+      this.db.exec('COMMIT');return {token};
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
-  setHomeRunChild(home:string,token:string,pid:number):void{
-    this.db.prepare('UPDATE codex_home_runs SET child_pid=? WHERE home=? AND token=?').run(pid,canonicalCodexHome(home),token);
+  setHomeRunChild(token:string,pid:number):void{
+    this.db.prepare('UPDATE codex_run_slots SET child_pid=? WHERE token=?').run(pid,token);
   }
-  releaseHomeRun(home:string,token:string):void{
-    this.db.prepare('DELETE FROM codex_home_runs WHERE home=? AND token=?').run(canonicalCodexHome(home),token);
+  releaseHomeRun(token:string):void{
+    this.db.prepare('DELETE FROM codex_run_slots WHERE token=?').run(token);
   }
   list():ResumeRow[]{return this.db.prepare('SELECT * FROM codex_resumes ORDER BY created,rowid').all() as unknown as ResumeRow[];}
   cancel(id:string):boolean{
@@ -489,9 +500,17 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
   if(!home){process.stderr.write('oab codex run: unresolved Codex twin\n');return CODEX_PREFLIGHT_EXIT;}
   const statePath=o.statePath??process.env.OAB_GEMINI_STATE??join(homedir(),'AgentBridge/runtime/gemini-web.sqlite');
   const runLock=new CodexResumeQueue(statePath);
-  let token:string|null;
-  try{token=runLock.acquireHomeRun(home);}catch(e){runLock.close();throw e;}
-  if(!token){runLock.close();process.stderr.write(`oab codex run: ${who} already has an active writer\n`);return CODEX_PREFLIGHT_EXIT;}
+  const lockArgs=args[0]==='--'?args.slice(1):args,lockThread=execShape(lockArgs[0]==='exec'?lockArgs:['exec',...lockArgs]).thread;
+  let slot:ReturnType<CodexResumeQueue['acquireHomeRun']>;
+  try{slot=runLock.acquireHomeRun(home,lockThread);}catch(e){runLock.close();throw e;}
+  if(!('token' in slot)){
+    runLock.close();
+    process.stderr.write(slot.refused==='thread'
+      ?`oab codex run: ${who} thread ${lockThread} already has an active writer\n`
+      :`oab codex run: ${who} already has ${slot.active} active writers (max ${codexMaxParallel()}; set OAB_CODEX_MAX_PARALLEL)\n`);
+    return CODEX_PREFLIGHT_EXIT;
+  }
+  const token=slot.token;
   try{
     if(twin==='cli'){
       // Codex's atomic writes can replace a shared file with a copy of its own: link it back.
@@ -587,7 +606,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
       }finally{ls.close();}
     }
     let result:{code:number;tail:string;thread?:string|null};
-    try{result=await (o.exec??((b,a,c,e)=>passThrough(b,a,c,e,pid=>runLock.setHomeRunChild(home,token,pid))))(binary,execArgs,cwd,env);}
+    try{result=await (o.exec??((b,a,c,e)=>passThrough(b,a,c,e,pid=>runLock.setHomeRunChild(token,pid))))(binary,execArgs,cwd,env);}
     catch(e){
       if(laneKey){const ls=new CodexLaneStore(statePath);try{ls.release(laneKey);}finally{ls.close();}}
       throw e;
@@ -622,7 +641,7 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
     try{recordCodexStop(statePath,reporter,twin,limit,`Headless ${who} run failed: ${limit}${handoffPath?`; takeover note ${handoffPath}`:''}`,now);}
     catch(e){process.stderr.write(`oab codex run: could not record the Codex outage: ${e instanceof Error?e.message:String(e)}\n`);}
     return code;
-  }finally{try{runLock.releaseHomeRun(home,token);}finally{runLock.close();}}
+  }finally{try{runLock.releaseHomeRun(token);}finally{runLock.close();}}
 }
 /** Quota records are per account (twin), so the reporter of a headless Codex run only supplies the identity. */
 export function codexRunReporter(cwd:string,identity:string,now:number,name='oab codex run'):AgentRegistration{
