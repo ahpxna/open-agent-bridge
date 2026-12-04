@@ -114,7 +114,8 @@ describe('direct ChatGPT TASK wake', () => {
     const ids={conversationId:'gpt-direct-wake',messageId:'33333333-3333-4333-8333-333333333333'};
     const recordPath=writeTaskWakeRecord(file,task,ids,caller);
     expect(statSync(recordPath).mode&0o777).toBe(0o600);
-    expect(readTaskWakeCaller(file,task,ids)).toEqual(caller);
+    const originalCaller=readTaskWakeCaller(file,task,ids);
+    expect(originalCaller).toEqual(caller);
     expect(parseChatGPTWaitId(`${ids.conversationId}:${ids.messageId}`)).toEqual(ids);
     expect(()=>parseChatGPTWaitId('bad:request:id')).toThrow(/Invalid --wait-id/);
 
@@ -135,7 +136,7 @@ describe('direct ChatGPT TASK wake', () => {
     });
     vi.stubGlobal('fetch',fetchMock);
     const result={state:'answered' as const,reply:'@chair @Gemini answer OK'};
-    await completeChatGPTWait('http://registry',file,task,'peer',ids,result,caller);
+    await completeChatGPTWait('http://registry',file,task,'peer',ids,result,originalCaller);
     await completeChatGPTWait('http://registry',file,task,'peer',ids,result,caller);
 
     const text=readFileSync(file,'utf8');

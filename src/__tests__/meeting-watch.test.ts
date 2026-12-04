@@ -189,7 +189,9 @@ describe('gemini.md meeting watch', () => {
     const pending=watch.pending();
     expect(pending.filter(w=>w.chatgptCompletion)).toHaveLength(2);
     expect(pending.find(w=>w.lines?.[0]===freshChatGPT)).toMatchObject({chatgptCompletion:true,session:fakeCodex});
-    expect(pending.find(w=>w.lines?.[0]===freshGemini)).toMatchObject({chatgptCompletion:undefined,session:fakeCodex});
+    const geminiWake=pending.find(w=>w.lines?.[0]===freshGemini);
+    expect(geminiWake?.chatgptCompletion).toBeUndefined();
+    expect(geminiWake?.session).toBe(fakeCodex);
 
     const mixedState=join(dir,'mixed-state.json');
     const since=123456789;
@@ -205,7 +207,10 @@ describe('gemini.md meeting watch', () => {
     const migrated=new MeetingWatch(mixedState,0,0,()=>now);
     const split=migrated.pending();
     expect(split).toHaveLength(2);
-    expect(split.find(w=>w.event==='legacy-event:gemini')).toMatchObject({lines:[freshGemini],since,chatgptCompletion:undefined});
+    const geminiSplit=split.find(w=>w.event==='legacy-event:gemini');
+    expect(geminiSplit?.lines).toEqual([freshGemini]);
+    expect(geminiSplit?.since).toBe(since);
+    expect(geminiSplit?.chatgptCompletion).toBeUndefined();
     const chatgptWake=split.find(w=>w.event==='legacy-event:chatgpt')!;
     expect(chatgptWake).toMatchObject({lines:[freshChatGPT],since,chatgptCompletion:true});
     expect(migrated.patchPending(chatgptWake.event,{heldNotified:true},'heldNotified')).toBe(true);
