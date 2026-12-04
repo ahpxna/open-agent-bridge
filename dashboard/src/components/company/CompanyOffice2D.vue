@@ -158,6 +158,7 @@ export interface LiveOfficeAgent {
   roleLabel: string;
   projectName: string;
   projectPath: string;
+  officeProjectPath?: string;
   chatId: string;
   bossRole?: BossRole | "codex-desktop";
   codexTwin?: CodexTwin;
@@ -498,7 +499,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   };
   const bestPerProjectProvider = new Map<string, LiveOfficeAgent>();
   for (const a of allBosses) {
-    const key = `${a.projectPath}::${a.provider}`;
+    const key = JSON.stringify([a.officeProjectPath ?? a.projectPath, a.provider]);
     const cur = bestPerProjectProvider.get(key);
     if (!cur || contextScore(a) > contextScore(cur)) {
       bestPerProjectProvider.set(key, a);
