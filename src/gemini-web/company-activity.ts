@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
-import {existsSync, readdirSync, readFileSync, realpathSync, statSync} from 'node:fs';
+import {existsSync, readFileSync, realpathSync, statSync} from 'node:fs';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
-import type {AgentRegistration} from '../types/messages.js';
+import type {AgentRegistration, ChannelConversationSnapshot} from '../types/messages.js';
 import type {BossRole, CompanyDebugEvent, CompanyState} from './company-router.js';
 import {bossDisplayName, bossRoleToCodexTwin, normalizeBossRole} from './boss-roles.js';
 import {readCompany} from './company-roster.js';
@@ -29,6 +29,8 @@ export interface LiveOfficeAgent {
   resting: boolean;
   busy: boolean;
   currentTask: string;
+  status?: 'queued' | 'working' | 'done' | 'failed';
+  lastUpdate?: number;
 }
 
 export interface LiveOfficeEvent {
@@ -40,7 +42,7 @@ export interface LiveOfficeEvent {
   projectPath?: string;
   kind: 'handoff' | 'talk';
   text: string;
-  source: 'gemini.md' | 'router' | 'batch';
+  source: 'gemini.md' | 'router' | 'batch' | 'registry';
 }
 
 const LOG_LINE_RE = /^-\s+\[(\d{2}-\d{2}\s+\d{2}:\d{2})\]\s+([^:]+):\s*(.+)$/;
@@ -49,6 +51,26 @@ const UNKNOWN = 'unknown';
 function canonicalProject(path: unknown): string | undefined {
   if (typeof path !== 'string' || !path.trim() || !isAbsolute(path)) return undefined;
   try { return realpathSync(path); } catch { return resolve(path); }
+}
+
+// Worktree grouping is presentation-only: exact routing paths and IDs stay intact.
+function mainCheckout(path: string): string {
+  let cursor = path;
+  while (true) {
+    const dotGit = join(cursor, '.git');
+    try {
+      if (statSync(dotGit).isDirectory()) return cursor;
+      const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1]?.trim();
+      if (pointer) {
+        const gitDir = resolve(cursor, pointer);
+        const common = resolve(gitDir, readFileSync(join(gitDir, 'commondir'), 'utf8').trim());
+        if (basename(common) === '.git') return canonicalProject(dirname(common)) ?? path;
+      }
+    } catch { /* No usable Git metadata at this level. */ }
+    const parent = dirname(cursor);
+    if (parent === cursor) return path;
+    cursor = parent;
+  }
 }
 
 function projectTag(path: string): string {
@@ -92,17 +114,41 @@ export function collectLiveOfficeState(opts: {
   clients: AgentRegistration[];
   debugEvents: CompanyDebugEvent[];
   limit?: number;
+  now?: number;
+  chatgptConversations?: ChannelConversationSnapshot[];
   /** Explicit scope for otherwise unscoped meeting/config records, if known by caller. */
   identity?: string;
 }): {liveAgents: LiveOfficeAgent[]; liveActivity: LiveOfficeEvent[]; activeProjects: string[]} {
   const agents = new Map<string, LiveOfficeAgent>();
   const aliases = new Map<string, Set<string>>();
   const projects = new Set<string>();
+  const now = opts.now ?? Date.now();
+  const offlineCutoff = now - 24 * 3600_000;
+  const terminalCutoff = now - 10 * 60_000;
+  const originPaths = new Map<string, string>();
+  for (const c of opts.clients) {
+    const path = canonicalProject(c.projectPath), origin = canonicalProject(c.originPath);
+    if (path && origin && path !== origin) originPaths.set(path, origin);
+  }
+  const knownProjects = [...new Set([
+    ...Object.keys(opts.state.projectChairs),
+    ...Object.keys(readCompany(opts.runtimeDir).projects),
+    ...originPaths.values(),
+  ].map(canonicalProject).filter((p): p is string => !!p))].sort((a, b) => b.length - a.length);
+  const departments = new Map<string, string>();
+  const department = (path: string): string => {
+    const cached = departments.get(path);
+    if (cached) return cached;
+    const root = mainCheckout(originPaths.get(path) ?? path);
+    const grouped = knownProjects.find(p => root === p || root.startsWith(p + '/')) ?? root;
+    departments.set(path, grouped);
+    return grouped;
+  };
   const resting = new Set(opts.state.resting);
   const explicitIdentity = nonempty(opts.identity) ? opts.identity : undefined;
 
   const track = (agent: LiveOfficeAgent, verifiedIds?: string[]) => {
-    projects.add(agent.projectPath);
+    projects.add(department(agent.projectPath));
     const previous = agents.get(agent.id);
     // IDs only coincide for the same complete tuple (or same source placeholder).
     agents.set(agent.id, previous ? {
@@ -133,6 +179,9 @@ export function collectLiveOfficeState(opts: {
     const identity = c.identity ?? 'global';
     if (!nonempty(identity)) continue;
     const online = !('offline' in c && c.offline === true);
+    if (!online && ('lastHeartbeat' in c && typeof c.lastHeartbeat === 'number' ? c.lastHeartbeat : c.registeredAt) < offlineCutoff) continue;
+    // The background peer is infrastructure, not a separate employee.
+    if (c.agentId.startsWith('client-chatgpt-')) continue;
     const result = classifyRegistrationBossRole(c);
     if (result.ok) {
       const {role, provider, sessionId, twin, home} = result;
@@ -157,15 +206,6 @@ export function collectLiveOfficeState(opts: {
         chatId: c.sessionContext.sessionId || c.agentId,
         online: false, resting: false, busy: false, currentTask: result.detail,
       });
-    } else if (c.agentId.startsWith('client-chatgpt-')) {
-      track({
-        id: officeId('verified', identity, project, 'chatgpt', undefined, c.agentId),
-        name: 'ChatGPT Peer', kind: 'staff', provider: 'chatgpt', identity,
-        agentId: c.agentId, roleLabel: 'ChatGPT Staff',
-        projectName: projectTag(project), projectPath: project, chatId: c.agentId,
-        online, resting: false, busy: false,
-        currentTask: online ? 'Sẵn sàng nhận việc song song (@github)' : 'Offline',
-      }, [c.agentId]);
     }
   }
 
@@ -179,6 +219,7 @@ export function collectLiveOfficeState(opts: {
           identity?: string; lastTask?: string; running?: boolean; codexTwin?: CodexTwin}>;
       };
       for (const lane of ws.lanes ?? []) {
+        if (!lane.running && statSync(workerStatusPath).mtimeMs < offlineCutoff) continue;
         const project = canonicalProject(lane.cwd);
         if (!project || !nonempty(lane.threadId)) continue;
         const identity = nonempty(lane.identity) ? lane.identity : explicitIdentity;
@@ -327,6 +368,8 @@ export function collectLiveOfficeState(opts: {
   }
 
   for (const s of opts.state.staff) {
+    // ChatGPT staff are projected exclusively from actual asks below; pool configuration is not liveness.
+    if (s.provider === 'chatgpt' || s.lastUsedAt < offlineCutoff) continue;
     const project = canonicalProject(s.project);
     if (!project || !nonempty(s.staffId)) continue;
     const staffIdentity = explicitIdentity ?? 'global';
@@ -335,7 +378,7 @@ export function collectLiveOfficeState(opts: {
       id: officeId('configured-staff', staffIdentity, project, s.provider, undefined, s.staffId),
       name: s.staffId, kind: 'staff', provider: s.provider, identity: staffIdentity,
       sessionId: staffSession,
-      roleLabel: s.provider === 'chatgpt' ? 'ChatGPT Staff' : 'Gemini Staff',
+      roleLabel: 'Gemini Staff',
       projectName: projectTag(project), projectPath: project,
       chatId: s.chatUrl || s.thread || s.staffId, online: false, resting: false, busy: false,
       currentTask: s.lastTask || 'Configured staff (offline)',
@@ -386,47 +429,67 @@ export function collectLiveOfficeState(opts: {
   const events: LiveOfficeEvent[] = [];
   const seenEv = new Set<string>();
   const addEvent = (project: string, ev: Omit<LiveOfficeEvent, 'id' | 'projectName' | 'projectPath'>) => {
-    projects.add(project);
     const id = digest([ev.ts, project, ev.from, ev.to, ev.text, ev.source]);
     if (seenEv.has(id)) return;
     seenEv.add(id);
     events.push({id, projectName: projectTag(project), projectPath: project, ...ev});
   };
 
-  // 4. Batch manifests are historical/work evidence, not a registry connection.
-  const answersDir = join(opts.runtimeDir, 'chatgpt-answers');
-  if (existsSync(answersDir)) {
-    try {
-      const manifests = readdirSync(answersDir).filter(f => f.includes('-batch-') && f.endsWith('.json'))
-        .flatMap(f => {try {return [{f, mtime: statSync(join(answersDir, f)).mtimeMs}];} catch {return [];}})
-        .sort((a, b) => b.mtime - a.mtime).slice(0, 2);
-      const cutoff = Date.now() - 2 * 3600_000;
-      for (const {f, mtime} of manifests) {
-        if (mtime < cutoff) continue;
-        const data = JSON.parse(readFileSync(join(answersDir, f), 'utf8')) as {
-          task?: string; meetingFile?: string; identity?: string;
-          items?: Array<{thread: string; conversationId: string; messageId: string}>;
-        };
-        const project = canonicalProject(data.meetingFile ? dirname(data.meetingFile) : undefined);
-        if (!project) continue;
-        const identity = nonempty(data.identity) ? data.identity : explicitIdentity;
-        const stillRunning = !existsSync(join(answersDir, f.replace(/\.json$/, '-summary.md')));
-        const ts = new Date(mtime).toTimeString().slice(0, 5);
-        for (const it of (data.items ?? []).slice(0, 10)) {
-          if (!nonempty(it.conversationId)) continue;
-          const id = officeId('batch-conversation', identity, project, 'chatgpt', undefined, it.conversationId);
-          track({
-            id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
-            sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
-            projectName: projectTag(project), projectPath: project,
-            chatId: it.conversationId, online: false, resting: false, busy: stillRunning,
-            currentTask: (stillRunning ? 'Đang chạy lô ' : 'Đã xong lô ') + (data.task ?? '') + ': ' + it.thread,
-          }, identity !== undefined ? [it.conversationId] : undefined);
-          addEvent(project, {ts, from: UNKNOWN, to: identity !== undefined ? id : UNKNOWN, kind: 'handoff',
-            text: shortText('Phát lô ChatGPT (' + (data.task ?? 'batch') + '): ' + it.thread), source: 'batch'});
-        }
-      }
-    } catch { /* Ignore unreadable batch manifests. */ }
+  // 4. Registry asks are the authoritative thread lifecycle. Aggregate by the
+  // actual conversation and namespace, preferring outstanding work over a
+  // completed ask when several questions share a conversation.
+  type Ask = {message: ChannelConversationSnapshot['messages'][number];
+    status: NonNullable<LiveOfficeAgent['status']>; updated: number};
+  const threads = new Map<string, Ask>();
+  const priority = (a: Ask) => a.status === 'working' ? 2 : a.status === 'queued' ? 1 : 0;
+  for (const snap of opts.chatgptConversations ?? []) {
+    for (const message of snap.messages) {
+      if (!message.expectsResponse || !message.toAgentId?.startsWith('client-chatgpt-') || message.replyTo) continue;
+      const identity = message.identity ?? 'global';
+      const acks = snap.acknowledgements.filter(a => a.messageId === message.messageId
+        && (a.actorId === message.toAgentId || a.actorType === 'registry'))
+        .sort((a, b) => b.timestamp - a.timestamp);
+      const ack = acks[0];
+      const reply = snap.messages.find(m => m.replyTo === message.messageId && m.fromAgentId === message.toAgentId);
+      const status: Ask['status'] = reply || ack?.state === 'answered' ? 'done'
+        : ack?.state === 'failed' || (message.expiresAt !== undefined && message.expiresAt <= now) ? 'failed'
+        : acks.some(a => a.actorId === message.toAgentId && a.state !== 'queued') ? 'working' : 'queued';
+      const updated = Math.max(message.createdAt, ack?.timestamp ?? 0, reply?.createdAt ?? 0,
+        status === 'failed' && message.expiresAt !== undefined && message.expiresAt <= now ? message.expiresAt : 0);
+      const terminal = status === 'done' || status === 'failed';
+      if (updated < (terminal ? terminalCutoff : offlineCutoff)) continue;
+      const key = JSON.stringify([identity, snap.conversationId]);
+      const next = {message, status, updated};
+      const previous = threads.get(key);
+      if (!previous || priority(next) > priority(previous)
+        || (priority(next) === priority(previous) && updated >= previous.updated)) threads.set(key, next);
+    }
+  }
+  for (const {message, status, updated} of threads.values()) {
+    const identity = message.identity ?? 'global';
+    const caller = message.fromAgentId.replace(/^cli-gpt-/, '');
+    const callerProjects = new Set(opts.clients.filter(c => (c.identity ?? 'global') === identity
+      && (c.agentId === caller || c.sessionContext?.sessionId === caller))
+      .map(c => canonicalProject(c.projectPath)).filter((p): p is string => !!p));
+    const project = canonicalProject(message.meta?.projectPath)
+      ?? (callerProjects.size === 1 ? [...callerProjects][0]! : opts.home);
+    const thread = nonempty(message.meta?.thread) ? message.meta.thread : message.conversationId.replace(/^gpt-/, '');
+    // Conversation identity is stable even if its current ask came from another worktree.
+    const id = officeId('chatgpt-thread', identity, '', 'chatgpt', undefined, message.conversationId);
+    const busy = status === 'queued' || status === 'working';
+    track({
+      id, name: thread, kind: 'staff', provider: 'chatgpt', identity,
+      sessionId: message.conversationId, roleLabel: 'ChatGPT Staff',
+      projectName: projectTag(project), projectPath: project, chatId: message.conversationId,
+      online: busy, resting: false, busy, status, lastUpdate: updated,
+      currentTask: status + ': ' + thread,
+    }, [message.conversationId]);
+    const from = caller === 'owner-ui' || caller === 'company-gui' ? 'owner'
+      : exact(caller, project, identity);
+    addEvent(project, {ts: new Date(updated).toTimeString().slice(0, 5),
+      from: status === 'done' || status === 'failed' ? id : from,
+      to: status === 'done' || status === 'failed' ? from : id,
+      kind: 'handoff', text: shortText('ChatGPT ' + status + ': ' + thread), source: 'registry'});
   }
 
   // 5. Meeting activity is historical evidence only: it cannot create live agents.
@@ -487,8 +550,8 @@ export function collectLiveOfficeState(opts: {
     byTag.set(tag, (byTag.get(tag) ?? 0) + 1);
   }
   const label = (project: string) => (byTag.get(projectTag(project)) ?? 0) > 1 ? project : projectTag(project);
-  for (const a of agents.values()) if (a.kind !== 'owner') a.projectName = label(a.projectPath);
-  for (const ev of events) if (ev.projectPath) ev.projectName = label(ev.projectPath);
+  for (const a of agents.values()) if (a.kind !== 'owner') a.projectName = label(department(a.projectPath));
+  for (const ev of events) if (ev.projectPath) ev.projectName = label(department(ev.projectPath));
   events.sort((a, b) => b.ts.localeCompare(a.ts));
   return {
     liveAgents: [...agents.values()],

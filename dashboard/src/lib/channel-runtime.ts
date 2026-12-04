@@ -3,7 +3,7 @@ import { DefaultDashboardClientProfileResolver } from "@/lib/dashboard-client-pr
 import { createChannelMessage, deregisterClient, registerClient, sendClientHeartbeat } from "@/lib/registry-client";
 import type { ChannelAckPayload, ChannelMessagePayload, RegistryAgent, WsMessage } from "@/types";
 
-const REGISTRY_WS = import.meta.env.VITE_REGISTRY_WS ?? "ws://localhost:4999/ws";
+const REGISTRY_WS = import.meta.env.VITE_REGISTRY_WS ?? "/ws";
 const MAX_RECONNECT_DELAY = 30_000;
 const DASHBOARD_CLIENT_ID = "client-dashboard-ui";
 const DASHBOARD_PROJECT_NAME = "dashboard";

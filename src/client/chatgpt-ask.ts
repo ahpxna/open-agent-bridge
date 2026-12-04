@@ -33,7 +33,7 @@ export function buildPrompt(prompt: string, files: string[] = []): string {
   return text;
 }
 
-export async function askChatGPT(registryUrl: string, caller: string, content: string, thread?: string, chatUrl?: string): Promise<ChatGPTAsk> {
+export async function askChatGPT(registryUrl: string, caller: string, content: string, thread?: string, chatUrl?: string, project = process.cwd()): Promise<ChatGPTAsk> {
   const peer = await chatgptPeer(registryUrl);
   const from = `cli-gpt-${caller}`.slice(0, 120);
   const slug = thread?.trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -43,7 +43,7 @@ export async function askChatGPT(registryUrl: string, caller: string, content: s
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ conversationId, messageId, fromAgentId: from, fromAgentName: from, toAgentId: peer,
       kind: "chat", content, expectsResponse: true, identity: process.env.AGENT_BRIDGE_IDENTITY ?? "global",
-      ...(chatUrl ? { meta: { chatUrl } } : {}) }),
+      meta: { projectPath: resolve(project), ...(thread?.trim() ? { thread: thread.trim() } : {}), ...(chatUrl ? { chatUrl } : {}) } }),
   });
   if (!res.ok) throw new Error(`registry refused the message (${res.status})`);
   return { conversationId, messageId, peer };

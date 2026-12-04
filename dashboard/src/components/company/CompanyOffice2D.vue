@@ -498,7 +498,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   };
   const bestPerProjectProvider = new Map<string, LiveOfficeAgent>();
   for (const a of allBosses) {
-    const key = `${a.projectPath}::${a.provider}`;
+    const key = JSON.stringify([a.projectName, a.provider]);
     const cur = bestPerProjectProvider.get(key);
     if (!cur || contextScore(a) > contextScore(cur)) {
       bestPerProjectProvider.set(key, a);
