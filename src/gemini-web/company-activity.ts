@@ -25,6 +25,7 @@ export interface LiveOfficeAgent {
   projectName: string;
   projectPath: string;
   officeProjectPath?: string;
+  verified?: boolean;
   chatId: string;
   online: boolean;
   resting: boolean;
@@ -300,7 +301,7 @@ export function collectLiveOfficeState(opts: {
           track({
             id: officeId('verified', identity, project, 'gemini', undefined, routeId),
             name: bossDisplayName('gemini'), kind: 'boss', provider: 'gemini', bossRole: 'gemini',
-            identity, sessionId: routeId,
+            identity,
             roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
             projectName: projectTag(project), projectPath: project, chatId: routeId,
             online: true, resting: resting.has('gemini'), busy: false,
@@ -357,7 +358,7 @@ export function collectLiveOfficeState(opts: {
       id: officeId('configured-chair', explicitIdentity, project, role, undefined, exactId),
       name: bossDisplayName(role), kind: 'boss', provider: role === 'codex-cli' ? 'codex' : role,
       bossRole: role, codexTwin: bossRoleToCodexTwin(role), identity: explicitIdentity,
-      roleLabel: 'CHAIR', projectName: projectTag(project), projectPath: project, chatId: exactId,
+      roleLabel: 'CHAIR', verified: false, projectName: projectTag(project), projectPath: project, chatId: exactId,
       online: false, resting: resting.has(role), busy: false,
       currentTask: 'Configured chair (offline / unverified)',
     });
@@ -451,14 +452,19 @@ export function collectLiveOfficeState(opts: {
         for (const it of (data.items ?? []).slice(0, 10)) {
           if (!nonempty(it.conversationId)) continue;
           const id = officeId('batch-conversation', identity, project, 'chatgpt', undefined, it.conversationId);
-          track({
-            id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
-            sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
-            projectName: projectTag(project), projectPath: project,
-            chatId: it.conversationId, online: false, resting: false, busy: stillRunning,
-            currentTask: (stillRunning ? 'Đang chạy lô ' : 'Đã xong lô ') + (data.task ?? '') + ': ' + it.thread,
-          }, identity !== undefined ? [it.conversationId] : undefined);
-          addEvent(project, {ts, from: UNKNOWN, to: identity !== undefined ? id : UNKNOWN, kind: 'handoff',
+          if (stillRunning) {
+            track({
+              id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
+              sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
+              projectName: projectTag(project), projectPath: project,
+              chatId: it.conversationId, online: false, resting: false, busy: true,
+              currentTask: 'Đang chạy lô ' + (data.task ?? '') + ': ' + it.thread,
+            }, identity !== undefined ? [it.conversationId] : undefined);
+          }
+          const target = stillRunning
+            ? identity !== undefined ? id : UNKNOWN
+            : exact(it.conversationId, project, identity);
+          addEvent(project, {ts, from: UNKNOWN, to: target, kind: 'handoff',
             text: shortText('Phát lô ChatGPT (' + (data.task ?? 'batch') + '): ' + it.thread), source: 'batch'});
         }
       }
@@ -567,16 +573,6 @@ export function collectLiveOfficeState(opts: {
   const projects = new Set(liveAgents.flatMap(agent =>
     agent.kind === 'owner' || !agent.officeProjectPath ? [] : [agent.officeProjectPath]));
 
-  const byTag = new Map<string, number>();
-  for (const project of projects) {
-    const tag = projectTag(project);
-    byTag.set(tag, (byTag.get(tag) ?? 0) + 1);
-  }
-  const label = (project: string) => (byTag.get(projectTag(project)) ?? 0) > 1 ? project : projectTag(project);
-  for (const agent of liveAgents) {
-    if (agent.kind !== 'owner' && agent.officeProjectPath) agent.projectName = label(agent.officeProjectPath);
-  }
-
   const eventEndpoint = (id: string, project: string): string => {
     if (byId.has(id)) return id;
     const source = agents.get(id);
@@ -586,14 +582,34 @@ export function collectLiveOfficeState(opts: {
       winner.officeProjectPath === project && displayProject(source.projectPath) === project
       ? winner.id : UNKNOWN;
   };
-  const liveActivity = events.flatMap(event => {
+  const retainedActivity = events.flatMap(event => {
     const project = event.projectPath && displayProject(event.projectPath);
     if (!project) return [];
     const from = eventEndpoint(event.from, project);
     const to = eventEndpoint(event.to, project);
     if (from === to && from !== UNKNOWN) return [];
-    return [{...event, from, to, projectPath: project, projectName: label(project)}];
+    return [{...event, from, to, projectPath: project}];
   });
+
+  // History contributes to label disambiguation, never to active project membership.
+  const labelProjects = new Set([
+    ...projects,
+    ...retainedActivity.flatMap(event => event.projectPath ? [event.projectPath] : []),
+  ]);
+  const byTag = new Map<string, number>();
+  for (const project of labelProjects) {
+    const tag = projectTag(project);
+    byTag.set(tag, (byTag.get(tag) ?? 0) + 1);
+  }
+  const label = (project: string) => (byTag.get(projectTag(project)) ?? 0) > 1 ? project : projectTag(project);
+  for (const agent of liveAgents) {
+    if (agent.kind !== 'owner' && agent.officeProjectPath) agent.projectName = label(agent.officeProjectPath);
+  }
+
+  const liveActivity = retainedActivity.map(event => ({
+    ...event,
+    projectName: label(event.projectPath ?? event.projectName),
+  }));
   liveActivity.sort((a, b) => b.ts.localeCompare(a.ts));
   return {
     liveAgents,
