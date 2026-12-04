@@ -3,16 +3,15 @@ import {dirname, join} from 'node:path';
 import type {Command} from 'commander';
 import {registerGptCommand} from './gpt.js';
 import {pollChatGPT, type ChatGPTPoll} from '../../client/chatgpt-ask.js';
-import {appendLog} from '../../gemini-web/meeting-file.js';
 import {CALL_TARGETS, cliCaller, dispatchBatchCall, dispatchCall, type BatchCallItem} from '../../gemini-web/company-call.js';
-import {companyRuntime} from '../../gemini-web/company-roster.js';
-import {requestTaskChairWake} from '../../gemini-web/gemini-web-wake.js';
+import {finishTaskChatGPT, taskWakeCaller, type TaskWakeCaller} from '../../gemini-web/chatgpt-task-wake.js';
 
 interface BatchManifest {
   batchId: string;
   task: string;
   meetingFile: string;
   registryUrl: string;
+  caller?: TaskWakeCaller;
   items: Array<{thread: string; conversationId: string; messageId: string}>;
 }
 
@@ -28,8 +27,10 @@ export function registerCallCommand(program: Command): void {
       try {
         const items = JSON.parse(readFileSync(jsonFile, 'utf8')) as BatchCallItem[];
         const caller = (() => { try { return cliCaller(); } catch { return {author: 'Gemini', caller: 'cli-batch'}; } })();
+        const identity = process.env.AGENT_BRIDGE_IDENTITY ?? 'global';
         const result = await dispatchBatchCall(items, {task: opts.task, file: opts.file}, {
-          ...caller, project: process.cwd(), identity: process.env.AGENT_BRIDGE_IDENTITY ?? 'global', registryUrl: opts.registryUrl,
+          ...caller, project: process.cwd(), identity, registryUrl: opts.registryUrl,
+          ...(opts.task ? {taskWakeCaller: taskWakeCaller(identity, process.env)} : {}),
         });
         console.log(JSON.stringify(result.dispatched, null, 2));
         if (result.dispatched.some(d => d.isError)) process.exitCode = 1;
@@ -77,16 +78,10 @@ export function registerCallCommand(program: Command): void {
           }
         }
         writeFileSync(summaryPath, sections.join('\n') + '\n', {mode: 0o600});
-        appendLog(
-          m.meetingFile,
-          m.task,
-          'ChatGPT (batch)',
-          `@chair batch done (${ok}/${m.items.length} ok, ${failed} failed, ${pending} pending; full summary: ${summaryPath})` +
-            [...new Set([...results.values()].flatMap(r => r.state === 'failed' ? [r.error] : []))].map(e => `; ${e}`).join(''),
-        );
-        try {
-          requestTaskChairWake(companyRuntime(), m.meetingFile, m.task);
-        } catch { /* best-effort immediate wake */ }
+        const body = `@chair batch done (${ok}/${m.items.length} ok, ${failed} failed, ${pending} pending; full summary: ${summaryPath})` +
+          [...new Set([...results.values()].flatMap(r => r.state === 'failed' ? [r.error] : []))].map(e => `; ${e}`).join('');
+        await finishTaskChatGPT(m.registryUrl, m.meetingFile, m.task, 'batch', m.batchId, body, m.caller,
+          pending > 0 ? 'pending' : failed > 0 && ok === 0 ? 'failed' : 'answered');
       } catch (err) {
         console.error('oab call batch-wait: ' + (err instanceof Error ? err.message : String(err)));
         process.exitCode = 1;

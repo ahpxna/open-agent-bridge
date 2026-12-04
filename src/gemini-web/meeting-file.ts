@@ -80,7 +80,7 @@ export function appendLog(
   who: string,
   text: string,
   status?: string,
-  opts: {now?: () => number; onBeforeRename?: () => void; createStanding?: boolean} = {},
+  opts: {now?: () => number; onBeforeRename?: () => void; createStanding?: boolean; once?: {author: string; prefix: string}} = {},
 ): string {
   const cleanText = text.replace(/\s+/g, ' ').trim().slice(0, 600);
   if (!cleanText) throw new Error('Log text must not be empty');
@@ -100,6 +100,16 @@ export function appendLog(
     const task = parseMeetingFile(source).find(t => t.id === id);
     if (!task) throw new Error(`No such TASK "${id}" in ${file}`);
     const lines = source.split('\n');
+    if (opts.once && task.log !== undefined) {
+      const onceAuthor = opts.once.author.replace(/[\r\n:]+/g, ' ').trim();
+      const oncePrefix = opts.once.prefix.replace(/\s+/g, ' ').trim();
+      if (!onceAuthor || !oncePrefix) throw new Error('Invalid appendLog once key');
+      const duplicate = lines.slice(task.log + 1, task.end).some(line => {
+        const match = /^\s*-\s*\[[^\]]*\]\s*([^:]+):\s*(.*)$/.exec(line);
+        return !!match && match[1] === onceAuthor && match[2]!.startsWith(oncePrefix);
+      });
+      if (duplicate) return sha256(source);
+    }
     if (cleanStatus !== undefined) {
       lines[task.start] = /status:\s*.*$/i.test(lines[task.start])
         ? lines[task.start].replace(/status:\s*.*$/i, `status: ${cleanStatus}`)

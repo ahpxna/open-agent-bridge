@@ -2,22 +2,23 @@ import { ChannelTransport } from '../client/channel-transport.js';
 import { RegistryClient } from '../client/registry-client.js';
 import type { AgentRegistration, ChannelMessage } from '../types/messages.js';
 import {appendFileSync, realpathSync, statSync} from 'node:fs';
+import {macNotify} from './codex-accounts.js';
 import {dirname, join, sep} from 'node:path';
 import {digest, NativeWorkflow, type AvailabilityNotice} from './native-workflow.js';
 import {codexAllowed, codexPolicyLoader, type CodexPolicy, type CodexPolicyLoader} from './codex-policy.js';
 import {hasActiveMeetingWaiter} from './gemini-file-watch.js';
 import {GeminiWebWake} from './gemini-web-wake.js';
 import {ChatGPTTaskWake} from './chatgpt-task-wake.js';
-import {archiveDone} from './meeting-file.js';
+import {appendLog, archiveDone} from './meeting-file.js';
 import {CompanyBell} from './company-bell.js';
 import {CompanyRouter} from './company-router.js';
 import {bossTags, companyBoss, normalizeBossId, readCompany} from './company-roster.js';
-import {normalizeBossRole, type BossRole} from './boss-roles.js';
-import {classifyRegistrationBossRole} from './session-router.js';
+import {codexTwinToBossRole, normalizeBossRole, type BossRole} from './boss-roles.js';
+import {classifyRegistrationBossRole, resolveCodexThreadOrigin} from './session-router.js';
 import {findRollout, firstLine} from './codex-handoff.js';
-import {chairTarget, discoverMeetingFiles, meetingRoom, MeetingWatch, meetingWakeText, projectRoot, transcriptOf} from './meeting-watch.js';
+import {chairTarget, discoverMeetingFiles, meetingRoom, MeetingWatch, meetingWakeText, projectRoot, transcriptOf, type MeetingWake} from './meeting-watch.js';
 import {codexLiveRateLimits} from './codex-quota.js';
-import {CodexResumeQueue} from './codex-run.js';
+import {CodexResumeQueue, runCodex} from './codex-run.js';
 import {writeWorkerStatus} from './worker-status.js';
 import {WorkerTakeover} from './worker-takeover.js';
 import {ClaudeReviewer, type ReviewerOptions} from './claude-reviewer.js';
@@ -96,6 +97,7 @@ export class GeminiWebRelay {
   private healthy: boolean | null = null;
   private meetingWatch?:MeetingWatch;
   private chairless=new Set<string>();
+  private meetingWakeResumes=new Set<string>();
   private expiredBellEvents=new Set<string>();
   private meetingClients?:{at:number;list:LiveClient[]};
   private discoveredMeetings?:{at:number;list:string[]};
@@ -179,6 +181,63 @@ export class GeminiWebRelay {
       const path=transcriptOf(chair);
       return path?statSync(path).size:undefined;
     }catch{return undefined;}
+  }
+  /** A callerless ChatGPT completion belongs to the exact chair named in From, never the active company chair. */
+  private async wakeChatGPTCompletion(w:MeetingWake,watch:MeetingWatch,clients:LiveClient[],resting:Set<string>,statePath:string):Promise<void>{
+    if(this.meetingWakeResumes.has(w.event))return;
+    const o=this.options;
+    const origin=w.provider==='codex'&&w.session?resolveCodexThreadOrigin(w.session):undefined;
+    let liveDeliveryFailed=false;
+    if(w.session){
+      const role=normalizeBossRole(w.bossRole??(origin?.status==='resolved'?codexTwinToBossRole(origin.twin):w.provider));
+      if(role&&!resting.has(role)){
+        const pool=wakePool(clients.filter(a=>a.healthy!==false),o.identity,role,w.file);
+        const selected=chairTarget(pool,o.identity,w.file,{...w,chair:undefined});
+        const binding=selected?wakeBinding(selected,role):undefined;
+        const chair=binding&&pool.filter(a=>a.sessionContext?.sessionId.toLowerCase()===binding.targetSessionId.toLowerCase()).length===1?selected:undefined;
+        if(chair&&binding){
+          try{
+            await this.deliver({messageId:'meeting-wake-'+digest(w.event).slice(0,12),conversationId:'meeting-watch',
+              fromAgentId:o.agentId,fromAgentName:'Agent Bridge (gemini.md)',toAgentId:chair.agentId,identity:o.identity,
+              kind:'chat',createdAt:w.since,requiresAck:false,expectsResponse:false,
+              meta:{meetingWatch:true,file:w.file,taskId:w.id,...binding},content:meetingWakeText(w)});
+            watch.done(w);
+          }catch(error){liveDeliveryFailed=true;console.error(`[gemini.md watch] ${w.file} TASK ${w.id}: ${String(error)}`);}
+          if(!liveDeliveryFailed)return;
+        }
+      }
+    }
+    const now=Date.now();
+    if(!liveDeliveryFailed&&origin?.status==='resolved'&&w.provider==='codex'&&w.session&&origin.id.toLowerCase()===w.session.toLowerCase()&&
+      !resting.has(codexTwinToBossRole(origin.twin))&&(!w.codexTwin||origin.twin===w.codexTwin)){
+      let safeCwd:string|undefined;
+      try{
+        const cwd=realpathSync(origin.cwd);
+        if(meetingRoom(cwd)===w.file&&(!w.worktree||realpathSync(w.worktree)===cwd))safeCwd=cwd;
+      }catch{/* An unreadable or mismatched worktree is never resumed. */}
+      if(safeCwd&&codexAllowed(this.codexPolicy(),safeCwd)&&watch.patchPending(w.event,{resumeAttemptedAt:now},'resumeAttemptedAt')){
+        this.meetingWakeResumes.add(w.event);
+        void runCodex(['exec','resume',origin.id,meetingWakeText(w)],{
+          cwd:safeCwd,twin:origin.twin,identity:o.identity,statePath,autoResume:false,
+        }).then(code=>{
+          if(code===0)watch.done(w);
+          else console.error(`[gemini.md watch] ${w.event}: one-shot Codex resume exited ${code}; wake held`);
+        }).catch(error=>console.error(`[gemini.md watch] ${w.event}: ${String(error)}`))
+          .finally(()=>this.meetingWakeResumes.delete(w.event));
+        return;
+      }
+    }
+    if(now-w.since>=10*60_000){
+      const line=`chair ${w.session??'(no-session-id)'} not reachable; wake held`;
+      if(!w.heldLogged){
+        try{
+          appendLog(w.file,w.id,'bridge',line,undefined,{once:{author:'bridge',prefix:line}});
+          watch.patchPending(w.event,{heldLogged:true},'heldLogged');
+        }catch(error){console.error(`[gemini.md watch] ${w.file} TASK ${w.id}: ${String(error)}`);}
+      }
+      if(watch.patchPending(w.event,{heldNotified:true},'heldNotified'))
+        void macNotify('Agent Bridge',`TASK ${w.id}: ${line}`).catch(error=>console.error(`[gemini.md watch] ${w.event}: ${String(error)}`));
+    }
   }
   /** Gemini works from gemini.md files, not bridge messages: when it writes in a TASK's Log, wake
    * that TASK's chair the same way Gemini results used to reach chats. Chats list refreshes each minute. */
@@ -308,6 +367,11 @@ export class GeminiWebRelay {
       const clients=await this.registry.listAgents();
       const companyState=new CompanyRouter(runtime).readState();
       for(const w of waiting){
+        if(w.chatgptCompletion){
+          if(!watch.current(w)){watch.done(w);continue;}
+          await this.wakeChatGPTCompletion(w,watch,clients,resting,statePath);
+          continue;
+        }
         if(watch.expired(w)){writeEvent({component:'relay',step:'meeting-watch',event:'wake_expired',outcome:'skip',message:`${w.file} TASK ${w.id}`,duration_ms:0});watch.done(w);continue;}
         if(!watch.current(w)){watch.done(w);continue;}
         // Honor active CompanyRouter project chair automatically so switching Chair via secret code

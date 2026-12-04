@@ -1,4 +1,4 @@
-import {mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
@@ -109,7 +109,7 @@ describe('gemini.md meeting watch', () => {
     utimesSync(meetingPath,new Date(now),new Date(now-1_000));
     watch.scan([meetingPath]);
     expect(watch.pending()).toHaveLength(1);
-    expect(watch.pending()[0]).toMatchObject({provider:'codex',session:codexSession,fresh:1,lines:[handoffLog]});
+    expect(watch.pending()[0]).toMatchObject({provider:'codex',session:codexSession,fresh:1,lines:[handoffLog],chatgptCompletion:true});
   });
 
   it('wakes once per settled Gemini write, never for the baseline, and keeps the wake until done', () => {
@@ -161,4 +161,59 @@ describe('gemini.md meeting watch', () => {
     expect(meetingRoom(join(dir,'dev','inner'),real)).toBeUndefined();
     expect(meetingRoom('/','/')).toBeUndefined(); // ends at the filesystem root instead of looping
   });
+  it('keeps callerless ChatGPT completions separate, accepts only marked first-scan lines, and migrates mixed pending wakes once', () => {
+    dir=mkdtempSync(join(tmpdir(),'meeting-chatgpt-wake-'));
+    const meetingPath=join(dir,'gemini.md'),statePath=join(dir,'state.json');
+    const fakeCodex='01a23dff-1111-4111-8111-111111111111';
+    const marker='a'.repeat(64), oldMarker='b'.repeat(64);
+    const historical='- [12-04 01:00] ChatGPT (peer): @chair historical baseline';
+    const callerless=`- [12-04 01:01] ChatGPT (peer): [wake ${marker}] @chair answer`;
+    const direct=`- [12-04 01:02] ChatGPT (peer; direct wake): [wake ${oldMarker}] @chair direct`;
+    const baseline=[
+      '## TASK t-chatgpt · status: open',
+      `From: user → Codex CLI chat "AgentBridge" (chair, session ${fakeCodex})`,
+      '### Log',historical,direct,callerless,
+    ].join('\n');
+    let now=Date.now()+60_000;
+    const watch=new MeetingWatch(statePath,0,0,()=>now);
+    writeFileSync(meetingPath,baseline);
+    watch.scan([meetingPath]);
+    expect(watch.pending()).toHaveLength(1);
+    expect(watch.pending()[0]).toMatchObject({chatgptCompletion:true,session:fakeCodex,lines:[callerless],event:`chatgpt-${marker}`});
+
+    const freshChatGPT='- [12-04 01:03] ChatGPT (peer): @chair new unmarked completion';
+    const freshGemini='- [12-04 01:04] Gemini: @Codex CLI review progress';
+    writeFileSync(meetingPath,baseline+'\n'+freshChatGPT+'\n'+freshGemini);
+    now+=1_000;utimesSync(meetingPath,new Date(now),new Date(now));
+    watch.scan([meetingPath]);
+    const pending=watch.pending();
+    expect(pending.filter(w=>w.chatgptCompletion)).toHaveLength(2);
+    expect(pending.find(w=>w.lines?.[0]===freshChatGPT)).toMatchObject({chatgptCompletion:true,session:fakeCodex});
+    expect(pending.find(w=>w.lines?.[0]===freshGemini)).toMatchObject({chatgptCompletion:undefined,session:fakeCodex});
+
+    const mixedState=join(dir,'mixed-state.json');
+    const since=123456789;
+    const mixed={
+      files:{},
+      branchHints:{},
+      pending:[{
+        event:'legacy-event',file:meetingPath,key:'t-chatgpt',id:'t-chatgpt',status:'open',provider:'codex',
+        bossRole:'codex-cli',codexTwin:'cli',session:fakeCodex,fresh:2,lines:[freshGemini,freshChatGPT],since,
+      }],
+    };
+    writeFileSync(mixedState,JSON.stringify(mixed));
+    const migrated=new MeetingWatch(mixedState,0,0,()=>now);
+    const split=migrated.pending();
+    expect(split).toHaveLength(2);
+    expect(split.find(w=>w.event==='legacy-event:gemini')).toMatchObject({lines:[freshGemini],since,chatgptCompletion:undefined});
+    const chatgptWake=split.find(w=>w.event==='legacy-event:chatgpt')!;
+    expect(chatgptWake).toMatchObject({lines:[freshChatGPT],since,chatgptCompletion:true});
+    expect(migrated.patchPending(chatgptWake.event,{heldNotified:true},'heldNotified')).toBe(true);
+    expect(migrated.patchPending(chatgptWake.event,{heldNotified:true},'heldNotified')).toBe(false);
+    expect(migrated.patchPending('missing-event',{heldLogged:true},'heldLogged')).toBe(false);
+    const persisted=JSON.parse(readFileSync(mixedState,'utf8'));
+    expect(persisted.pending.find((w:{event:string})=>w.event===chatgptWake.event)).toMatchObject({since,heldNotified:true});
+  });
+
+
 });

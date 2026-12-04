@@ -139,6 +139,27 @@ describe('oab codex run', () => {
     } finally { err.mockRestore(); }
   });
 
+  it('does not enqueue quota continuations for a one-shot resume', async () => {
+    const f=fixture(),err=vi.spyOn(process.stderr,'write').mockImplementation(()=>true);
+    try {
+      const preflight=f.run(0,'done',['--json','fix it'],{
+        reading:()=>reading(100,20,{reached:true,primaryResetsAt:f.now+60_000}),autoResume:false,
+      });
+      expect(await preflight.done).toBe(CODEX_PREFLIGHT_EXIT);
+      expect(preflight.exec).not.toHaveBeenCalled();
+      let q=new CodexResumeQueue(f.statePath);
+      try {expect(q.list()).toHaveLength(0);} finally {q.close();}
+
+      const thread='06a15bb4-3b98-70f3-87f2-90680fd71919';
+      const tail=`{"type":"thread.started","thread_id":"${thread}"}\nERROR: You've hit your usage limit. Try again in 2 hours.`;
+      const postrun=f.run(1,tail,['--json','fix it'],{reading:()=>reading(0,0),autoResume:false});
+      expect(await postrun.done).toBe(1);
+      expect(postrun.exec).toHaveBeenCalledTimes(1);
+      q=new CodexResumeQueue(f.statePath);
+      try {expect(q.list()).toHaveLength(0);} finally {q.close();}
+    } finally {err.mockRestore();}
+  });
+
   it('asks Codex itself when the newest reading predates the current login (another account)', async () => {
     const f = fixture(), err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {

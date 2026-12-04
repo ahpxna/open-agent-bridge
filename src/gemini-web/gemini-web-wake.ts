@@ -10,7 +10,7 @@ import {companyBoss, readCompany, setCompanyBoss} from './company-roster.js';
 import {CompanyRouter} from './company-router.js';
 import {nonGeminiContent} from './gemini-file-watch.js';
 import {readRegularMeetingFile} from './meeting-file.js';
-import {parseMeetingFile} from './meeting-watch.js';
+import {CHATGPT_LOG, HELD_CHAIR_LOG, parseMeetingFile} from './meeting-watch.js';
 
 const CHAT_ID_RE = /c_([0-9a-f]{16})/;
 const OPEN_STATUS_RE = /^(open|doing)\b/i;
@@ -97,10 +97,7 @@ export function chatsToWake(
     const otherBossIsChair = !task.geminiChair && !!task.provider;
     const log = task.log === undefined ? [] : lines.slice(task.log + 1, task.end).filter(l => /^\s*-\s*\[/.test(l));
     const others = log.filter(line => {
-      if (/^\s*-\s*\[[^\]]*\]\s*ChatGPT(?:\s*\([^)]*\))?:/i.test(line)) {
-        if (task.geminiChair) return /@chair\b/i.test(line);
-        return !routed(line) && GEMINI_MENTION_RE.test(logBodyOf(line));
-      }
+      if (CHATGPT_LOG.test(line) || HELD_CHAIR_LOG.test(line)) return false;
       if (routed(line) || !nonGeminiContent(line).trim()) return false;
       if (!otherBossIsChair) return true;
       return GEMINI_MENTION_RE.test(logBodyOf(line));
