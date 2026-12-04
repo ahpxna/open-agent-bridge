@@ -10,6 +10,60 @@ import type {
   ChannelMessage,
 } from "../types/messages.js";
 
+const CHATGPT_STAFF_WINDOW_MS = 24 * 60 * 60_000;
+
+export interface ChatGPTStaffCall {
+  conversationId: string;
+  messageId: string;
+  identity: string;
+  thread: string;
+  named: boolean;
+  taskId?: string;
+  status: "pending" | "done" | "failed";
+  requestedAt: number;
+  lastActivity: number;
+}
+
+function staffCalls(snapshot: ChannelConversationSnapshot): ChatGPTStaffCall[] {
+  const rows: ChatGPTStaffCall[] = [];
+  for (const request of snapshot.messages) {
+    const peer = request.toAgentId;
+    if (request.kind !== "chat" || request.replyTo || request.expectsResponse !== true ||
+        !request.fromAgentId.startsWith("cli-gpt-") || !peer?.startsWith("client-chatgpt-")) continue;
+
+    const identity = request.identity ?? "global";
+    const explicit = typeof request.meta?.chatgptThread === "string"
+      ? request.meta.chatgptThread.trim() : "";
+    const thread = explicit || request.conversationId.replace(/^gpt-/, "");
+    const taskId = typeof request.taskId === "string" ? request.taskId.trim() : undefined;
+    let lastActivity = request.createdAt;
+    let done = false;
+    let failed = false;
+    for (const reply of snapshot.messages) {
+      if (reply.replyTo !== request.messageId || reply.fromAgentId !== peer ||
+          reply.toAgentId !== request.fromAgentId || (reply.identity ?? "global") !== identity) continue;
+      done = true;
+      lastActivity = Math.max(lastActivity, reply.createdAt);
+    }
+    for (const ack of snapshot.acknowledgements) {
+      if (ack.messageId !== request.messageId) continue;
+      const fromPeer = ack.actorId === peer && ack.actorType === "bridge";
+      const fromRegistry = ack.actorId === "registry" && ack.actorType === "registry";
+      if (!fromPeer && !fromRegistry) continue;
+      lastActivity = Math.max(lastActivity, ack.timestamp);
+      if (fromPeer && ack.state === "answered") done = true;
+      if (ack.state === "failed") failed = true;
+    }
+    rows.push({
+      conversationId: request.conversationId, messageId: request.messageId, identity,
+      thread, named: !!explicit, taskId: taskId || undefined,
+      status: done ? "done" : failed ? "failed" : "pending",
+      requestedAt: request.createdAt, lastActivity,
+    });
+  }
+  return rows;
+}
+
 export function defaultDbPath(): string {
   // Per-user, NOT process.cwd(): the registry is one shared daemon, and a
   // cwd-relative DB lands inside whatever project it happened to start from —
@@ -70,6 +124,15 @@ export class ChannelStore {
         conversation_id TEXT PRIMARY KEY,
         suppressed_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS chatgpt_staff_history (
+        message_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        identity TEXT NOT NULL,
+        last_activity INTEGER NOT NULL,
+        body TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chatgpt_staff_history_activity
+        ON chatgpt_staff_history (last_activity);
     `);
     return db;
   }
@@ -179,6 +242,63 @@ export class ChannelStore {
     return ack;
   }
 
+  recentChatGPTStaff(identity: string, now: number): ChatGPTStaffCall[] {
+    const since = now - CHATGPT_STAFF_WINDOW_MS;
+    const history = this.q(`
+      SELECT body FROM chatgpt_staff_history AS h
+      WHERE h.identity = ? AND h.last_activity >= ?
+        AND NOT EXISTS (
+          SELECT 1 FROM channel_suppressed_conversations AS s
+          WHERE s.conversation_id = h.conversation_id
+        )
+    `).all(identity, since) as Array<{body: string}>;
+    const byMessage = new Map<string, ChatGPTStaffCall>();
+    for (const {body} of history) {
+      const row = JSON.parse(body) as ChatGPTStaffCall;
+      byMessage.set(row.messageId, row);
+    }
+
+    const recent = this.q(`
+      SELECT conversation_id FROM channel_messages
+      WHERE conversation_id GLOB 'gpt-*' AND created_at >= ?
+      UNION
+      SELECT conversation_id FROM channel_acks
+      WHERE conversation_id GLOB 'gpt-*' AND timestamp >= ?
+    `).all(since, since) as Array<{conversation_id: string}>;
+    for (const {conversation_id} of recent) {
+      const snapshot = this.getConversation(conversation_id);
+      if (!snapshot) continue;
+      for (const row of staffCalls(snapshot)) {
+        if (row.identity === identity && row.lastActivity >= since) byMessage.set(row.messageId, row);
+      }
+    }
+
+    const names = new Map<string, Set<string>>();
+    for (const row of byMessage.values()) {
+      if (!row.named) continue;
+      const set = names.get(row.conversationId) ?? new Set<string>();
+      set.add(row.thread);
+      names.set(row.conversationId, set);
+    }
+
+    const byThread = new Map<string, ChatGPTStaffCall>();
+    const rows = [...byMessage.values()].sort((a, b) =>
+      b.requestedAt - a.requestedAt || b.messageId.localeCompare(a.messageId));
+    for (const row of rows) {
+      const set = names.get(row.conversationId);
+      const inherited = !row.named && set?.size === 1 ? [...set][0] : undefined;
+      const thread = inherited ?? row.thread;
+      const previous = byThread.get(thread);
+      if (previous) {
+        previous.lastActivity = Math.max(previous.lastActivity, row.lastActivity);
+      } else {
+        byThread.set(thread, {...row, thread, named: row.named || inherited !== undefined});
+      }
+    }
+    return [...byThread.values()].sort((a, b) =>
+      b.lastActivity - a.lastActivity || a.thread.localeCompare(b.thread));
+  }
+
   getConversation(conversationId: string): ChannelConversationSnapshot | undefined {
     if (this.isConversationSuppressed(conversationId)) return undefined;
     // Same stamp as listConversations, so a conversation polled by id is parsed once per change too.
@@ -285,26 +405,46 @@ export class ChannelStore {
    *
    *  Distinct from `deleteConversationsOlderThan` (a long retention backstop):
    *  this targets already-resolved threads on a much shorter horizon. */
-  deleteTerminalConversationsOlderThan(cutoff: number): number {
-    const candidates: string[] = [];
-    for (const entry of this.listConversations()) {
-      if (entry.status !== "answered" && entry.status !== "failed") continue;
-      if ((entry.lastMessage?.createdAt ?? 0) >= cutoff) continue;
-      candidates.push(entry.conversationId);
-    }
-    if (candidates.length === 0) return 0;
-
-    this.writable(() => {
-      const deleteMessages = this.q(`DELETE FROM channel_messages WHERE conversation_id = ?`);
-      const deleteAcks = this.q(`DELETE FROM channel_acks WHERE conversation_id = ?`);
-      const deleteSuppressed = this.q(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
-      for (const id of candidates) {
-        deleteMessages.run(id);
-        deleteAcks.run(id);
-        deleteSuppressed.run(id);
+  deleteTerminalConversationsOlderThan(cutoff: number, now = Date.now()): number {
+    const since = now - CHATGPT_STAFF_WINDOW_MS;
+    return this.writable(() => {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const candidates = this.listConversations().filter(entry =>
+          (entry.status === "answered" || entry.status === "failed") &&
+          (entry.lastMessage?.createdAt ?? 0) < cutoff);
+        this.q("DELETE FROM chatgpt_staff_history WHERE last_activity < ?").run(since);
+        const archive = this.q(`
+          INSERT OR REPLACE INTO chatgpt_staff_history
+            (message_id, conversation_id, identity, last_activity, body)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+        const deleteMessages = this.q(`DELETE FROM channel_messages WHERE conversation_id = ?`);
+        const deleteAcks = this.q(`DELETE FROM channel_acks WHERE conversation_id = ?`);
+        const deleteSuppressed = this.q(`DELETE FROM channel_suppressed_conversations WHERE conversation_id = ?`);
+        for (const {conversationId} of candidates) {
+          if (conversationId.startsWith("gpt-")) {
+            const snapshot = this.getConversation(conversationId);
+            if (snapshot) {
+              for (const row of staffCalls(snapshot)) {
+                if (row.status !== "pending" && row.lastActivity >= since) {
+                  archive.run(row.messageId, conversationId, row.identity, row.lastActivity, JSON.stringify(row));
+                }
+              }
+            }
+          }
+          deleteMessages.run(conversationId);
+          deleteAcks.run(conversationId);
+          deleteSuppressed.run(conversationId);
+          this.parsed.delete(conversationId);
+        }
+        this.db.exec("COMMIT");
+        return candidates.length;
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
       }
-    }, candidates);
-    return candidates.length;
+    }, []);
   }
 
   /** Find messages that are awaiting a reply but whose `expiresAt` deadline has

@@ -139,7 +139,7 @@ export class ChatGPTTaskWake {
       delete next.due[key];
       const {file, send} = d;
       try {
-        const ask = await askChatGPT(this.registryUrl, 'gemini-md', chatgptPrompt(file, send), send.thread, send.chatUrl);
+        const ask = await askChatGPT(this.registryUrl, 'gemini-md', chatgptPrompt(file, send), send.thread, send.chatUrl, send.task);
         next.pending[key] = {file, task: send.task, thread: send.thread, conversationId: ask.conversationId, messageId: ask.messageId, peer: ask.peer, at: this.now()};
         this.commit(next);
         void notifyChatGPTSent(send.task);

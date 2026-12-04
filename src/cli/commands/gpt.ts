@@ -31,7 +31,7 @@ export function registerGptCommand(program: Command, companyAlias = false): void
         const meeting = o.task ? resolveMeetingFile(o.meeting) : undefined;
         const ask = o.waitId
           ? { conversationId: String(o.waitId).split(":")[0], messageId: String(o.waitId).split(":")[1], peer: "" }
-          : await askChatGPT(o.registryUrl, caller, buildPrompt(raw === "-" ? readFileSync(0, "utf8") : raw, o.file), thread, o.chat);
+          : await askChatGPT(o.registryUrl, caller, buildPrompt(raw === "-" ? readFileSync(0, "utf8") : raw, o.file), thread, o.chat, o.task);
         if (meeting && !o.waitId) {
           // The asking chat spends nothing on waiting: a detached waiter logs the answer.
           spawn(process.execPath, [process.argv[1], "gpt", "--wait-id", `${ask.conversationId}:${ask.messageId}`,

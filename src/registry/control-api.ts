@@ -2,14 +2,14 @@ import express, {type Express, type Request, type Response} from 'express';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {existsSync, readFileSync} from 'node:fs';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {NativeWorkflow, USER_UI, digest, type Plan, type Change, type NativeRoute} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
 import {SessionRouter} from '../gemini-web/session-router.js';
 import {takeOver, giveBack} from '../gemini-web/takeover.js';
 import {buildWorkerStatus} from '../gemini-web/worker-status.js';
-import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, enrichPromptWithAutoTool, type AutoTool, type BossRole, type StaffProvider} from '../gemini-web/company-router.js';
+import {AI_BLACKBOX_GUIDE, BOSS_PROFILES, CompanyRouter, enrichPromptWithAutoTool, type AutoTool, type BossRole, type StaffProvider, type StaffSlot} from '../gemini-web/company-router.js';
 import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.js';
 import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
@@ -29,7 +29,10 @@ import {ControlJournal, type ControlEntry} from './control-journal.js';
 import {ControlServices, SERVICE_NAMES, type ControlExec, type ServiceSchedule} from './control-services.js';
 import {assertNoSecrets, controlBoundary, controlSession, publicValue, sensitivePath} from './control-security.js';
 
+import type {ChatGPTStaffCall} from './channel-store.js';
+
 export interface ControlOptions {
+  recentChatGPTStaff?: (identity: string, now: number) => ChatGPTStaffCall[];
   home?: string; runtime?: string; source?: string; statePath?: string; registryUrl?: string; profilePath?: string;
   native?: NativeWorkflow; jobs?: GeminiWebStore; router?: SessionRouter;
   clients?: () => Promise<AgentRegistration[]>; post?: (message: ChannelMessage) => Promise<unknown>;
@@ -465,6 +468,28 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       debugEvents: debug,
       identity: 'global',
     });
+    const staff: Array<StaffSlot & {callStatus?: ChatGPTStaffCall['status']; taskId?: string}> =
+      state.staff.slice();
+    for (const call of options.recentChatGPTStaff?.('global', nowMs) ?? []) {
+      const idx = staff.findIndex(s => s.provider === 'chatgpt' && s.thread.trim() === call.thread);
+      const assigned = idx < 0 ? undefined : staff[idx];
+      const id = createHash('sha256').update(call.thread).digest('hex');
+      const row: typeof staff[number] = {
+        staffId: assigned?.staffId ?? `chatgpt-call-${id}`,
+        provider: 'chatgpt',
+        thread: call.thread,
+        project: call.named ? (call.thread.split(/\s+/, 1)[0] ?? '—') : (assigned?.project ?? '—'),
+        topics: assigned?.topics ?? [],
+        lastTools: assigned?.lastTools ?? [],
+        lastTask: assigned?.lastTask ?? call.taskId ?? '',
+        status: call.status === 'pending' ? 'busy' : 'idle',
+        lastUsedAt: call.lastActivity,
+        callStatus: call.status,
+        taskId: call.taskId,
+      };
+      if (idx < 0) staff.push(row);
+      else staff[idx] = row;
+    }
     return {
       owner: {name: 'Chủ tịch (User)', title: 'Chủ công ty · Người ra quyết định tối cao'},
       bosses: BOSS_PROFILES.map(b => ({
@@ -480,7 +505,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       })),
       codexHomes,
       roster: readCompany(runtime),
-      state,
+      state: {...state, staff},
       chatgptOnline,
       projects,
       activeProjects,

@@ -143,7 +143,7 @@ export function gptResult(r: ChatGPTPoll, ids: Pick<ChatGPTAsk, 'conversationId'
 }
 async function chatgptCall(input: CallInput, context: CallContext): Promise<CallResult> {
   const file = input.task ? callMeeting(input, context) : undefined;
-  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(input.prompt)), input.thread ?? (basename(context.project) || 'default'), input.chatUrl);
+  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(input.prompt)), input.thread ?? (basename(context.project) || 'default'), input.chatUrl, input.task);
   if (file) {
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
     const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
@@ -270,7 +270,7 @@ export async function dispatchBatchCall(
     const target = (item.to ?? 'chatgpt').trim() || 'chatgpt';
     try {
       if (target === 'chatgpt' || target === 'gpt' || target === 'staff') {
-        const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl);
+        const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl, opts.task?.trim());
         tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
           text: meetingFile ? `queued -> ${ids.conversationId} (AUTO-WAKE ARMED: bridge will wake the TASK's chair when done; do NOT ask user to message back)` : `queued -> ${ids.conversationId}:${ids.messageId}`});

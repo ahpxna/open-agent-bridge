@@ -261,6 +261,9 @@
               <th>Thread / Chat ID</th>
               <th>Context (Topics)</th>
               <th>Tool gần nhất</th>
+              <th>TASK</th>
+              <th>Trạng thái</th>
+              <th>Hoạt động gần nhất</th>
             </tr>
           </thead>
           <tbody>
@@ -271,6 +274,9 @@
               <td><code>{{ s.thread }}</code></td>
               <td>{{ s.topics.slice(0, 5).join(", ") || "—" }}</td>
               <td><code>{{ s.lastTools.join(", ") || "—" }}</code></td>
+              <td><code>{{ s.taskId || "—" }}</code></td>
+              <td>{{ s.callStatus || s.status }}</td>
+              <td>{{ s.lastUsedAt ? new Date(s.lastUsedAt).toLocaleString() : "—" }}</td>
             </tr>
           </tbody>
         </table>

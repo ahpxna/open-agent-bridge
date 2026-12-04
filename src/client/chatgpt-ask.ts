@@ -33,7 +33,7 @@ export function buildPrompt(prompt: string, files: string[] = []): string {
   return text;
 }
 
-export async function askChatGPT(registryUrl: string, caller: string, content: string, thread?: string, chatUrl?: string): Promise<ChatGPTAsk> {
+export async function askChatGPT(registryUrl: string, caller: string, content: string, thread?: string, chatUrl?: string, taskId?: string): Promise<ChatGPTAsk> {
   const peer = await chatgptPeer(registryUrl);
   const from = `cli-gpt-${caller}`.slice(0, 120);
   const slug = thread?.trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -41,9 +41,12 @@ export async function askChatGPT(registryUrl: string, caller: string, content: s
   const messageId = randomUUID();
   const res = await fetch(`${registryUrl}/channel/messages`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ conversationId, messageId, fromAgentId: from, fromAgentName: from, toAgentId: peer,
+    body: JSON.stringify({
+      conversationId, messageId, fromAgentId: from, fromAgentName: from, toAgentId: peer,
       kind: "chat", content, expectsResponse: true, identity: process.env.AGENT_BRIDGE_IDENTITY ?? "global",
-      ...(chatUrl ? { meta: { chatUrl } } : {}) }),
+      ...(taskId?.trim() ? { taskId: taskId.trim() } : {}),
+      meta: { ...(chatUrl ? { chatUrl } : {}), ...(thread?.trim() ? { chatgptThread: thread.trim() } : {}) },
+    }),
   });
   if (!res.ok) throw new Error(`registry refused the message (${res.status})`);
   return { conversationId, messageId, peer };
