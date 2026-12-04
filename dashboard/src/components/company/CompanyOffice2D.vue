@@ -158,6 +158,8 @@ export interface LiveOfficeAgent {
   roleLabel: string;
   projectName: string;
   projectPath: string;
+  officeProjectPath?: string;
+  verified?: boolean;
   chatId: string;
   bossRole?: BossRole | "codex-desktop";
   codexTwin?: CodexTwin;
@@ -177,6 +179,7 @@ export interface LiveOfficeEvent {
   from: string;
   to: string;
   projectName: string;
+  projectPath?: string;
   kind: "handoff" | "talk";
   text: string;
   source: "gemini.md" | "router" | "batch";
@@ -404,7 +407,7 @@ function validEndpointPart(value: string | undefined): value is string {
 }
 
 function verifiedEndpoint(a: LiveOfficeAgent): ExactEndpoint | undefined {
-  if (a.kind === "owner" || !validEndpointPart(a.id) ||
+  if (a.verified === false || a.kind === "owner" || !validEndpointPart(a.id) ||
       !validEndpointPart(a.chatId) || !validEndpointPart(a.identity) ||
       !validEndpointPart(a.projectPath)) return undefined;
   if (a.sessionId !== undefined && a.sessionId !== a.chatId) return undefined;
@@ -448,7 +451,7 @@ function shirtFor(a: LiveOfficeAgent): string {
 }
 
 function bossPlacementPriority(a: LiveOfficeAgent, projectRecency: Map<string, number>): number {
-  const recency = projectRecency.get(a.projectName) ?? 999;
+  const recency = projectRecency.get(a.officeProjectPath ?? a.projectPath) ?? 999;
   const isRecent = recency < 999;
   if (a.resting) return 3000 + recency;
   if (!a.online && !a.busy) return 2000 + recency;
@@ -467,7 +470,8 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
 
   const projectRecency = new Map<string, number>();
   props.liveActivity.forEach((ev, idx) => {
-    if (ev.projectName && !projectRecency.has(ev.projectName)) projectRecency.set(ev.projectName, idx);
+    const project = ev.projectPath ?? ev.projectName;
+    if (project && !projectRecency.has(project)) projectRecency.set(project, idx);
   });
   const hasRecentActivity = projectRecency.size > 0;
 
@@ -498,9 +502,12 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   };
   const bestPerProjectProvider = new Map<string, LiveOfficeAgent>();
   for (const a of allBosses) {
-    const key = `${a.projectPath}::${a.provider}`;
+    const key = JSON.stringify([a.officeProjectPath ?? a.projectPath, a.provider]);
     const cur = bestPerProjectProvider.get(key);
-    if (!cur || contextScore(a) > contextScore(cur)) {
+    const candidateVerified = verifiedEndpoint(a) !== undefined;
+    const currentVerified = cur ? verifiedEndpoint(cur) !== undefined : false;
+    if (!cur || candidateVerified && !currentVerified ||
+        candidateVerified === currentVerified && contextScore(a) > contextScore(cur)) {
       bestPerProjectProvider.set(key, a);
     }
   }
@@ -576,7 +583,7 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   for (const a of owners) place(a, { c: 4, r: 3.8 }, "office", 0);
 
   for (const a of bosses) {
-    const isRecent = projectRecency.has(a.projectName);
+    const isRecent = projectRecency.has(a.officeProjectPath ?? a.projectPath);
     const shouldNap = a.resting || (!a.online && !a.busy);
     // Keep recently active bosses + at least 1 Gemini on the Executive Floor;
     // send bosses of untouched projects to Canteen (if online) or Nap Room (if resting/offline).
