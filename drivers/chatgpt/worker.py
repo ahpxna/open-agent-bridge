@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import page_driver as driver
+import tool_selection
 
 ROOT = Path.home() / ".open-agent-bridge" / "chatgpt"
 TARGET = "bridge-owned-page"
@@ -31,7 +32,7 @@ SIDEBAR_SCAN_LIMIT = 5
 PRE_SEND_RETRYABLE = frozenset({
     "page_not_ready", "page_unreadable", "page_goto_timeout", "composer_missing", "model_menu_closed",
     "model_not_confirmed", "effort_not_confirmed", "composer_write_unverified", "composer_content_mismatch",
-    "send_not_ready", "chat_not_idle", "wrong_target"})
+    "send_not_ready", "chat_not_idle", "wrong_target", "tool_selection_unconfirmed"})
 PRE_SEND_ATTEMPTS = 3
 COMPOSER_ATTEMPTS = 3
 SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "1.5")))
@@ -367,20 +368,6 @@ def bind_url(db, conv, message_id, url):
     with db:
         db.execute("UPDATE turns SET url=? WHERE id=?", (url, message_id))
 
-def activate_tool(page, tool_name, timeout=3.0):
-    if not tool_name:
-        return
-    opened = page._eval(driver.OPEN_TOOLS_MENU_FN)
-    if not opened.get("ok"):
-        raise Blocked("required_tool_not_verified")
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        picked = page._eval(driver.PICK_MENTION_FN % json.dumps(tool_name))
-        if picked.get("picked"):
-            return
-        time.sleep(0.2)
-    raise Blocked("required_tool_not_verified")
-
 def settle_from_db(db, request):
     """Settle any turn whose outcome SQLite already decides, without launching Chrome."""
     validate_request(request)
@@ -523,25 +510,18 @@ def _execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=F
         if not saved and (safe_chat_url(state["url"]) or state.get("userCount")):
             raise Blocked("new_chat_not_empty")
         text = marker + "\n" + prompt_body
-        kb = getattr(getattr(transport, "page", None), "keyboard", None)
-        if tool_name and kb is not None:
-            # Step 1: Type @<tool> and press Shift+Enter so ChatGPT turns it into a live blue pill chip.
+        page.ensure_model_and_effort()
+        if tool_name:
+            kb = getattr(getattr(transport, "page", None), "keyboard", None)
+            if kb is None:
+                raise Blocked("tool_selection_unconfirmed")
+            try:
+                tool_selection.activate(page, kb, tool_name)
+            except Exception as exc:
+                raise Blocked("tool_selection_unconfirmed") from exc
             page._eval(driver.FOCUS_COMPOSER_FN)
-            kb.type("@" + tool_name, delay=30)
-            time.sleep(0.45)
-            picked = page._eval(driver.PICK_MENTION_FN % json.dumps(tool_name))
-            if not picked.get("picked"):
-                kb.press("Shift+Enter")
-            else:
-                time.sleep(0.2)
-                kb.press("Shift+Enter")
-            time.sleep(0.25)
-            # Step 2: Paste/append prompt body, then verify model & effort right before sending.
             typed = page._eval(driver.APPEND_TEXT_FN % json.dumps(text))
-            page.ensure_model_and_effort()
         else:
-            page.ensure_model_and_effort()
-            activate_tool(page, tool_name)
             typed = page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
         # The exact composer check below verifies content; innerText lengths differ for ProseMirror paragraphs.
         if not typed.get("ok"):
@@ -582,6 +562,8 @@ def _execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=F
             if not tool_name and not composer_matches():
                 page._eval(driver.INSERT_TEXT_FN % json.dumps(text))
                 time.sleep(0.5)
+        if tool_name and not tool_selection.selected(page, tool_name).get("selected"):
+            raise Blocked("tool_selection_unconfirmed")
         with db:
             db.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,NULL)",
                        (mid, conv, fingerprint, marker, "pending", saved["url"] if saved else None))

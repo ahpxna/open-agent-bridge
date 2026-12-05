@@ -6,6 +6,16 @@ import { askChatGPT, buildPrompt, chatgptPeer, waitChatGPT } from "../../client/
 import { logChatGPTAnswer, notifyChatGPTSent } from "../../gemini-web/chatgpt-task-wake.js";
 import { resolveMeetingFile } from "./meeting.js";
 
+const TOOLS = new Set(["github", "websearch", "browser"]);
+
+/** The worker selects (and proves) the tool named on the prompt's first line. */
+function withTool(prompt: string, tool?: string): string {
+  if (!tool) return prompt;
+  const name = tool.replace(/^@/, "").toLowerCase();
+  if (!TOOLS.has(name)) throw new Error(`--tool must be one of: ${[...TOOLS].join(", ")}`);
+  return `@${name}\n${prompt}`;
+}
+
 /** `oab gpt "<prompt>" [-f file]...`: ask the ChatGPT peer and print only its answer (token-lean for agents).
  * With `--task <id>` it returns at once; the answer is logged to that TASK in gemini.md and wakes its chair. */
 export function registerGptCommand(program: Command, companyAlias = false): void {
@@ -17,6 +27,7 @@ export function registerGptCommand(program: Command, companyAlias = false): void
     .option("-t, --thread <name>", "shared thread/task-group name (default: current folder name so related tasks reuse one chat)")
     .option("--new", "explicitly start a brand-new ChatGPT chat instead of reusing the project/thread chat")
     .option("--chat <url-or-id>", "bind this thread to an existing ChatGPT chat URL or ID on first use")
+    .option("--tool <name>", "make ChatGPT use one tool: github, websearch or browser (same as a first line '@github')")
     .option("--task <id>", "return at once; log the answer to this gemini.md TASK, which wakes its chair")
     .option("--meeting <path>", "gemini.md for --task (default: this folder's meeting room)")
     .option("-o, --out <path>", "write the answer to a file and print only its size")
@@ -31,7 +42,7 @@ export function registerGptCommand(program: Command, companyAlias = false): void
         const meeting = o.task ? resolveMeetingFile(o.meeting) : undefined;
         const ask = o.waitId
           ? { conversationId: String(o.waitId).split(":")[0], messageId: String(o.waitId).split(":")[1], peer: "" }
-          : await askChatGPT(o.registryUrl, caller, buildPrompt(raw === "-" ? readFileSync(0, "utf8") : raw, o.file), thread, o.chat);
+          : await askChatGPT(o.registryUrl, caller, buildPrompt(withTool(raw === "-" ? readFileSync(0, "utf8") : raw, o.tool), o.file), thread, o.chat);
         if (meeting && !o.waitId) {
           // The asking chat spends nothing on waiting: a detached waiter logs the answer.
           spawn(process.execPath, [process.argv[1], "gpt", "--wait-id", `${ask.conversationId}:${ask.messageId}`,
