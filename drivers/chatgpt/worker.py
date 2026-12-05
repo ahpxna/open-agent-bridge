@@ -814,8 +814,16 @@ def ask_page(pw, port, creation_lock, pause):
         with creation_lock:
             pause.check()
             with ctx.expect_page(timeout=15000) as created:
-                target = session.send("Target.createTarget", {
-                    "url": "about:blank", "newWindow": False, "background": True})["targetId"]
+                spec = {"url": "about:blank", "newWindow": False, "background": True}
+                try:
+                    target = session.send("Target.createTarget", spec)["targetId"]
+                except Exception as exc:
+                    if "no browser is open" not in str(exc):
+                        raise
+                    # Its last window was closed: open the tab in a new minimized window,
+                    # which never shows on screen.
+                    target = session.send("Target.createTarget", {
+                        **spec, "newWindow": True, "windowState": "minimized"})["targetId"]
             page = created.value
             page_session = ctx.new_cdp_session(page)
             try:
