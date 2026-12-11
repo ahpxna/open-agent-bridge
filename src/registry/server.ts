@@ -17,6 +17,7 @@ import { mountControlApi, type ControlOptions } from "./control-api.js";
 import { loadCodexPolicy } from "../gemini-web/codex-policy.js";
 import { clearBatchMark, markBatch, noteForSession, quietNotice } from "../shared/quiet-notes.js";
 import { buildHeldDigest } from "./held-digest.js";
+import { listRuns, loadState, type PieceStatus } from "../pipeline/state.js";
 import { confirmOnMac, formatUserCommand, pickCommandTarget, type UserCommandInput } from "./user-command.js";
 import type { RegistryEvent } from "./events.js";
 import type {
@@ -29,6 +30,11 @@ import type {
   RegistryEntry,
   WakeAttemptReceipt,
 } from "../types/messages.js";
+
+const PIPELINE_STATUSES: PieceStatus[] = [
+  "queued", "sent", "pr_open", "testing", "reviewing", "awaiting_review",
+  "fixing", "ready", "stuck", "merged", "error",
+];
 
 const REGISTRY_PORT = 4999;
 const HEALTH_CHECK_INTERVAL_MS = 60_000;
@@ -438,6 +444,42 @@ export class RegistryServer {
         );
       });
     }
+
+    // Read-only pipeline state consumed by the dashboard's polling view.
+    this.app.get("/api/pipelines", (_req, res) => {
+      const runs = listRuns().flatMap(({ runId, updatedAt }) => {
+        try {
+          const state = loadState(runId);
+          const counts = Object.fromEntries(
+            PIPELINE_STATUSES.map((status) => [status, 0]),
+          ) as Record<PieceStatus, number>;
+          for (const piece of state.pieces) counts[piece.status] += 1;
+          return [{ runId, updatedAt, counts }];
+        } catch {
+          // A run may be removed or become unreadable between listRuns and this read.
+          return [];
+        }
+      });
+      res.json(runs);
+    });
+
+    this.app.get("/api/pipelines/:runId", (req, res) => {
+      const { runId } = req.params;
+      if (!/^[A-Za-z0-9-]+$/.test(runId)) {
+        res.status(404).json({ error: "Pipeline run not found" });
+        return;
+      }
+      try {
+        res.json(loadState(runId));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          res.status(404).json({ error: "Pipeline run not found" });
+          return;
+        }
+        console.error(`[Registry] Pipeline run ${runId} could not be read:`, error);
+        res.status(500).json({ error: "Failed to read pipeline run" });
+      }
+    });
 
     // Register an agent
     this.app.post("/agents", (req, res) => {

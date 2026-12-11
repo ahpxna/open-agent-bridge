@@ -21,6 +21,7 @@ export default defineConfig(({ command }) => ({
     port: 5173,
     proxy: {
       "/agents": "http://localhost:4999",
+      "/api": "http://localhost:4999",
       "/health": "http://localhost:4999",
       "/events": "http://localhost:4999",
       "/ws": {
