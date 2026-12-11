@@ -6,7 +6,7 @@ import type {BossRole, CompanyDebugEvent, CompanyState} from './company-router.j
 import {bossDisplayName, bossRoleToCodexTwin, normalizeBossRole} from './boss-roles.js';
 import {readCompany} from './company-roster.js';
 import type {CodexTwin} from './codex-twins.js';
-import {NativeWorkflow} from './native-workflow.js';
+import {linkedWorktree, NativeWorkflow} from './native-workflow.js';
 import {classifyRegistrationBossRole} from './session-router.js';
 import {discoverMeetingFiles} from './meeting-watch.js';
 
@@ -24,6 +24,8 @@ export interface LiveOfficeAgent {
   roleLabel: string;
   projectName: string;
   projectPath: string;
+  officeProjectPath?: string;
+  verified?: boolean;
   chatId: string;
   online: boolean;
   resting: boolean;
@@ -49,6 +51,44 @@ const UNKNOWN = 'unknown';
 function canonicalProject(path: unknown): string | undefined {
   if (typeof path !== 'string' || !path.trim() || !isAbsolute(path)) return undefined;
   try { return realpathSync(path); } catch { return resolve(path); }
+}
+
+function temporaryProject(path: string, home: string): boolean {
+  return /^(?:\/(?:private\/)?tmp|\/(?:private\/)?var\/folders)(?:\/|$)/.test(path)
+    || /\/(?:\.claude\/worktrees|side-session-notes|scratchpad|scratch-workspaces)(?:\/|$)/.test(path)
+    || (path.startsWith(home + '/') && /^\.codex[^/]*\/worktrees(?:\/|$)/.test(path.slice(home.length + 1)));
+}
+
+function officeProject(path: string, home: string): string | undefined {
+  try {
+    const worktree = linkedWorktree(path);
+    if (worktree) return temporaryProject(worktree.main, home) ? undefined : worktree.main;
+  } catch { /* Worktree metadata may disappear while reading. */ }
+
+  const nested = /\/(?:\.claude\/worktrees|side-session-notes|scratchpad)(?:\/|$)/.exec(path);
+  if (nested) {
+    for (let dir = path.slice(0, nested.index); dir && dir !== dirname(dir); dir = dirname(dir)) {
+      if (temporaryProject(dir, home)) break;
+      try {
+        const worktree = linkedWorktree(dir);
+        if (worktree && !temporaryProject(worktree.main, home)) return worktree.main;
+        if (statSync(join(dir, '.git')).isDirectory()) return dir;
+      } catch { /* No main checkout marker at this level. */ }
+    }
+    return undefined;
+  }
+  return temporaryProject(path, home) ? undefined : path;
+}
+
+function officeSessionKey(agent: LiveOfficeAgent): string {
+  return nonempty(agent.sessionId)
+    ? JSON.stringify([agent.identity ?? null, agent.provider, agent.codexHome ?? agent.codexTwin ?? null, agent.sessionId])
+    : agent.id;
+}
+
+function officeAgentPriority(agent: LiveOfficeAgent, verified: boolean): number {
+  return (verified ? 16 : 0) + (agent.online ? 8 : 0) + (agent.busy ? 4 : 0)
+    + (agent.roleLabel === 'CHAIR' ? 2 : 0) + (agent.agentId ? 1 : 0);
 }
 
 function projectTag(path: string): string {
@@ -97,12 +137,10 @@ export function collectLiveOfficeState(opts: {
 }): {liveAgents: LiveOfficeAgent[]; liveActivity: LiveOfficeEvent[]; activeProjects: string[]} {
   const agents = new Map<string, LiveOfficeAgent>();
   const aliases = new Map<string, Set<string>>();
-  const projects = new Set<string>();
   const resting = new Set(opts.state.resting);
   const explicitIdentity = nonempty(opts.identity) ? opts.identity : undefined;
 
   const track = (agent: LiveOfficeAgent, verifiedIds?: string[]) => {
-    projects.add(agent.projectPath);
     const previous = agents.get(agent.id);
     // IDs only coincide for the same complete tuple (or same source placeholder).
     agents.set(agent.id, previous ? {
@@ -263,7 +301,7 @@ export function collectLiveOfficeState(opts: {
           track({
             id: officeId('verified', identity, project, 'gemini', undefined, routeId),
             name: bossDisplayName('gemini'), kind: 'boss', provider: 'gemini', bossRole: 'gemini',
-            identity, sessionId: routeId,
+            identity,
             roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
             projectName: projectTag(project), projectPath: project, chatId: routeId,
             online: true, resting: resting.has('gemini'), busy: false,
@@ -320,7 +358,7 @@ export function collectLiveOfficeState(opts: {
       id: officeId('configured-chair', explicitIdentity, project, role, undefined, exactId),
       name: bossDisplayName(role), kind: 'boss', provider: role === 'codex-cli' ? 'codex' : role,
       bossRole: role, codexTwin: bossRoleToCodexTwin(role), identity: explicitIdentity,
-      roleLabel: 'CHAIR', projectName: projectTag(project), projectPath: project, chatId: exactId,
+      roleLabel: 'CHAIR', verified: false, projectName: projectTag(project), projectPath: project, chatId: exactId,
       online: false, resting: resting.has(role), busy: false,
       currentTask: 'Configured chair (offline / unverified)',
     });
@@ -386,7 +424,6 @@ export function collectLiveOfficeState(opts: {
   const events: LiveOfficeEvent[] = [];
   const seenEv = new Set<string>();
   const addEvent = (project: string, ev: Omit<LiveOfficeEvent, 'id' | 'projectName' | 'projectPath'>) => {
-    projects.add(project);
     const id = digest([ev.ts, project, ev.from, ev.to, ev.text, ev.source]);
     if (seenEv.has(id)) return;
     seenEv.add(id);
@@ -415,14 +452,19 @@ export function collectLiveOfficeState(opts: {
         for (const it of (data.items ?? []).slice(0, 10)) {
           if (!nonempty(it.conversationId)) continue;
           const id = officeId('batch-conversation', identity, project, 'chatgpt', undefined, it.conversationId);
-          track({
-            id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
-            sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
-            projectName: projectTag(project), projectPath: project,
-            chatId: it.conversationId, online: false, resting: false, busy: stillRunning,
-            currentTask: (stillRunning ? 'Đang chạy lô ' : 'Đã xong lô ') + (data.task ?? '') + ': ' + it.thread,
-          }, identity !== undefined ? [it.conversationId] : undefined);
-          addEvent(project, {ts, from: UNKNOWN, to: identity !== undefined ? id : UNKNOWN, kind: 'handoff',
+          if (stillRunning) {
+            track({
+              id, name: it.thread.slice(0, 14), kind: 'staff', provider: 'chatgpt', identity,
+              sessionId: it.conversationId, roleLabel: 'ChatGPT @github',
+              projectName: projectTag(project), projectPath: project,
+              chatId: it.conversationId, online: false, resting: false, busy: true,
+              currentTask: 'Đang chạy lô ' + (data.task ?? '') + ': ' + it.thread,
+            }, identity !== undefined ? [it.conversationId] : undefined);
+          }
+          const target = stillRunning
+            ? identity !== undefined ? id : UNKNOWN
+            : exact(it.conversationId, project, identity);
+          addEvent(project, {ts, from: UNKNOWN, to: target, kind: 'handoff',
             text: shortText('Phát lô ChatGPT (' + (data.task ?? 'batch') + '): ' + it.thread), source: 'batch'});
         }
       }
@@ -479,20 +521,99 @@ export function collectLiveOfficeState(opts: {
       kind: 'handoff', text: shortText(d.detail), source: 'router'});
   }
 
-  // Preserve short display names for unique basenames; collisions must remain
-  // distinct in the GUI's project selector and on every agent/event.
+  const home = canonicalProject(opts.home) ?? opts.home;
+  const projectPaths = new Map<string, string | undefined>();
+  const known = new Set<string>();
+  for (const agent of agents.values()) {
+    if (agent.kind === 'owner' || projectPaths.has(agent.projectPath)) continue;
+    const project = officeProject(agent.projectPath, home);
+    projectPaths.set(agent.projectPath, project);
+    if (project) known.add(project);
+  }
+
+  // Claude temp paths can contain an encoded project directory. Bind it only
+  // when precisely one project already discovered by the office matches.
+  const encoded = new Map<string, string | null>();
+  for (const project of known) {
+    if (project === home || !project.startsWith(home + '/')) continue;
+    const key = project.replace(/[^A-Za-z0-9-]/g, '-');
+    encoded.set(key, encoded.has(key) ? null : project);
+  }
+
+  const displayProject = (path: string): string | undefined => {
+    const direct = projectPaths.has(path) ? projectPaths.get(path) : officeProject(path, home);
+    if (direct) return direct;
+    const scratch = /^\/(?:private\/)?tmp\/claude-\d+\/(-[^/]+)\//.exec(path);
+    if (scratch) return encoded.get(scratch[1]!) ?? undefined;
+    const nested = /\/(?:side-session-notes|scratchpad)(?:\/|$)/.exec(path);
+    if (nested) {
+      for (let dir = path.slice(0, nested.index); dir && dir !== dirname(dir); dir = dirname(dir)) {
+        if (dir !== home && known.has(dir)) return dir;
+      }
+    }
+    return undefined;
+  };
+
+  const representatives = new Map<string, LiveOfficeAgent>();
+  for (const agent of agents.values()) {
+    const project = agent.kind === 'owner' ? home : displayProject(agent.projectPath);
+    if (!project) continue;
+    const candidate = {...agent, officeProjectPath: project};
+    const key = officeSessionKey(agent);
+    const previous = representatives.get(key);
+    if (!previous ||
+        officeAgentPriority(candidate, aliases.has(candidate.id)) >
+        officeAgentPriority(previous, aliases.has(previous.id))) {
+      representatives.set(key, candidate);
+    }
+  }
+
+  const liveAgents = [...representatives.values()];
+  const byId = new Map(liveAgents.map(agent => [agent.id, agent]));
+  const projects = new Set(liveAgents.flatMap(agent =>
+    agent.kind === 'owner' || !agent.officeProjectPath ? [] : [agent.officeProjectPath]));
+
+  const eventEndpoint = (id: string, project: string): string => {
+    if (byId.has(id)) return id;
+    const source = agents.get(id);
+    if (!source || !aliases.has(id)) return UNKNOWN;
+    const winner = representatives.get(officeSessionKey(source));
+    return winner && aliases.has(winner.id) && winner.bossRole === source.bossRole &&
+      winner.officeProjectPath === project && displayProject(source.projectPath) === project
+      ? winner.id : UNKNOWN;
+  };
+  const retainedActivity = events.flatMap(event => {
+    const project = event.projectPath && displayProject(event.projectPath);
+    if (!project) return [];
+    const from = eventEndpoint(event.from, project);
+    const to = eventEndpoint(event.to, project);
+    if (from === to && from !== UNKNOWN) return [];
+    return [{...event, from, to, projectPath: project}];
+  });
+
+  // History contributes to label disambiguation, never to active project membership.
+  const labelProjects = new Set([
+    ...projects,
+    ...retainedActivity.flatMap(event => event.projectPath ? [event.projectPath] : []),
+  ]);
   const byTag = new Map<string, number>();
-  for (const project of projects) {
+  for (const project of labelProjects) {
     const tag = projectTag(project);
     byTag.set(tag, (byTag.get(tag) ?? 0) + 1);
   }
   const label = (project: string) => (byTag.get(projectTag(project)) ?? 0) > 1 ? project : projectTag(project);
-  for (const a of agents.values()) if (a.kind !== 'owner') a.projectName = label(a.projectPath);
-  for (const ev of events) if (ev.projectPath) ev.projectName = label(ev.projectPath);
-  events.sort((a, b) => b.ts.localeCompare(a.ts));
+  for (const agent of liveAgents) {
+    if (agent.kind !== 'owner' && agent.officeProjectPath) agent.projectName = label(agent.officeProjectPath);
+  }
+
+  const liveActivity = retainedActivity.map(event => ({
+    ...event,
+    projectName: label(event.projectPath ?? event.projectName),
+  }));
+  liveActivity.sort((a, b) => b.ts.localeCompare(a.ts));
   return {
-    liveAgents: [...agents.values()],
-    liveActivity: events.slice(0, opts.limit ?? 30),
+    liveAgents,
+    liveActivity: liveActivity.slice(0, opts.limit ?? 30),
     activeProjects: [...projects].map(label).sort(),
   };
 }
