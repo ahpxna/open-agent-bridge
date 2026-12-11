@@ -19,11 +19,11 @@
         <div class="top-head-left">
           <h2>Ban Giám Đốc ({{ data?.bosses?.length ?? 4 }} Sếp) — Điều khiển</h2>
           <div class="owner-stats">
-            <span class="pill pill--gold">Chair: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
+            <span class="pill pill--gold">Chair: <strong>{{ data?.state?.defaultChair?.role?.toUpperCase() || "—" }}</strong></span>
             <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
               ChatGPT: <strong>{{ data?.chatgptOnline ? "Online" : "Offline" }}</strong>
             </span>
-            <span class="pill">Staff: <strong>{{ data?.state.staff.length ?? 0 }} / {{ data?.state.poolSize ?? 100 }}</strong></span>
+            <span class="pill">Staff: <strong>{{ data?.state?.staff?.length ?? 0 }} / {{ data?.state?.poolSize ?? 100 }}</strong></span>
           </div>
         </div>
         <div class="owner-actions">
@@ -237,12 +237,12 @@
     <!-- TIER 4: 100-BOT STAFF POOL -->
     <section class="section panel">
       <div class="section-head">
-        <h2>Đội Nhân Viên ({{ data?.state.poolSize ?? 100 }} Bot Pool — ChatGPT &amp; Gemini Chat)</h2>
+        <h2>Đội Nhân Viên ({{ data?.state?.poolSize ?? 100 }} Bot Pool — ChatGPT &amp; Gemini Chat)</h2>
         <span class="muted">Xanh lá: đang giữ context dự án · Xám: slot dự phòng sẵn sàng cấp mới</span>
       </div>
       <div class="bot-grid" aria-label="100 bot staff pool">
         <div
-          v-for="slotIndex in (data?.state.poolSize ?? 100)"
+          v-for="slotIndex in (data?.state?.poolSize ?? 100)"
           :key="slotIndex"
           class="bot-cell"
           :class="botCellClass(slotIndex - 1)"
@@ -251,7 +251,7 @@
           {{ slotIndex }}
         </div>
       </div>
-      <div v-if="(data?.state.staff.length ?? 0) > 0" class="staff-table-wrap">
+      <div v-if="(data?.state?.staff?.length ?? 0) > 0" class="staff-table-wrap">
         <table class="staff-table">
           <thead>
             <tr>
@@ -264,13 +264,13 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="s in data?.state.staff ?? []" :key="s.staffId">
+            <tr v-for="s in data?.state?.staff ?? []" :key="s.staffId">
               <td><code>{{ s.staffId }}</code></td>
               <td>{{ s.provider }}</td>
               <td class="mono-sm">{{ shortPath(s.project) }}</td>
               <td><code>{{ s.thread }}</code></td>
-              <td>{{ s.topics.slice(0, 5).join(", ") || "—" }}</td>
-              <td><code>{{ s.lastTools.join(", ") || "—" }}</code></td>
+              <td>{{ s.topics?.slice(0, 5).join(", ") || "—" }}</td>
+              <td><code>{{ s.lastTools?.join(", ") || "—" }}</code></td>
             </tr>
           </tbody>
         </table>
@@ -292,7 +292,7 @@
           <h2>Debug Tập Trung (1 chỗ duy nhất)</h2>
           <span class="muted"><code>runtime/logs/company-router.jsonl</code></span>
         </div>
-        <div v-if="(data?.debug.length ?? 0) === 0" class="muted">Chưa có sự kiện nào.</div>
+        <div v-if="(data?.debug?.length ?? 0) === 0" class="muted">Chưa có sự kiện nào.</div>
         <ul v-else class="debug-list">
           <li v-for="(d, idx) in data?.debug ?? []" :key="idx">
             <span class="debug-ts">{{ d.ts.slice(11, 19) }}</span>
@@ -328,7 +328,7 @@ const directAgentId = ref("");
 const directPrompt = ref("");
 
 const form = reactive({
-  project: "/Users/phanan/AgentBridge",
+  project: "",
   topic: "",
   prefer: "chatgpt",
   task: "",
@@ -336,8 +336,7 @@ const form = reactive({
 });
 
 const projectOptions = computed(() => {
-  const list = data.value?.projects ?? [];
-  return list.length ? list : ["/Users/phanan/AgentBridge", "/Users/phanan/job-apply-os", "/Users/phanan/HackPrinceton"];
+  return data.value?.projects ?? [];
 });
 
 const chatableAgents = computed(() => {
@@ -465,10 +464,11 @@ function botCellClass(idx: number) {
 function botCellTitle(idx: number) {
   const s = data.value?.state?.staff?.[idx];
   if (!s) return `Bot #${idx + 1}: sẵn sàng`;
-  return `${s.staffId} (${s.provider}) · ${shortPath(s.project)} · thread=${s.thread} · topics: ${s.topics.join(", ")}`;
+  return `${s.staffId} (${s.provider}) · ${shortPath(s.project)} · thread=${s.thread} · topics: ${s.topics?.join(", ")}`;
 }
 
 async function load() {
+  if (loading.value) return;
   loading.value = true;
   error.value = "";
   try {

@@ -23,7 +23,7 @@ import {latestCodexRateReading, codexLiveRateLimits, cachedCodexLiveRateLimits} 
 import {readAgyUsageCache, fetchAgyUsage, findAgyBinary} from '../gemini-web/antigravity-run.js';
 import {RegistryClient} from '../client/registry-client.js';
 import {ChannelTransport} from '../client/channel-transport.js';
-import type {AgentRegistration, ChannelMessage} from '../types/messages.js';
+import type {AgentRegistration, ChannelMessage, ChannelConversationSnapshot} from '../types/messages.js';
 import {ControlFiles, assertRegularPath} from './control-files.js';
 import {ControlJournal, type ControlEntry} from './control-journal.js';
 import {ControlServices, SERVICE_NAMES, type ControlExec, type ServiceSchedule} from './control-services.js';
@@ -32,6 +32,7 @@ import {assertNoSecrets, controlBoundary, controlSession, publicValue, sensitive
 export interface ControlOptions {
   home?: string; runtime?: string; source?: string; statePath?: string; registryUrl?: string; profilePath?: string;
   native?: NativeWorkflow; jobs?: GeminiWebStore; router?: SessionRouter;
+  chatgptConversations?: () => ChannelConversationSnapshot[];
   clients?: () => Promise<AgentRegistration[]>; post?: (message: ChannelMessage) => Promise<unknown>;
   exec?: ControlExec; schedule?: ServiceSchedule;
   quota?: () => Promise<unknown>; gatewayModels?: () => Promise<unknown>;
@@ -463,6 +464,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       state,
       clients: allClients,
       debugEvents: debug,
+      chatgptConversations: options.chatgptConversations?.() ?? [],
       identity: 'global',
     });
     return {
@@ -594,7 +596,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     let dispatchError: string | null = null;
     if (match.slot.provider === 'chatgpt') {
       try {
-        dispatch = await askChatGPT(registryUrl, 'company-gui', prompt, match.slot.thread, match.slot.chatUrl);
+        dispatch = await askChatGPT(registryUrl, 'company-gui', prompt, match.slot.thread, match.slot.chatUrl, match.slot.project);
       } catch (e) {
         dispatchError = e instanceof Error ? e.message : String(e);
       }
@@ -717,7 +719,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     if (input.provider === 'chatgpt') {
       const raw = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
       const thread = raw && !raw.startsWith('client-chatgpt-') ? raw.replace(/^gpt-/, '') : (projDir.split('/').pop() || 'owner-chat');
-      const ids = await askChatGPT(registryUrl, 'owner-ui', buildPrompt(enrichPromptWithAutoTool(input.prompt)), thread);
+      const ids = await askChatGPT(registryUrl, 'owner-ui', buildPrompt(enrichPromptWithAutoTool(input.prompt)), thread, undefined, projDir);
       return {ok: true, conversationId: ids.conversationId, messageId: ids.messageId, detail: `Đã gửi tới ChatGPT (${ids.conversationId}).`};
     }
     const rawGem = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();

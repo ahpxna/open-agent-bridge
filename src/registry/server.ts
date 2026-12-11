@@ -424,7 +424,7 @@ export class RegistryServer {
     });
     // The control API parses its own bodies, so it goes before the shared JSON parser.
     if (control) {
-      this.control = mountControlApi(this.app, { registryUrl: `http://localhost:${this.port}`, ...(control === true ? {} : control) });
+      this.control = mountControlApi(this.app, { registryUrl: `http://localhost:${this.port}`, chatgptConversations: () => this.channelStore.chatgptConversations(), ...(control === true ? {} : control) });
     }
     this.app.use(express.json({limit: "1mb"}));
 
