@@ -63,11 +63,10 @@
         :style="{ left: hoverPos.x + 'px', top: hoverPos.y + 'px' }"
       >
         <div class="pa-tt-head">
-          <strong>{{ agentName(hoveredChar) }}</strong>
+          <strong>{{ compactTagText(hoveredChar) }}</strong>
           <span class="pa-tt-proj">{{ hoveredChar.projectName }}</span>
         </div>
         <div class="pa-tt-zone">{{ zoneLabel(hoveredChar.zone) }} · {{ stateLabel(hoveredChar.state) }}</div>
-        <div class="pa-tt-id">Chat ID: <code>{{ hoveredChar.chatId }}</code></div>
         <div class="pa-tt-task">{{ hoveredChar.currentTask }}</div>
       </div>
     </div>
@@ -125,7 +124,7 @@
           </div>
         </template>
         <div v-else class="pa-hint">
-          Bấm vào bất kỳ agent 3D nào (ở <strong>Ban Lãnh Đạo</strong>, <strong>Sàn Nhân Viên</strong>, <strong>☕ Căn Tin</strong> hoặc <strong>💤 Phòng Ngủ Trưa</strong>) để ghim khung Details, chép Chat ID và nhắn riêng. Kéo Sếp thả lên bục <strong>👑 CHAIR</strong> để đổi chủ trì.
+          Bấm vào bất kỳ agent 3D nào (ở phòng dự án, <strong>Kiểm định (QA)</strong>, <strong>Phát triển sản phẩm</strong>, <strong>Marketing sản phẩm</strong>, <strong>☕ Căn Tin</strong> hoặc <strong>💤 Phòng Ngủ Trưa</strong>) để ghim khung Details, chép Chat ID và nhắn riêng. Kéo Sếp thả lên bục <strong>👑 CHAIR</strong> để đổi chủ trì.
         </div>
       </div>
 
@@ -185,6 +184,7 @@ export interface LiveOfficeEvent {
 const props = defineProps<{
   liveAgents: LiveOfficeAgent[];
   liveActivity: LiveOfficeEvent[];
+  projects?: string[];
   activeProjects: string[];
   chatSending?: boolean;
   chatFeedback?: string;
@@ -207,10 +207,7 @@ const emit = defineEmits<{
 }>();
 
 // Ultra-Spacious 3D Isometric Campus Canvas + Perimeter Garden Promenade
-const CANVAS_W = 1200;
-const CANVAS_H = 720;
 const COLS = 42;
-const ROWS = 34;
 const ISO_W = 34;
 const ISO_H = 17;
 const MIN_ZOOM = 0.95;
@@ -295,53 +292,133 @@ const canteenBossCount = computed(() => chars.value.filter(c => c.kind === "boss
 const napBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "nap").length);
 const selectedChar = computed(() => chars.value.find(c => c.id === selectedId.value));
 
-// Spacious 4-Zone Floor Plan Slots (wide gaps so characters & labels never clump)
-// 1. Top Executive Wing (12 prime desks for Gemini & active projects)
-const BOSS_SLOTS: TilePt[] = [
-  { c: 11.5, r: 3.2 }, { c: 16.5, r: 3.2 }, { c: 21.5, r: 3.2 }, { c: 26.5, r: 3.2 }, { c: 31.5, r: 3.2 }, { c: 36.5, r: 3.2 },
-  { c: 11.5, r: 7.8 }, { c: 16.5, r: 7.8 }, { c: 21.5, r: 7.8 }, { c: 26.5, r: 7.8 }, { c: 31.5, r: 7.8 }, { c: 36.5, r: 7.8 },
-];
-// 2. Middle Staff & Batch Wing (14 workstations)
-const STAFF_SLOTS: TilePt[] = [
-  { c: 4.5, r: 13.0 }, { c: 10.0, r: 13.0 }, { c: 15.5, r: 13.0 }, { c: 21.0, r: 13.0 }, { c: 26.5, r: 13.0 }, { c: 32.0, r: 13.0 }, { c: 37.5, r: 13.0 },
-  { c: 4.5, r: 17.5 }, { c: 10.0, r: 17.5 }, { c: 15.5, r: 17.5 }, { c: 21.0, r: 17.5 }, { c: 26.5, r: 17.5 }, { c: 32.0, r: 17.5 }, { c: 37.5, r: 17.5 },
-];
-// 3. Bottom-Left Canteen & Coffee Lounge (12 spacious dining seats)
-const CANTEEN_TABLES: Array<{ c: number; r: number }> = [
-  { c: 7.0, r: 22.8 }, { c: 12.0, r: 22.8 }, { c: 17.0, r: 22.8 },
-  { c: 7.0, r: 26.8 }, { c: 12.0, r: 26.8 }, { c: 17.0, r: 26.8 },
-  { c: 7.0, r: 30.8 }, { c: 12.0, r: 30.8 }, { c: 17.0, r: 30.8 },
-];
-const CANTEEN_SLOTS: TilePt[] = [
-  { c: 7.0, r: 24.0 }, { c: 12.0, r: 24.0 }, { c: 17.0, r: 24.0 },
-  { c: 7.0, r: 28.0 }, { c: 12.0, r: 28.0 }, { c: 17.0, r: 28.0 },
-  { c: 7.0, r: 32.0 }, { c: 12.0, r: 32.0 }, { c: 17.0, r: 32.0 },
-  { c: 3.5, r: 24.5 }, { c: 3.5, r: 28.2 }, { c: 3.5, r: 31.8 },
-];
-// 4. Bottom-Right Nap Room (16 wide 3D beds — generous spacing between every sleeper)
-const NAP_BEDS: TilePt[] = [
-  { c: 24.0, r: 22.4 }, { c: 28.6, r: 22.4 }, { c: 33.2, r: 22.4 }, { c: 37.8, r: 22.4 },
-  { c: 24.0, r: 25.6 }, { c: 28.6, r: 25.6 }, { c: 33.2, r: 25.6 }, { c: 37.8, r: 25.6 },
-  { c: 24.0, r: 28.8 }, { c: 28.6, r: 28.8 }, { c: 33.2, r: 28.8 }, { c: 37.8, r: 28.8 },
-  { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
-];
-// Outer courtyard garden stroll waypoints for resting/canteen bosses
-const GARDEN_WALK_POINTS: TilePt[] = [
-  { c: -1.8, r: 10 }, { c: -1.8, r: 22 }, { c: -1.8, r: 32 },
-  { c: 10, r: 35.8 }, { c: 24, r: 35.8 }, { c: 38, r: 35.8 },
-  { c: 43.8, r: 28 }, { c: 43.8, r: 16 }, { c: 43.8, r: 5 },
-];
-const PLANTS: TilePt[] = [
-  { c: 1.2, r: 1.2 }, { c: 40.5, r: 1.2 }, { c: 1.2, r: 19.2 }, { c: 40.5, r: 19.2 },
-  { c: 1.2, r: 32.8 }, { c: 20.5, r: 32.8 }, { c: 40.5, r: 32.8 },
-  { c: -2.2, r: 4 }, { c: -2.2, r: 17 }, { c: -2.2, r: 30 },
-  { c: 44.2, r: 10 }, { c: 44.2, r: 24 }, { c: 20, r: 36.2 },
-];
+// Dynamic project rooms plus the three permanent product departments.
+const PROJECT_ROOM_COLUMNS = 3;
+const PROJECT_ROOM_START_C = 8.5;
+const ROOM_DEPTH = 6.2;
+const PROJECT_ROOM_ACCENTS = ["#38bdf8", "#818cf8", "#34d399", "#f59e0b", "#e879f9", "#60a5fa"];
+const FIXED_DEPARTMENTS = [
+  { key: "department:qa", label: "Kiểm định (QA)", accent: "#f59e0b" },
+  { key: "department:product-development", label: "Phát triển sản phẩm", accent: "#38bdf8" },
+  { key: "department:product-marketing", label: "Marketing sản phẩm", accent: "#e879f9" },
+] as const;
+
+function normalizeProjectPath(value: string): string {
+  return value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function projectDisplayName(value: string): string {
+  const normalized = value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return normalized.split("/").filter(Boolean).at(-1) || normalized;
+}
+
+const projectRoomCandidates = computed(() => {
+  const agents = props.liveAgents.filter(agent => agent.kind !== "owner");
+  const candidates = [...(props.projects ?? []), ...props.activeProjects, ...agents.map(agent => agent.projectName)];
+  const rooms = new Map<string, { key: string; projectKey: string; label: string }>();
+
+  for (const candidate of candidates) {
+    const value = candidate?.trim();
+    if (!value || /^\/?all$/i.test(value)) continue;
+    const agent = agents.find(item =>
+      normalizeProjectPath(item.projectName) === normalizeProjectPath(value) ||
+      normalizeProjectPath(item.projectPath) === normalizeProjectPath(value),
+    );
+    const projectKey = normalizeProjectPath(agent?.projectPath || value);
+    if (!projectKey || rooms.has(projectKey)) continue;
+    rooms.set(projectKey, {
+      key: "project:" + projectKey,
+      projectKey,
+      label: agent?.projectName || projectDisplayName(value),
+    });
+  }
+
+  for (const agent of agents) {
+    const projectKey = normalizeProjectPath(agent.projectPath || agent.projectName);
+    if (!projectKey || rooms.has(projectKey)) continue;
+    rooms.set(projectKey, {
+      key: "project:" + projectKey,
+      projectKey,
+      label: agent.projectName || projectDisplayName(agent.projectPath),
+    });
+  }
+
+  return [...rooms.values()].sort((a, b) => a.label.localeCompare(b.label));
+});
+
+const departmentRooms = computed(() => [
+  ...projectRoomCandidates.value.map((project, index) => ({
+    ...project,
+    kind: "project" as const,
+    accent: PROJECT_ROOM_ACCENTS[index % PROJECT_ROOM_ACCENTS.length]!,
+  })),
+  ...FIXED_DEPARTMENTS.map(department => ({ ...department, kind: "department" as const })),
+]);
+
+const roomRowCount = computed(() => Math.max(1, Math.ceil(departmentRooms.value.length / PROJECT_ROOM_COLUMNS)));
+const projectFloorDepth = computed(() => roomRowCount.value * ROOM_DEPTH);
+const canteenStart = computed(() => projectFloorDepth.value + 1);
+const ROWS = computed(() => Math.max(34, canteenStart.value + 11));
+const CANVAS_W = computed(() => Math.max(1200, Math.ceil((COLS + ROWS.value) * ISO_W / 2 + 80)));
+const CANVAS_H = computed(() => Math.max(720, Math.ceil(42 + (COLS + ROWS.value) * ISO_H / 2 + 40)));
+
+const roomLayouts = computed(() => {
+  const roomWidth = (COLS - PROJECT_ROOM_START_C) / PROJECT_ROOM_COLUMNS;
+  return departmentRooms.value.map((room, index) => {
+    const column = index % PROJECT_ROOM_COLUMNS;
+    const row = Math.floor(index / PROJECT_ROOM_COLUMNS);
+    const c1 = PROJECT_ROOM_START_C + column * roomWidth + 0.18;
+    const r1 = row * ROOM_DEPTH + 0.2;
+    const c2 = PROJECT_ROOM_START_C + (column + 1) * roomWidth - 0.18;
+    const r2 = (row + 1) * ROOM_DEPTH - 0.2;
+    const deskSlots = Array.from({ length: 12 }, (_, slot) => {
+      const deskColumn = slot % 3;
+      const deskRow = Math.floor(slot / 3);
+      return {
+        c: c1 + 1.4 + deskColumn * ((c2 - c1 - 2.8) / 2),
+        r: r1 + 1.9 + deskRow * 1.15,
+      };
+    });
+    return { ...room, c1, r1, c2, r2, deskSlots };
+  });
+});
+
+const CANTEEN_TABLES = computed(() => {
+  const r = canteenStart.value;
+  return [
+    { c: 7, r: r + 1.8 }, { c: 12, r: r + 1.8 }, { c: 17, r: r + 1.8 },
+    { c: 7, r: r + 5.0 }, { c: 12, r: r + 5.0 }, { c: 17, r: r + 5.0 },
+    { c: 7, r: r + 8.2 }, { c: 12, r: r + 8.2 }, { c: 17, r: r + 8.2 },
+  ];
+});
+
+const NAP_BEDS = computed<TilePt[]>(() => {
+  const r = canteenStart.value;
+  return [
+    { c: 24, r: r + 1.5 }, { c: 28.6, r: r + 1.5 }, { c: 33.2, r: r + 1.5 }, { c: 37.8, r: r + 1.5 },
+    { c: 24, r: r + 3.9 }, { c: 28.6, r: r + 3.9 }, { c: 33.2, r: r + 3.9 }, { c: 37.8, r: r + 3.9 },
+    { c: 24, r: r + 6.3 }, { c: 28.6, r: r + 6.3 }, { c: 33.2, r: r + 6.3 }, { c: 37.8, r: r + 6.3 },
+    { c: 24, r: r + 8.7 }, { c: 28.6, r: r + 8.7 }, { c: 33.2, r: r + 8.7 }, { c: 37.8, r: r + 8.7 },
+  ];
+});
+
+const GARDEN_WALK_POINTS = computed<TilePt[]>(() => [
+  { c: -1.8, r: 10 }, { c: -1.8, r: canteenStart.value + 2 }, { c: -1.8, r: ROWS.value - 2 },
+  { c: 10, r: ROWS.value + 1.8 }, { c: 24, r: ROWS.value + 1.8 }, { c: 38, r: ROWS.value + 1.8 },
+  { c: COLS + 1.8, r: ROWS.value - 3 }, { c: COLS + 1.8, r: 16 }, { c: COLS + 1.8, r: 5 },
+]);
+
+const PLANTS = computed<TilePt[]>(() => [
+  { c: 1.2, r: 1.2 }, { c: COLS - 1.5, r: 1.2 },
+  { c: 1.2, r: ROWS.value - 1.2 }, { c: COLS - 1.5, r: ROWS.value - 1.2 },
+  { c: -2.2, r: 10 }, { c: -2.2, r: canteenStart.value + 4 },
+  { c: COLS + 1.8, r: 10 }, { c: COLS + 1.8, r: canteenStart.value + 5 },
+]);
 
 // Projection helpers: Grid (c, r, z) <-> Canvas Screen (x, y)
 function isoOrigin() {
   return {
-    ox: CANVAS_W * 0.45 + camPan.value.x,
+    ox: CANVAS_W.value / 2 - ((COLS - ROWS.value) * ISO_W) / 4 + camPan.value.x,
     oy: 42 + camPan.value.y,
   };
 }
@@ -436,15 +513,19 @@ function agentName(a: LiveOfficeAgent): string {
 }
 
 function shirtFor(a: LiveOfficeAgent): string {
-  if (a.provider === "codex") {
-    const role = canonicalRole(a);
-    return role === "codex-cli" ? "#ea580c" : role === "codex" ? "#7c3aed" : "#64748b";
-  }
-  if (a.provider === "owner") return "#0f172a";
-  if (a.provider === "gemini") return "#2563eb";
-  if (a.provider === "claude") return "#059669";
-  if (a.provider === "chatgpt") return "#10b981";
-  return "#0ea5e9";
+  if (a.provider === "claude") return "#D97757";
+  if (a.provider === "chatgpt") return "#10A37F";
+  if (a.provider === "codex") return "#0B7A5F";
+  if (a.provider === "gemini" || a.provider === "gemini-chat") return "#4285F4";
+  return "#334155";
+}
+
+function labelColorFor(a: LiveOfficeAgent): string {
+  if (a.provider === "claude") return "#D97757";
+  if (a.provider === "chatgpt") return "#10A37F";
+  if (a.provider === "codex") return "#0B7A5F";
+  if (a.provider === "gemini" || a.provider === "gemini-chat") return "#6A7FE0";
+  return "#cbd5e1";
 }
 
 function bossPlacementPriority(a: LiveOfficeAgent, projectRecency: Map<string, number>): number {
@@ -456,7 +537,7 @@ function bossPlacementPriority(a: LiveOfficeAgent, projectRecency: Map<string, n
   if (a.busy) return 20 + recency;
   if (a.roleLabel === "CHAIR" && isRecent) return 30 + recency;
   if (isRecent) return 80 + recency;
-  // Online Gemini / Codex / Claude of projects not recently touched -> chill in Canteen (while top 2 Gemini stay on Executive floor if room)
+  // Prefer active/recent sessions when assigning seats within each project room.
   if (a.provider === "gemini") return 500;
   return 1000;
 }
@@ -469,8 +550,6 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   props.liveActivity.forEach((ev, idx) => {
     if (ev.projectName && !projectRecency.has(ev.projectName)) projectRecency.set(ev.projectName, idx);
   });
-  const hasRecentActivity = projectRecency.size > 0;
-
   const counts = new Map<string, number>();
   for (const a of list) counts.set(a.id, (counts.get(a.id) ?? 0) + 1);
   const uniqueList = list.filter(a => validEndpointPart(a.id) && counts.get(a.id) === 1);
@@ -516,11 +595,8 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
 
   const staff = uniqueList.filter(a => a.kind === "staff").sort((a, b) => a.id.localeCompare(b.id));
 
-  let bossIdx = 0;
-  let activeGeminiCount = 0;
-  let canteenIdx = 0;
   let napIdx = 0;
-  let staffIdx = 0;
+  const projectSlotCounts = new Map<string, number>();
 
   const place = (a: LiveOfficeAgent, home: TilePt, zone: OfficeZone, seed: number) => {
     const old = prevById.get(a.id);
@@ -568,46 +644,45 @@ function syncRealAgents(list: LiveOfficeAgent[]) {
   };
 
   const napSpot = (idx: number): TilePt => {
-    const base = NAP_BEDS[idx % NAP_BEDS.length]!;
-    const layer = Math.floor(idx / NAP_BEDS.length);
+    const beds = NAP_BEDS.value;
+    const base = beds[idx % beds.length]!;
+    const layer = Math.floor(idx / beds.length);
     return layer === 0 ? base : { c: base.c + layer * 0.9, r: base.r + layer * 0.35 };
+  };
+
+  const placeInProjectRoom = (a: LiveOfficeAgent, seed: number) => {
+    const projectKey = normalizeProjectPath(a.projectPath || a.projectName);
+    const room = roomLayouts.value.find(item =>
+      item.kind === "project" && item.projectKey === projectKey,
+    ) ?? roomLayouts.value.find(item =>
+      item.kind === "project" && item.label === a.projectName,
+    );
+    if (!room) {
+      place(a, { c: 13, r: 3.5 }, "office", seed);
+      return;
+    }
+    const slotIndex = projectSlotCounts.get(room.key) ?? 0;
+    projectSlotCounts.set(room.key, slotIndex + 1);
+    const slot = room.deskSlots[slotIndex % room.deskSlots.length]!;
+    const overflow = Math.floor(slotIndex / room.deskSlots.length);
+    const home = overflow === 0
+      ? slot
+      : { c: slot.c + (overflow % 2) * 0.2, r: slot.r + Math.floor(overflow / 2) * 0.3 };
+    place(a, home, "office", seed + slotIndex);
   };
 
   for (const a of owners) place(a, { c: 4, r: 3.8 }, "office", 0);
 
   for (const a of bosses) {
-    const isRecent = projectRecency.has(a.projectName);
-    const shouldNap = a.resting || (!a.online && !a.busy);
-    // Keep recently active bosses + at least 1 Gemini on the Executive Floor;
-    // send bosses of untouched projects to Canteen (if online) or Nap Room (if resting/offline).
-    const keepGeminiOnFloor = a.provider === "gemini" && (isRecent || activeGeminiCount < 2);
-    const shouldCanteen = !shouldNap && (
-      (hasRecentActivity && !isRecent && !keepGeminiOnFloor && !a.busy) ||
-      bossIdx >= BOSS_SLOTS.length
-    );
-
-    if (shouldNap) {
+    if (a.resting || (!a.online && !a.busy)) {
       place(a, napSpot(napIdx), "nap", napIdx + 10);
       napIdx += 1;
-    } else if (shouldCanteen) {
-      if (canteenIdx < CANTEEN_SLOTS.length) {
-        place(a, CANTEEN_SLOTS[canteenIdx]!, "canteen", canteenIdx + 20);
-        canteenIdx += 1;
-      } else {
-        place(a, napSpot(napIdx), "nap", napIdx + 10);
-        napIdx += 1;
-      }
     } else {
-      place(a, BOSS_SLOTS[bossIdx]!, "office", bossIdx + 1);
-      bossIdx += 1;
-      if (a.provider === "gemini") activeGeminiCount += 1;
+      placeInProjectRoom(a, napIdx + 1);
     }
   }
 
-  for (const a of staff) {
-    place(a, STAFF_SLOTS[staffIdx % STAFF_SLOTS.length]!, "office", staffIdx + 30);
-    staffIdx += 1;
-  }
+  for (const a of staff) placeInProjectRoom(a, napIdx + 30);
 
   const current = (old: OfficeChar | null | undefined) =>
     old ? next.find(c => sameBinding(c, old)) : undefined;
@@ -637,7 +712,7 @@ function animateRealEvent(ev: LiveOfficeEvent) {
   const from = resolveChar(ev.from);
   const to = resolveChar(ev.to);
   if (!from || !to || from.id === to.id || from.resting) return;
-  from.path = [{ c: to.c, r: Math.min(ROWS - 1.5, to.r + 1.1) }];
+  from.path = [{ c: to.c, r: Math.min(ROWS.value - 1.5, to.r + 1.1) }];
   from.state = ev.kind === "handoff" ? "handoff" : "walk";
   from.targetId = to.id;
   from.pendingMode = ev.kind;
@@ -652,7 +727,7 @@ function shortActor(id: string): string {
 }
 
 function zoneLabel(z: OfficeZone): string {
-  return z === "office" ? "🏢 Ban Lãnh Đạo" : z === "canteen" ? "☕ Căn Tin & Cà Phê" : "💤 Phòng Ngủ Trưa";
+  return z === "office" ? "🏢 Phòng dự án" : z === "canteen" ? "☕ Căn Tin & Cà Phê" : "💤 Phòng Ngủ Trưa";
 }
 
 function stateLabel(st: CharState): string {
@@ -873,7 +948,8 @@ function stepAnimation() {
       }
     } else if (c.kind === "boss" && (c.zone === "canteen" || c.zone === "nap") && !c.resting && simTick % 160 === (c.animFrame % 160) && Math.random() < 0.18) {
       // Occasional peaceful stroll around the outer garden promenade & back
-      const wp = GARDEN_WALK_POINTS[(simTick + c.animFrame) % GARDEN_WALK_POINTS.length]!;
+      const waypoints = GARDEN_WALK_POINTS.value;
+      const wp = waypoints[(simTick + c.animFrame) % waypoints.length]!;
       c.path = [wp];
       c.state = "walk";
       c.pendingMode = "return";
@@ -950,6 +1026,30 @@ function draw3DDesk(ctx: CanvasRenderingContext2D, c: number, r: number, w = 2.0
   drawIsoBox(ctx, c - 0.35, r - 0.95, 0.7, 0.2, 8, 10, "#1e293b", "#0f172a", (simTick >> 3) % 2 === 0 ? accent : "#22d3ee");
 }
 
+function drawDepartmentSign(ctx: CanvasRenderingContext2D, room: {
+  label: string;
+  accent: string;
+  c1: number;
+  r1: number;
+  c2: number;
+}) {
+  const text = room.label.length > 24 ? room.label.slice(0, 23) + "…" : room.label;
+  const point = toIso((room.c1 + room.c2) / 2, room.r1 + 0.62, 23);
+  const scale = camZoom.value;
+  ctx.font = "bold " + Math.max(8, Math.round(9 * Math.sqrt(scale))) + "px sans-serif";
+  const width = ctx.measureText(text).width + 16 * scale;
+  const height = 18 * scale;
+  ctx.fillStyle = "rgba(15, 23, 42, 0.96)";
+  ctx.fillRect(point.x - width / 2, point.y - height, width, height);
+  ctx.strokeStyle = room.accent;
+  ctx.lineWidth = 1.2 * scale;
+  ctx.strokeRect(point.x - width / 2, point.y - height, width, height);
+  ctx.fillStyle = room.accent;
+  ctx.textAlign = "center";
+  ctx.fillText(text, point.x, point.y - 4 * scale);
+  ctx.textAlign = "left";
+}
+
 function draw3DCanteenTable(ctx: CanvasRenderingContext2D, c: number, r: number) {
   drawIsoBox(ctx, c - 1.0, r - 0.65, 2.0, 1.1, 9, 0, "#d97706", "#9a3412", "#7c2d12");
   // Lunch tray & coffee cup
@@ -967,19 +1067,19 @@ function draw3DNapBed(ctx: CanvasRenderingContext2D, c: number, r: number) {
 }
 
 function draw3DCoffeeBar(ctx: CanvasRenderingContext2D) {
-  // Espresso counter in Canteen (c=1.8..4.8, r=21.2..22.3)
-  drawIsoBox(ctx, 1.8, 21.2, 3.0, 1.1, 12, 0, "#b45309", "#78350f", "#5c2708");
+  const r = canteenStart.value + 0.2;
+  drawIsoBox(ctx, 1.8, r, 3.0, 1.1, 12, 0, "#b45309", "#78350f", "#5c2708");
   // Espresso machine
-  drawIsoBox(ctx, 2.2, 21.35, 0.9, 0.7, 8, 12, "#475569", "#1e293b", "#334155");
+  drawIsoBox(ctx, 2.2, r + 0.15, 0.9, 0.7, 8, 12, "#475569", "#1e293b", "#334155");
   // Steam puffs
   const st = (simTick >> 3) % 3;
-  const sp = toIso(2.65, 21.65, 22 + st * 3);
+  const sp = toIso(2.65, r + 0.45, 22 + st * 3);
   ctx.fillStyle = "rgba(226, 232, 240, 0.6)";
   ctx.beginPath();
   ctx.arc(sp.x, sp.y, 2.5 * camZoom.value, 0, Math.PI * 2);
   ctx.fill();
   // Water cooler
-  drawIsoBox(ctx, 3.8, 21.4, 0.6, 0.6, 9, 12, "#38bdf8", "#0284c7", "#0369a1");
+  drawIsoBox(ctx, 3.8, r + 0.2, 0.6, 0.6, 9, 12, "#38bdf8", "#0284c7", "#0369a1");
 }
 
 function draw3DPlant(ctx: CanvasRenderingContext2D, p: TilePt) {
@@ -1017,13 +1117,22 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
   const px = pt.x;
   const py = pt.y + bob;
 
+  // Brand-coloured outfit; Gemini uses its blue-to-violet brand gradient.
+  let outfitFill: string | CanvasGradient = c.shirt;
+  if (c.provider === "gemini" || c.provider === "gemini-chat") {
+    const gradient = ctx.createLinearGradient(px - 6.5 * s, py - 25 * s, px + 6.5 * s, py - 5 * s);
+    gradient.addColorStop(0, "#4285F4");
+    gradient.addColorStop(1, "#9B72CB");
+    outfitFill = gradient;
+  }
+
   // 3D voxel-style torso + legs
-  ctx.fillStyle = "#0f172a";
+  ctx.fillStyle = outfitFill;
   ctx.fillRect(px - 4.5 * s, py - 6 * s, 3.5 * s, 7 * s);
   ctx.fillRect(px + 1 * s, py - 6 * s, 3.5 * s, 7 * s);
 
   // Shirt body (left/right 3D shading)
-  ctx.fillStyle = c.shirt;
+  ctx.fillStyle = outfitFill;
   ctx.fillRect(px - 6.5 * s, py - 15 * s, 13 * s, 10 * s);
   ctx.fillStyle = "rgba(0,0,0,0.22)";
   ctx.fillRect(px, py - 15 * s, 6.5 * s, 10 * s);
@@ -1073,15 +1182,33 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
 
 function compactTagText(c: OfficeChar): string {
   if (c.kind === "owner") return c.name;
-  const proj = c.projectName.replace(/^\//, "");
-  if (camZoom.value >= 1.5 || c.id === selectedId.value || hoveredChar.value?.id === c.id) {
-    return `${agentName(c)} · ${proj}`.slice(0, 26);
+  const genericTitle = /^(?:offline|configured chair|lane(?: identity| home)? unavailable|sẵn sàng nhận việc|đang chờ lệnh tại|đang chạy lô|đã xong lô|gemini task boss|gemini task \(|claude boss|chatgpt @github)/i;
+  let title = (c.currentTask || "").trim().replace(/^(?:task|title)\s*:\s*/i, "");
+  if (genericTitle.test(title)) title = "";
+  for (const detail of [c.projectName, c.projectPath]) {
+    if (detail) title = title.replaceAll(detail, " ");
   }
-  const roleShort = c.provider === "gemini" ? "Gem"
-    : c.provider === "claude" ? "Cla"
-    : c.provider === "codex" ? (canonicalRole(c) === "codex-cli" ? "CLI" : "Cdx")
-    : "GPT";
-  return `${roleShort}·${proj.slice(0, 11)}`;
+  const clean = (value: string) => value
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/\b(?:claude|codex(?:\s+(?:desktop|cli))?|gemini|chatgpt)\b/gi, " ")
+    .replace(/\b(?:session|chat|thread|agent)[_-]?id\s*[:#=]?\s*[\w-]+\b/gi, " ")
+    .replace(/\b(?:session|chat|thread|agent)\s*[:#=]?\s*[\w-]+\b/gi, " ")
+    .replace(/\b(?:id|uuid|session|chat|thread)(?:[_-]?id)?\s*[:#=]\s*[\w-]+\b/gi, " ")
+    .replace(/(?:^|\s)#\d+\b/g, " ")
+    .replace(/\b(?:bot|client|agent|session|chat|thread)[-_][a-z0-9_-]+\b/gi, " ")
+    .replace(/\b(?:unresolved|unverified|desktop|cli|peer|staff)\b/gi, " ")
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, " ")
+    .replace(/\b[0-9a-f]{16,}\b/gi, " ")
+    .replace(/\b\d+\b/g, " ")
+    .replace(/\b[a-z0-9_-]{16,}\b/gi, " ")
+    .replace(/[|·•()[\]{}]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  let label = clean(title);
+  if (!label) label = clean(c.name);
+  if (!label) label = clean(projectDisplayName(c.projectName || c.projectPath || "Agent"));
+  if (!label) label = "Agent";
+  return label.length > 18 ? label.slice(0, 17).trimEnd() + "…" : label;
 }
 
 function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[]) {
@@ -1109,8 +1236,8 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
     const th = fontSize + 5;
     const anchorX = c.screenX;
     const anchorY = c.screenY - 34 * s;
-    const clampX = (v: number) => Math.max(6, Math.min(CANVAS_W - tw - 6, v));
-    const clampY = (v: number) => Math.max(6, Math.min(CANVAS_H - th - 6, v));
+    const clampX = (v: number) => Math.max(6, Math.min(CANVAS_W.value - tw - 6, v));
+    const clampY = (v: number) => Math.max(6, Math.min(CANVAS_H.value - th - 6, v));
     let bx = clampX(anchorX - tw / 2);
     let by = clampY(anchorY - th / 2);
     let nudged = false;
@@ -1150,13 +1277,10 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
     const isFocus = c.id === selectedId.value || hoveredChar.value?.id === c.id;
     ctx.fillStyle = isFocus ? "rgba(15, 23, 42, 0.96)" : "rgba(15, 23, 42, 0.85)";
     ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
-    ctx.strokeStyle = isFocus ? "#fbbf24"
-      : c.provider === "gemini" ? "rgba(59,130,246,0.75)"
-      : c.provider === "claude" ? "rgba(16,185,129,0.75)"
-      : c.crown ? "rgba(251,191,36,0.8)" : "rgba(148,163,184,0.35)";
+    ctx.strokeStyle = isFocus ? "#fbbf24" : labelColorFor(c);
     ctx.lineWidth = isFocus ? 1.5 : 1;
     ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
-    ctx.fillStyle = c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : "#f1f5f9";
+    ctx.fillStyle = labelColorFor(c);
     ctx.textAlign = "center";
     ctx.fillText(text, rect.x + rect.w / 2, rect.y + rect.h - 3.5);
     ctx.textAlign = "left";
@@ -1168,7 +1292,7 @@ function drawBubble(ctx: CanvasRenderingContext2D, c: OfficeChar) {
   const text = c.bubble.text.slice(0, 34);
   ctx.font = "bold 9px sans-serif";
   const tw = Math.max(52, ctx.measureText(text).width + 12);
-  const bx = Math.max(8, Math.min(CANVAS_W - tw - 8, Math.round(c.screenX - tw / 2)));
+  const bx = Math.max(8, Math.min(CANVAS_W.value - tw - 8, Math.round(c.screenX - tw / 2)));
   const by = Math.max(8, Math.round(c.screenY - 62 * camZoom.value));
   ctx.fillStyle = c.bubble.tone === "handoff" ? "#fef3c7" : "#f8fafc";
   ctx.strokeStyle = c.bubble.tone === "handoff" ? "#d97706" : "#334155";
@@ -1188,53 +1312,55 @@ function renderOffice() {
   if (!ctx) return;
 
   // Deep studio backdrop
-  const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
+  const canvasWidth = CANVAS_W.value;
+  const canvasHeight = CANVAS_H.value;
+  const grad = ctx.createLinearGradient(0, 0, 0, canvasHeight);
   grad.addColorStop(0, "#0b1220");
   grad.addColorStop(1, "#0f1b2d");
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+  ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
   // Outer Courtyard Garden Promenade (walking path around the campus for resting bosses)
-  drawIsoBox(ctx, -3.5, -2.5, COLS + 8.5, ROWS + 7.0, 6, -14, "#132a24", "#0a1a16", "#0e221d");
-  drawIsoQuad(ctx, -2.6, -1.6, COLS + 4.0, ROWS + 3.6, -7.8, "#1c2e2c", "rgba(52,211,153,0.18)");
+  drawIsoBox(ctx, -3.5, -2.5, COLS + 8.5, ROWS.value + 7.0, 6, -14, "#132a24", "#0a1a16", "#0e221d");
+  drawIsoQuad(ctx, -2.6, -1.6, COLS + 4.0, ROWS.value + 3.6, -7.8, "#1c2e2c", "rgba(52,211,153,0.18)");
 
   // Main Building 3D Base Slab
-  drawIsoBox(ctx, 0, 0, COLS, ROWS, 8, -8, "#1e293b", "#0f172a", "#172033");
+  drawIsoBox(ctx, 0, 0, COLS, ROWS.value, 8, -8, "#1e293b", "#0f172a", "#172033");
 
-  // 4 Distinct Spacious Zone Floors
-  // 1. Executive Active Wing
-  drawIsoQuad(ctx, 0.4, 0.4, COLS - 0.4, 10.2, 0, "#1e293b", "rgba(148,163,184,0.18)");
-  // 2. Staff & Parallel Batch Wing
-  drawIsoQuad(ctx, 0.4, 10.8, COLS - 0.4, 19.6, 0, "#162033", "rgba(56,189,248,0.16)");
-  // 3. Canteen & Coffee Lounge (Bottom-Left)
-  drawIsoQuad(ctx, 0.4, 20.2, 20.8, ROWS - 0.4, 0, "#261f2f", "rgba(251,191,36,0.22)");
-  // 4. Nap Room (Bottom-Right)
-  drawIsoQuad(ctx, 21.4, 20.2, COLS - 0.4, ROWS - 0.4, 0, "#1a1b38", "rgba(147,197,253,0.22)");
+  // Project rooms and permanent departments occupy the main floor.
+  drawIsoQuad(ctx, 0.4, 0.4, 8.1, 8.2, 0, "#29243a", "rgba(251,191,36,0.3)");
+  for (const room of roomLayouts.value) {
+    drawIsoQuad(
+      ctx, room.c1, room.r1, room.c2, room.r2, 0,
+      room.kind === "project" ? "#17283a" : "#242238",
+      room.accent,
+      1.1,
+    );
+  }
+
+  // Canteen and nap rooms remain separate from project seating.
+  drawIsoQuad(ctx, 0.4, canteenStart.value, 20.8, ROWS.value - 0.4, 0, "#261f2f", "rgba(251,191,36,0.22)");
+  drawIsoQuad(ctx, 21.4, canteenStart.value, COLS - 0.4, ROWS.value - 0.4, 0, "#1a1b38", "rgba(147,197,253,0.22)");
 
   // Subtle isometric floor grid lines
   ctx.strokeStyle = "rgba(148,163,184,0.055)";
   ctx.lineWidth = 1;
   for (let c = 2; c < COLS; c += 2) {
-    const a = toIso(c, 0, 0), b = toIso(c, ROWS, 0);
+    const a = toIso(c, 0, 0), b = toIso(c, ROWS.value, 0);
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
   }
-  for (let r = 2; r < ROWS; r += 2) {
+  for (let r = 2; r < ROWS.value; r += 2) {
     const a = toIso(0, r, 0), b = toIso(COLS, r, 0);
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
   }
 
   // Back 3D Architectural Walls
   drawIsoBox(ctx, 0, 0, COLS, 0.45, 22, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 0, 0, 0.45, ROWS, 22, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 0, 0, 0.45, ROWS.value, 22, 0, "#475569", "#334155", "#1e293b");
 
-  // Low glass/slate interior 3D room dividers with wide doorways
-  drawIsoBox(ctx, 0.5, 10.3, 15, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 20.0, 10.3, 21.5, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 0.5, 19.7, 15, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 20.0, 19.7, 21.5, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  // Divider between Canteen and Nap Room
-  drawIsoBox(ctx, 20.9, 20.2, 0.35, 4.5, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 20.9, 28.0, 0.35, 5.5, 10, 0, "#475569", "#334155", "#1e293b");
+  // Interior divider between the two recreation rooms.
+  drawIsoBox(ctx, 20.9, canteenStart.value, 0.35, 4.5, 10, 0, "#475569", "#334155", "#1e293b");
+  drawIsoBox(ctx, 20.9, canteenStart.value + 7.0, 0.35, 4.0, 10, 0, "#475569", "#334155", "#1e293b");
 
   // 👑 Golden 3D Chair Throne Dais (drag-and-drop target)
   const glowFill = dragChar.value
@@ -1254,30 +1380,31 @@ function renderOffice() {
     ctx.fillText(text, p.x, p.y);
   };
   labelAt(1.8, 7.1, dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR THRONE", "#fbbf24");
-  labelAt(11.5, 1.3, "🏢 BAN LANH DAO ACTIVE (GEMINI / CHAIR / ACTIVE)", "rgba(251, 191, 36, 0.88)");
-  labelAt(2.2, 11.7, "⚡ SAN NHAN VIEN & BATCH (CHATGPT / GEMINI CHAT)", "rgba(125, 211, 252, 0.85)");
-  labelAt(1.8, 21.0, "☕ CAN TIN & CA PHE (DU AN IT DUNG)", "rgba(252, 211, 77, 0.9)");
-  labelAt(22.5, 21.0, "💤 PHONG NGU TRUA (CLAUDE / CODEX / SEP NGHI)", "rgba(147, 197, 253, 0.9)");
+  labelAt(1.8, canteenStart.value + 0.9, "☕ CAN TIN & CA PHE", "rgba(252, 211, 77, 0.9)");
+  labelAt(22.5, canteenStart.value + 0.9, "💤 PHONG NGU TRUA", "rgba(147, 197, 253, 0.9)");
+  for (const room of roomLayouts.value) drawDepartmentSign(ctx, room);
 
   // Draw 3D Furniture sorted by isometric depth (c + r)
   type Drawable = { depth: number; draw: () => void };
   const scene: Drawable[] = [];
 
-  for (const s of BOSS_SLOTS) {
-    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 2.2, "#60a5fa") });
+  for (const room of roomLayouts.value) {
+    for (const desk of room.deskSlots) {
+      scene.push({
+        depth: desk.c + desk.r - 0.6,
+        draw: () => draw3DDesk(ctx, desk.c, desk.r, 1.5, room.accent),
+      });
+    }
   }
-  for (const s of STAFF_SLOTS) {
-    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 1.8, "#34d399") });
+  scene.push({ depth: 2.9 + canteenStart.value + 0.9, draw: () => draw3DCoffeeBar(ctx) });
+  for (const table of CANTEEN_TABLES.value) {
+    scene.push({ depth: table.c + table.r, draw: () => draw3DCanteenTable(ctx, table.c, table.r) });
   }
-  scene.push({ depth: 2.9 + 17.9, draw: () => draw3DCoffeeBar(ctx) });
-  for (const t of CANTEEN_TABLES) {
-    scene.push({ depth: t.c + t.r, draw: () => draw3DCanteenTable(ctx, t.c, t.r) });
+  for (const bed of NAP_BEDS.value) {
+    scene.push({ depth: bed.c + bed.r - 0.15, draw: () => draw3DNapBed(ctx, bed.c, bed.r) });
   }
-  for (const b of NAP_BEDS) {
-    scene.push({ depth: b.c + b.r - 0.15, draw: () => draw3DNapBed(ctx, b.c, b.r) });
-  }
-  for (const p of PLANTS) {
-    scene.push({ depth: p.c + p.r, draw: () => draw3DPlant(ctx, p) });
+  for (const plant of PLANTS.value) {
+    scene.push({ depth: plant.c + plant.r, draw: () => draw3DPlant(ctx, plant) });
   }
 
   for (const ch of visibleChars.value) {
@@ -1321,6 +1448,8 @@ onMounted(() => {
 });
 
 watch(() => props.liveAgents, (list) => { syncRealAgents(list); }, { deep: true });
+watch(() => props.projects, () => { syncRealAgents(props.liveAgents); }, { deep: true });
+watch(() => props.activeProjects, () => { syncRealAgents(props.liveAgents); }, { deep: true });
 
 watch(() => props.liveActivity, (list) => {
   syncRealAgents(props.liveAgents);
@@ -1366,8 +1495,6 @@ onBeforeUnmount(() => {
 .pa-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 3px; }
 .pa-tt-proj { font-family: monospace; font-size: 0.7rem; color: #6ee7b7; font-weight: 700; }
 .pa-tt-zone { font-size: 0.7rem; color: #fde68a; margin-bottom: 3px; }
-.pa-tt-id { margin-bottom: 3px; word-break: break-all; }
-.pa-tt-id code { color: #fde68a; font-size: 0.72rem; }
 .pa-tt-task { opacity: 0.8; font-size: 0.72rem; }
 .pa-bottom { display: grid; grid-template-columns: 1.25fr 1.15fr; gap: 10px; }
 @media (max-width: 820px) { .pa-bottom { grid-template-columns: 1fr; } }

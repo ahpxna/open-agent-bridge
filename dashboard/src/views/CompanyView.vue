@@ -124,6 +124,7 @@
       <CompanyOffice2D
         :live-agents="data?.liveAgents ?? []"
         :live-activity="data?.liveActivity ?? []"
+        :projects="data?.projects ?? []"
         :active-projects="data?.activeProjects ?? []"
         :chat-sending="chatSending"
         :chat-feedback="chatFeedback"
