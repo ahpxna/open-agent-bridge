@@ -1,86 +1,53 @@
 <template>
   <div class="pa-office">
     <div class="pa-toolbar">
-      <div class="pa-title-wrap">
-        <span class="pa-title">🏢 3D Isometric Agents Office (Trực tiếp 100% từ Bridge)</span>
-        <span class="pa-badge">{{ liveAgentCount }} agent · {{ activeBossCount }} sếp làm · {{ canteenBossCount }} căn tin · {{ napBossCount }} ngủ trưa</span>
+      <div class="pa-filter-group">
+        <button v-for="f in FILTERS" :key="f.id" class="pa-pill-btn" :aria-pressed="activeFilter === f.id"
+                @click="activeFilter = f.id">{{ f.label }}</button>
       </div>
       <div class="pa-controls">
-        <div class="pa-filter-group">
-          <button
-            v-for="f in FILTERS"
-            :key="f.id"
-            class="pa-pill-btn"
-            :class="{ 'pa-pill-btn--on': activeFilter === f.id }"
-            @click="activeFilter = f.id"
-          >
-            {{ f.label }}
-          </button>
-        </div>
-        <div class="pa-zoom-group">
-          <button
-            v-if="hiddenCodexCount > 0"
-            class="pa-pill-btn"
-            :class="{ 'pa-pill-btn--on': showAllCodex }"
-            title="Bật/tắt các phiên Codex offline/trùng lặp cũ"
-            @click="toggleShowAllCodex"
-          >
-            {{ showAllCodex ? 'Gọn Codex' : `Hiện +${hiddenCodexCount} Codex cũ` }}
-          </button>
-          <button class="pa-btn-sm" title="Thu nhỏ" @click="adjustZoom(-0.15)">−</button>
-          <span class="pa-zoom-val">{{ Math.round(camZoom * 100) }}%</span>
-          <button class="pa-btn-sm" title="Phóng to" @click="adjustZoom(0.15)">+</button>
-          <button class="pa-btn-sm" title="Về góc nhìn chuẩn" @click="resetCamera">Reset 3D</button>
-        </div>
+        <select v-model="project" aria-label="Lọc dự án">
+          <option value="">Tất cả dự án</option>
+          <option v-for="p in props.activeProjects" :key="p" :value="p">{{ p }}</option>
+        </select>
+        <label><input type="checkbox" v-model="includeOffline" /> Hiện ngoại tuyến</label>
       </div>
     </div>
-
-    <div class="pa-subbar">
-      <div class="pa-proj-list">
-        <span v-for="p in props.activeProjects" :key="p" class="pa-proj-pill">{{ p }}</span>
-      </div>
-      <div class="pa-live-dot">
-        <i class="dot-pulse" /> Kéo nền để xoay/dịch góc 3D · Cuộn chuột để Zoom · Kéo Sếp thả vào 👑 CHAIR để đổi chủ trì
-      </div>
-    </div>
-
-    <div class="pa-stage" @mouseleave="onStageLeave">
-      <canvas
-        ref="canvasRef"
-        :width="CANVAS_W"
-        :height="CANVAS_H"
-        class="pa-canvas"
-        :class="{ 'pa-canvas--dragging': !!dragChar, 'pa-canvas--panning': isPanning }"
-        @mousedown="onCanvasDown"
-        @mousemove="onCanvasMove"
-        @mouseup="onCanvasUp"
-        @wheel.prevent="onCanvasWheel"
-      />
-      <!-- Hover tooltip showing exact Chat ID & /<project> (hidden while dragging) -->
-      <div
-        v-if="hoveredChar && !dragChar"
-        class="pa-tooltip"
-        :style="{ left: hoverPos.x + 'px', top: hoverPos.y + 'px' }"
-      >
-        <div class="pa-tt-head">
-          <strong>{{ agentName(hoveredChar) }}</strong>
-          <span class="pa-tt-proj">{{ hoveredChar.projectName }}</span>
+    <div class="office-grid">
+      <div class="pa-stage">
+        <canvas ref="canvasRef" class="pa-canvas" aria-label="Bản đồ văn phòng. Chọn nhân viên trong danh sách để xem chi tiết."
+          :class="{ 'pa-canvas--dragging': !!dragChar || isPanning }"
+          @pointerdown="onCanvasDown" @pointermove="onCanvasMove" @pointerup="onCanvasUp"
+          @pointercancel="cancelPointer" @lostpointercapture="cancelPointer" @pointerleave="hoveredChar = null"
+          @contextmenu.prevent @wheel.prevent="onCanvasWheel" />
+        <div class="map-legend">
+          <span><i/>{{ visibleChars.filter(c => c.kind !== 'owner').length }} nhân vật</span>
+          <span v-if="groupedCount">{{ groupedCount }} phiên gộp</span>
         </div>
-        <div class="pa-tt-zone">{{ zoneLabel(hoveredChar.zone) }} · {{ stateLabel(hoveredChar.state) }}</div>
-        <div class="pa-tt-id">Chat ID: <code>{{ hoveredChar.chatId }}</code></div>
-        <div class="pa-tt-task">{{ hoveredChar.currentTask }}</div>
+        <div class="map-tools">
+          <button title="Thu nhỏ" aria-label="Thu nhỏ" @click="adjustZoom(-0.15)">−</button>
+          <button title="Vừa màn hình" @click="resetCamera">{{ Math.round(camZoom / FIT_ZOOM * 100) }}%</button>
+          <button title="Phóng to" aria-label="Phóng to" @click="adjustZoom(0.15)">+</button>
+        </div>
+        <div v-if="hoveredChar && !dragChar && !isPanning" class="pa-tooltip"
+             :style="{ left: hoverPos.x + 'px', top: hoverPos.y + 'px' }">
+          <strong>{{ agentName(hoveredChar) }}</strong> · {{ hoveredChar.projectName }}
+          <div class="pa-tt-zone">{{ zoneLabel(zoneAt(hoveredChar)) }} · {{ presence(hoveredChar) }}</div>
+          <div class="pa-tt-task">{{ hoveredChar.currentTask }}</div>
+        </div>
+        <div class="map-footer">
+          <span aria-live="polite">{{ dragChar ? dragHint : 'Giữ và kéo để xếp chỗ · Kéo nền để di chuyển' }}</span>
+          <button v-if="pinned.size" @click="resetSeats">Xếp lại chỗ</button>
+          <button @click="roaming = !roaming" :aria-pressed="roaming">{{ roaming ? 'Dừng đi dạo' : 'Cho đi dạo' }}</button>
+        </div>
       </div>
-    </div>
-
-    <!-- Sticky Agent Details + Direct Private Chat + Real Bridge Activity Feed -->
-    <div class="pa-bottom">
-      <div class="pa-inspector" :class="{ 'pa-inspector--pinned': !!selectedChar }">
-        <template v-if="selectedChar">
+      <aside class="pa-rail">
+        <div v-if="selectedChar" class="pa-inspector">
           <div class="pa-ins-head">
             <strong>{{ agentName(selectedChar) }}</strong>
             <span class="pa-proj-pill">{{ selectedChar.projectName }}</span>
             <span class="pa-role">{{ selectedChar.roleLabel }}</span>
-            <span class="pa-state">{{ stateLabel(selectedChar.state) }}</span>
+            <span class="pa-state">{{ presence(selectedChar) }}</span>
             <button
               v-if="canSetChair(selectedChar) && selectedChar.roleLabel !== 'CHAIR'"
               class="pa-btn-sm pa-btn-gold"
@@ -90,7 +57,7 @@
             >
               👑 Đặt làm Chair
             </button>
-            <button class="pa-btn-close" title="Bỏ chọn" @click="selectedId = ''; chatPrompt = ''">×</button>
+            <button class="pa-btn-close" aria-label="Bỏ chọn" title="Bỏ chọn" @click="selectedId = ''; chatPrompt = ''">×</button>
           </div>
           <div class="pa-chatid-row">
             <span>Chat ID:</span>
@@ -100,11 +67,11 @@
             </button>
           </div>
           <div class="pa-ins-meta">{{ selectedChar.currentTask }}</div>
-          <div v-if="selectedChar.kind !== 'owner' && !verifiedEndpoint(selectedChar)" class="pa-hint">Chưa xác minh endpoint; không thể gửi lệnh.</div>
+          <div v-if="selectedChar.kind !== 'owner' && !verifiedEndpoint(selectedChar)" class="pa-hint">Chưa xác minh được phiên nhận lệnh.</div>
           <div v-if="props.chairFeedback" class="pa-hint">{{ props.chairFeedback }}</div>
 
-          <!-- Direct private chat box with ANY selected agent (Boss or Staff) -->
-          <div v-if="selectedChar.kind !== 'owner'" class="pa-chat-box">
+
+          <div v-if="selectedChar.kind !== 'owner' && selectedChar.provider !== 'gemini'" class="pa-chat-box">
             <div class="pa-chat-row">
               <input
                 v-model="chatPrompt"
@@ -123,64 +90,49 @@
             </div>
             <div v-if="props.chatFeedback" class="pa-chat-feedback">{{ props.chatFeedback }}</div>
           </div>
-        </template>
-        <div v-else class="pa-hint">
-          Bấm vào bất kỳ agent 3D nào (ở <strong>Ban Lãnh Đạo</strong>, <strong>Sàn Nhân Viên</strong>, <strong>☕ Căn Tin</strong> hoặc <strong>💤 Phòng Ngủ Trưa</strong>) để ghim khung Details, chép Chat ID và nhắn riêng. Kéo Sếp thả lên bục <strong>👑 CHAIR</strong> để đổi chủ trì.
+          <div v-if="selectedChar.provider === 'gemini'" class="pa-hint">Gửi việc qua Gemini Task.</div>
+          <button class="pa-btn-sm" v-if="pinned.has(selectedChar.id)" @click="releaseSeat(selectedChar)">Bỏ ghim vị trí</button>
         </div>
-      </div>
-
-      <div class="pa-feed">
-        <div class="pa-feed-title">Hoạt động thật trên Bridge (mọi project trên máy)</div>
-        <div v-if="props.liveActivity.length === 0" class="pa-hint">Chưa ghi nhận hoạt động nào.</div>
-        <ul v-else class="pa-feed-list">
-          <li v-for="ev in props.liveActivity.slice(0, 12)" :key="ev.id">
-            <span class="pa-ts">{{ ev.ts }}</span>
-            <span class="pa-ev-proj">{{ ev.projectName }}</span>
-            <span><strong>{{ shortActor(ev.from) }}</strong> → <strong>{{ shortActor(ev.to) }}</strong>: {{ ev.text }}</span>
-          </li>
-        </ul>
-      </div>
+        <div v-else class="roster">
+          <div class="rail-heading">
+            <h3>Nhân sự</h3>
+            <button v-if="groupedCount || showSessions" @click="showSessions = !showSessions">
+              {{ showSessions ? 'Thu gọn' : 'Xem ' + sessions.filter(matchesFilter).length + ' phiên' }}
+            </button>
+          </div>
+          <input v-if="showSessions" v-model="query" type="search" placeholder="Tìm tên, dự án, ID…" aria-label="Tìm phiên">
+          <div class="people">
+            <button v-for="person in rosterList" :key="person.id" class="person" @click="choose(person)">
+              <span class="avatar" :style="{'--shirt': shirtFor(person)}"><i/></span>
+              <span class="who"><b>{{ agentName(person) }}</b><small>{{ person.projectName }} · {{ person.chatId.slice(-8) }}</small></span>
+              <span class="presence" :class="{ online: person.online && !person.resting, busy: person.busy }">{{ presence(person) }}</span>
+            </button>
+            <p v-if="!rosterList.length" class="pa-hint">{{ includeOffline || query ? 'Không tìm thấy phiên phù hợp.' : 'Chưa có phiên trực tuyến. Bật “Hiện ngoại tuyến” để xem các phiên đã lưu.' }}</p>
+          </div>
+        </div>
+        <div class="pa-feed">
+          <div class="rail-heading"><h3>Hoạt động</h3></div>
+          <p v-if="!feed.length" class="pa-hint">Chưa có hoạt động trong dự án này.</p>
+          <ul v-else class="pa-feed-list">
+            <li v-for="ev in feed" :key="ev.id">
+              <div><b>{{ shortActor(ev.from) }}<template v-if="ev.to !== 'unknown'"> → {{ shortActor(ev.to) }}</template></b>
+                <time>{{ ev.ts }}</time></div>
+              <p>{{ ev.projectName }} · {{ ev.text }}</p>
+            </li>
+          </ul>
+        </div>
+      </aside>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 
-type BossRole = "claude" | "codex" | "codex-cli" | "gemini";
-type CodexTwin = "desktop" | "cli";
-
-export interface LiveOfficeAgent {
-  id: string;
-  name: string;
-  kind: "owner" | "boss" | "staff";
-  provider: "owner" | "claude" | "codex" | "gemini" | "chatgpt" | "gemini-chat";
-  roleLabel: string;
-  projectName: string;
-  projectPath: string;
-  chatId: string;
-  bossRole?: BossRole | "codex-desktop";
-  codexTwin?: CodexTwin;
-  codexHome?: string;
-  identity?: string;
-  agentId?: string;
-  sessionId?: string;
-  online: boolean;
-  resting: boolean;
-  busy: boolean;
-  currentTask: string;
-}
-
-export interface LiveOfficeEvent {
-  id: string;
-  ts: string;
-  from: string;
-  to: string;
-  projectName: string;
-  kind: "handoff" | "talk";
-  text: string;
-  source: "gemini.md" | "router" | "batch";
-}
+import {
+  BOSS_SLOTS, CANTEEN_SLOTS, CANTEEN_TABLES, CHAIR_GRID, COLS, NAP_BEDS, PLANTS, ROWS, STAFF_SLOTS,
+  nearestFloor, walkingPath, officeRoster, type BossRole, type CodexTwin, type LiveOfficeAgent, type LiveOfficeEvent, type TilePt,
+} from "./office";
 
 const props = defineProps<{
   liveAgents: LiveOfficeAgent[];
@@ -199,6 +151,7 @@ interface ExactEndpoint {
   projectPath: string;
   bossRole?: BossRole;
   codexTwin?: CodexTwin;
+  codexHome?: string;
 }
 
 const emit = defineEmits<{
@@ -209,15 +162,11 @@ const emit = defineEmits<{
 // Ultra-Spacious 3D Isometric Campus Canvas + Perimeter Garden Promenade
 const CANVAS_W = 1200;
 const CANVAS_H = 720;
-const COLS = 42;
-const ROWS = 34;
 const ISO_W = 34;
 const ISO_H = 17;
-const MIN_ZOOM = 0.95;
+const FIT_ZOOM = 0.82;
+const MIN_ZOOM = 0.6;
 const MAX_ZOOM = 3.2;
-
-// Chair Throne Dais in grid coordinates (c=1.5..8, r=1.5..7.5)
-const CHAIR_GRID = { c1: 1.5, r1: 1.5, c2: 8.0, r2: 7.5 };
 
 const FILTERS = [
   { id: "all", label: "Tất cả" },
@@ -230,13 +179,14 @@ type FilterId = typeof FILTERS[number]["id"];
 
 type CharState = "idle" | "walk" | "type" | "handoff" | "talk" | "rest" | "canteen" | "nap";
 type OfficeZone = "office" | "canteen" | "nap";
-interface TilePt { c: number; r: number; }
+
 
 interface OfficeChar extends LiveOfficeAgent {
   shirt: string;
   hair: string;
   skin: string;
   crown: boolean;
+  fixed: boolean;
   zone: OfficeZone;
   home: TilePt;
   c: number;
@@ -246,8 +196,7 @@ interface OfficeChar extends LiveOfficeAgent {
   animFrame: number;
   carrying?: { color: string };
   bubble?: { text: string; ttl: number; tone?: "normal" | "handoff" | "reply" };
-  targetId?: string;
-  pendingMode?: "handoff" | "talk" | "return";
+  pendingMode?: "handoff" | "talk" | "return" | "stroll";
   pendingMsg?: string;
   waitTicks: number;
   screenX: number;
@@ -256,93 +205,96 @@ interface OfficeChar extends LiveOfficeAgent {
 }
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
-const chars = ref<OfficeChar[]>([]);
+const chars = shallowRef<OfficeChar[]>([]);
 const selectedId = ref<string>("");
-const hoveredChar = ref<OfficeChar | null>(null);
+const hoveredChar = shallowRef<OfficeChar | null>(null);
 const hoverPos = ref({ x: 0, y: 0 });
 const copiedId = ref("");
 const chatPrompt = ref("");
 const activeFilter = ref<FilterId>("all");
-const showAllCodex = ref(false);
-const hiddenCodexCount = ref(0);
+const includeOffline = ref(false);
+const showSessions = ref(false);
+const query = ref("");
+const project = ref("");
+const roaming = ref(!window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+const feed = computed(() => props.liveActivity.filter(e => !project.value || project.value === e.projectName).slice(0, 25));
+const roster = computed(() => officeRoster(props.liveAgents, project.value, includeOffline.value, selectedId.value,
+  feed.value.flatMap(e => [e.from, e.to])));
+const sessions = computed(() => roster.value.sessions.filter(a => a.kind !== "owner"));
+
+function matchesFilter(a: LiveOfficeAgent) {
+  return a.kind === "owner" || activeFilter.value === "all" ||
+    (activeFilter.value === "staff" ? a.kind === "staff" : a.provider === activeFilter.value);
+}
+const groupedCount = computed(() => sessions.value.filter(matchesFilter).length -
+  visibleChars.value.filter(a => a.kind !== "owner").length);
+const rosterList = computed(() => {
+  const search = showSessions.value ? query.value.trim().toLowerCase() : "";
+  return (showSessions.value ? sessions.value : visibleChars.value).filter(a => a.kind !== "owner" &&
+    matchesFilter(a) && [agentName(a), a.projectName, a.chatId].some(t => t.toLowerCase().includes(search)));
+});
+
+function presence(a: LiveOfficeAgent) {
+  if (a.busy) return "Đang làm";
+  if (a.resting) return "Đang nghỉ";
+  if (!a.online) return a.assigned ? "Đã phân công" : "Ngoại tuyến";
+  return "Sẵn sàng";
+}
+
+function choose(a: LiveOfficeAgent) {
+  if (selectedId.value !== a.id) chatPrompt.value = "";
+  selectedId.value = a.id;
+}
+
+// Store only opaque office IDs and floor positions, never chat contents.
+const seatKey = "oab.company.seats.v1";
+const pinned = ref(new Map<string, TilePt>());
+try {
+  for (const [id, pos] of JSON.parse(localStorage.getItem(seatKey) ?? "[]")) {
+    const spot = pos && nearestFloor(pos);
+    if (spot && typeof id === "string") pinned.value.set(id, spot);
+  }
+} catch { /* Storage is optional. */ }
+function saveSeats() {
+  try { localStorage.setItem(seatKey, JSON.stringify([...pinned.value].slice(-500))); }
+  catch { /* Keep the position for this tab. */ }
+}
+function releaseSeat(c: OfficeChar) {
+  pinned.value.delete(c.id);
+  saveSeats();
+  syncRealAgents();
+}
+function resetSeats() {
+  pinned.value.clear();
+  saveSeats();
+  syncRealAgents();
+}
 
 // Interactive 3D Camera (pan + zoom)
-const camZoom = ref(1.0);
+const camZoom = ref(FIT_ZOOM);
 const camPan = ref({ x: 0, y: 0 });
 const isPanning = ref(false);
 const panStart = ref({ x: 0, y: 0, panX: 0, panY: 0 });
 
-// Drag-and-drop state for dragging a Boss onto the 3D Chair Throne dais
-const dragCandidate = ref<OfficeChar | null>(null);
-const dragChar = ref<OfficeChar | null>(null);
+let pointerId: number | null = null;
+let holdTimer: number | undefined;
+const dropSpot = ref<TilePt>();
+const dragHint = computed(() => !dropSpot.value ? "Thả trong sàn để xếp chỗ" :
+  overChairZone.value ? "Thả để chọn ghế chủ trì" : "Thả để ghim vị trí");
+const dragCandidate = shallowRef<OfficeChar | null>(null);
+const dragChar = shallowRef<OfficeChar | null>(null);
 const dragStart = ref({ x: 0, y: 0 });
 const dragPos = ref({ x: 0, y: 0 });
 const overChairZone = ref(false);
 
-const visibleChars = computed(() => {
-  const f = activeFilter.value;
-  if (f === "all") return chars.value;
-  return chars.value.filter(c => {
-    if (c.kind === "owner") return true;
-    if (f === "staff") return c.kind === "staff";
-    return c.provider === f;
-  });
-});
-
-const liveAgentCount = computed(() => chars.value.filter(c => c.kind !== "owner").length);
-const activeBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "office").length);
-const canteenBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "canteen").length);
-const napBossCount = computed(() => chars.value.filter(c => c.kind === "boss" && c.zone === "nap").length);
+const visibleChars = computed(() => chars.value.filter(matchesFilter));
 const selectedChar = computed(() => chars.value.find(c => c.id === selectedId.value));
-
-// Spacious 4-Zone Floor Plan Slots (wide gaps so characters & labels never clump)
-// 1. Top Executive Wing (12 prime desks for Gemini & active projects)
-const BOSS_SLOTS: TilePt[] = [
-  { c: 11.5, r: 3.2 }, { c: 16.5, r: 3.2 }, { c: 21.5, r: 3.2 }, { c: 26.5, r: 3.2 }, { c: 31.5, r: 3.2 }, { c: 36.5, r: 3.2 },
-  { c: 11.5, r: 7.8 }, { c: 16.5, r: 7.8 }, { c: 21.5, r: 7.8 }, { c: 26.5, r: 7.8 }, { c: 31.5, r: 7.8 }, { c: 36.5, r: 7.8 },
-];
-// 2. Middle Staff & Batch Wing (14 workstations)
-const STAFF_SLOTS: TilePt[] = [
-  { c: 4.5, r: 13.0 }, { c: 10.0, r: 13.0 }, { c: 15.5, r: 13.0 }, { c: 21.0, r: 13.0 }, { c: 26.5, r: 13.0 }, { c: 32.0, r: 13.0 }, { c: 37.5, r: 13.0 },
-  { c: 4.5, r: 17.5 }, { c: 10.0, r: 17.5 }, { c: 15.5, r: 17.5 }, { c: 21.0, r: 17.5 }, { c: 26.5, r: 17.5 }, { c: 32.0, r: 17.5 }, { c: 37.5, r: 17.5 },
-];
-// 3. Bottom-Left Canteen & Coffee Lounge (12 spacious dining seats)
-const CANTEEN_TABLES: Array<{ c: number; r: number }> = [
-  { c: 7.0, r: 22.8 }, { c: 12.0, r: 22.8 }, { c: 17.0, r: 22.8 },
-  { c: 7.0, r: 26.8 }, { c: 12.0, r: 26.8 }, { c: 17.0, r: 26.8 },
-  { c: 7.0, r: 30.8 }, { c: 12.0, r: 30.8 }, { c: 17.0, r: 30.8 },
-];
-const CANTEEN_SLOTS: TilePt[] = [
-  { c: 7.0, r: 24.0 }, { c: 12.0, r: 24.0 }, { c: 17.0, r: 24.0 },
-  { c: 7.0, r: 28.0 }, { c: 12.0, r: 28.0 }, { c: 17.0, r: 28.0 },
-  { c: 7.0, r: 32.0 }, { c: 12.0, r: 32.0 }, { c: 17.0, r: 32.0 },
-  { c: 3.5, r: 24.5 }, { c: 3.5, r: 28.2 }, { c: 3.5, r: 31.8 },
-];
-// 4. Bottom-Right Nap Room (16 wide 3D beds — generous spacing between every sleeper)
-const NAP_BEDS: TilePt[] = [
-  { c: 24.0, r: 22.4 }, { c: 28.6, r: 22.4 }, { c: 33.2, r: 22.4 }, { c: 37.8, r: 22.4 },
-  { c: 24.0, r: 25.6 }, { c: 28.6, r: 25.6 }, { c: 33.2, r: 25.6 }, { c: 37.8, r: 25.6 },
-  { c: 24.0, r: 28.8 }, { c: 28.6, r: 28.8 }, { c: 33.2, r: 28.8 }, { c: 37.8, r: 28.8 },
-  { c: 24.0, r: 31.8 }, { c: 28.6, r: 31.8 }, { c: 33.2, r: 31.8 }, { c: 37.8, r: 31.8 },
-];
-// Outer courtyard garden stroll waypoints for resting/canteen bosses
-const GARDEN_WALK_POINTS: TilePt[] = [
-  { c: -1.8, r: 10 }, { c: -1.8, r: 22 }, { c: -1.8, r: 32 },
-  { c: 10, r: 35.8 }, { c: 24, r: 35.8 }, { c: 38, r: 35.8 },
-  { c: 43.8, r: 28 }, { c: 43.8, r: 16 }, { c: 43.8, r: 5 },
-];
-const PLANTS: TilePt[] = [
-  { c: 1.2, r: 1.2 }, { c: 40.5, r: 1.2 }, { c: 1.2, r: 19.2 }, { c: 40.5, r: 19.2 },
-  { c: 1.2, r: 32.8 }, { c: 20.5, r: 32.8 }, { c: 40.5, r: 32.8 },
-  { c: -2.2, r: 4 }, { c: -2.2, r: 17 }, { c: -2.2, r: 30 },
-  { c: 44.2, r: 10 }, { c: 44.2, r: 24 }, { c: 20, r: 36.2 },
-];
 
 // Projection helpers: Grid (c, r, z) <-> Canvas Screen (x, y)
 function isoOrigin() {
   return {
-    ox: CANVAS_W * 0.45 + camPan.value.x,
-    oy: 42 + camPan.value.y,
+    ox: CANVAS_W / 2 - (COLS - ROWS) * ISO_W / 4 * camZoom.value + camPan.value.x,
+    oy: CANVAS_H / 2 - (COLS + ROWS) * ISO_H / 4 * camZoom.value + camPan.value.y,
   };
 }
 
@@ -372,19 +324,16 @@ function screenToGrid(mx: number, my: number): TilePt {
   return { c: (dx + dy) / 2, r: (dy - dx) / 2 };
 }
 
-function adjustZoom(delta: number) {
+function adjustZoom(delta: number, x = CANVAS_W / 2, y = CANVAS_H / 2) {
+  const tile = screenToGrid(x, y);
   camZoom.value = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((camZoom.value + delta).toFixed(2))));
-  camPan.value = clampPan(camPan.value.x, camPan.value.y, camZoom.value);
+  const point = toIso(tile.c, tile.r);
+  camPan.value = clampPan(camPan.value.x + x - point.x, camPan.value.y + y - point.y);
 }
 
 function resetCamera() {
-  camZoom.value = 1.0;
+  camZoom.value = FIT_ZOOM;
   camPan.value = { x: 0, y: 0 };
-}
-
-function toggleShowAllCodex() {
-  showAllCodex.value = !showAllCodex.value;
-  syncRealAgents(props.liveAgents);
 }
 
 function canonicalRole(a: LiveOfficeAgent): BossRole | undefined {
@@ -404,7 +353,7 @@ function validEndpointPart(value: string | undefined): value is string {
 }
 
 function verifiedEndpoint(a: LiveOfficeAgent): ExactEndpoint | undefined {
-  if (a.kind === "owner" || !validEndpointPart(a.id) ||
+  if (a.kind === "owner" || a.roleLabel === "Unresolved" || (a.kind === "boss" && !a.sessionId) || !validEndpointPart(a.id) ||
       !validEndpointPart(a.chatId) || !validEndpointPart(a.identity) ||
       !validEndpointPart(a.projectPath)) return undefined;
   if (a.sessionId !== undefined && a.sessionId !== a.chatId) return undefined;
@@ -418,7 +367,7 @@ function verifiedEndpoint(a: LiveOfficeAgent): ExactEndpoint | undefined {
     projectPath: a.projectPath,
     ...(a.agentId ? { agentId: a.agentId } : {}),
     ...(bossRole ? { bossRole } : {}),
-    ...(bossRole && a.provider === "codex" ? { codexTwin: a.codexTwin } : {}),
+    ...(bossRole && a.provider === "codex" ? { codexTwin: a.codexTwin, codexHome: a.codexHome } : {}),
   };
 }
 
@@ -432,7 +381,7 @@ function sameBinding(a: LiveOfficeAgent, b: LiveOfficeAgent): boolean {
 function agentName(a: LiveOfficeAgent): string {
   if (a.provider !== "codex") return a.name;
   const role = canonicalRole(a);
-  return role === "codex-cli" ? "Codex CLI" : role === "codex" ? "Codex Desktop" : "Codex (unverified)";
+  return role === "codex-cli" ? "Codex CLI" : role === "codex" ? "Codex Desktop" : "Codex (chưa xác minh)";
 }
 
 function shirtFor(a: LiveOfficeAgent): string {
@@ -447,181 +396,97 @@ function shirtFor(a: LiveOfficeAgent): string {
   return "#0ea5e9";
 }
 
-function bossPlacementPriority(a: LiveOfficeAgent, projectRecency: Map<string, number>): number {
-  const recency = projectRecency.get(a.projectName) ?? 999;
-  const isRecent = recency < 999;
-  if (a.resting) return 3000 + recency;
-  if (!a.online && !a.busy) return 2000 + recency;
-  if (a.provider === "gemini" && isRecent) return 10 + recency;
-  if (a.busy) return 20 + recency;
-  if (a.roleLabel === "CHAIR" && isRecent) return 30 + recency;
-  if (isRecent) return 80 + recency;
-  // Online Gemini / Codex / Claude of projects not recently touched -> chill in Canteen (while top 2 Gemini stay on Executive floor if room)
-  if (a.provider === "gemini") return 500;
-  return 1000;
+function zoneAt(p: TilePt): OfficeZone {
+  return p.r <= 20 ? "office" : p.c <= 21 ? "canteen" : "nap";
+}
+function homeState(a: LiveOfficeAgent, zone: OfficeZone): CharState {
+  if (a.resting || (!a.online && !a.busy && !a.assigned)) return zone === "nap" ? "nap" : "rest";
+  if (a.busy) return "type";
+  return zone === "canteen" ? "canteen" : "idle";
 }
 
-function syncRealAgents(list: LiveOfficeAgent[]) {
-  const prevById = new Map(chars.value.map(c => [c.id, c]));
+function syncRealAgents() {
+  const previous = new Map(chars.value.map(c => [c.id, c]));
   const next: OfficeChar[] = [];
-
-  const projectRecency = new Map<string, number>();
-  props.liveActivity.forEach((ev, idx) => {
-    if (ev.projectName && !projectRecency.has(ev.projectName)) projectRecency.set(ev.projectName, idx);
-  });
-  const hasRecentActivity = projectRecency.size > 0;
-
-  const counts = new Map<string, number>();
-  for (const a of list) counts.set(a.id, (counts.get(a.id) ?? 0) + 1);
-  const uniqueList = list.filter(a => validEndpointPart(a.id) && counts.get(a.id) === 1);
-
-  const owners = uniqueList.filter(a => a.kind === "owner");
-  const allBosses = uniqueList
-    .filter(a => a.kind === "boss")
-    .sort((a, b) => {
-      const diff = bossPlacementPriority(a, projectRecency) - bossPlacementPriority(b, projectRecency);
-      return diff !== 0 ? diff : a.id.localeCompare(b.id);
-    });
-
-  // Exact 3-bosses-per-project rule (1 Codex + 1 Gemini + 1 Claude per project = max 3 * projects):
-  // Always pick the single highest-context / most-active representative per (projectPath, provider),
-  // even if the only Codex for a project is unresolved, unless "Hiện +N bản phụ" is toggled on.
-  const contextScore = (a: LiveOfficeAgent): number => {
-    let score = 0;
-    if (a.busy) score += 10_000;
-    if (a.roleLabel === "CHAIR") score += 5_000;
-    if (a.online) score += 2_000;
-    if (canonicalRole(a)) score += 1_000;
-    if (!a.resting) score += 200;
-    score += Math.min(180, (a.currentTask?.length ?? 0));
-    return score;
-  };
-  const bestPerProjectProvider = new Map<string, LiveOfficeAgent>();
-  for (const a of allBosses) {
-    const key = `${a.projectPath}::${a.provider}`;
-    const cur = bestPerProjectProvider.get(key);
-    if (!cur || contextScore(a) > contextScore(cur)) {
-      bestPerProjectProvider.set(key, a);
+  // Plan the floor separately from session selection. Every hidden session can
+  // be brought onto the floor without mutating the registry or its bindings.
+  const reps = roster.value.representatives;
+  const people = [
+    ...reps.filter(a => a.kind === "owner"),
+    ...reps.filter(a => a.kind === "boss"),
+    ...reps.filter(a => a.kind === "staff").slice(0, STAFF_SLOTS.length),
+  ];
+  const taken: TilePt[] = [];
+  const reserved = new Map<string, TilePt>();
+  for (const a of people) {
+    const saved = pinned.value.get(a.id);
+    const fixed = saved && nearestFloor(saved, taken);
+    if (fixed) {
+      reserved.set(a.id, fixed);
+      taken.push(fixed);
     }
   }
-  const winners = new Set([...bestPerProjectProvider.values()].map(a => a.id));
-  let skippedExtra = 0;
-  const bosses = allBosses.filter(a => {
-    if (winners.has(a.id)) return true;
-    if (showAllCodex.value) return true;
-    skippedExtra += 1;
-    return false;
-  });
-  hiddenCodexCount.value = skippedExtra;
-
-  const staff = uniqueList.filter(a => a.kind === "staff").sort((a, b) => a.id.localeCompare(b.id));
-
-  let bossIdx = 0;
-  let activeGeminiCount = 0;
-  let canteenIdx = 0;
-  let napIdx = 0;
-  let staffIdx = 0;
-
-  const place = (a: LiveOfficeAgent, home: TilePt, zone: OfficeZone, seed: number) => {
-    const old = prevById.get(a.id);
+  const priority = (a: LiveOfficeAgent) => (reserved.has(a.id) ? 0 : previous.has(a.id) ? 1 : 2);
+  const resting = (a: LiveOfficeAgent) => a.resting || (!a.online && !a.busy && !a.assigned);
+  for (const a of [...people].sort((a, b) => priority(a) - priority(b))) {
+    const old = previous.get(a.id);
     const prev = old && sameBinding(old, a) ? old : undefined;
-    const baseState: CharState = zone === "nap" ? "nap"
-      : zone === "canteen" ? "canteen"
-      : a.resting ? "rest"
-      : a.busy ? "type"
-      : "idle";
-    const pt = toIso(home.c, home.r, 0);
+    const seats = a.kind === "owner" ? [{c: 4, r: 4}]
+      : a.kind === "boss" ? BOSS_SLOTS : STAFF_SLOTS;
+    let home = reserved.get(a.id);
+    if (!home) {
+      const options = [
+        ...(prev && resting(prev) === resting(a) && !prev.fixed ? [prev.home] : []),
+        ...(resting(a) ? NAP_BEDS : []), ...seats, ...CANTEEN_SLOTS, ...STAFF_SLOTS,
+      ];
+      home = options.find(p => !taken.some(q => Math.hypot(q.c - p.c, q.r - p.r) < 1.5));
+      if (!home) home = nearestFloor({ c: 18, r: 16 }, taken);
+      if (!home) continue;
+      taken.push(home);
+    }
+    const zone = zoneAt(home);
+    const fixed = reserved.has(a.id);
+    const appearance = {shirt: shirtFor(a), crown: a.kind === "owner" || a.roleLabel === "CHAIR", zone, home, fixed};
     if (prev) {
-      const movedHome = prev.home.c !== home.c || prev.home.r !== home.r;
-      const changedZone = prev.zone !== zone;
-      next.push({
-        ...prev,
-        ...a,
-        shirt: shirtFor(a),
-        crown: a.kind === "owner" || a.roleLabel === "CHAIR",
-        zone,
-        home,
-        path: changedZone ? [] : prev.path,
-        c: (movedHome && (changedZone || prev.path.length === 0)) ? home.c : prev.c,
-        r: (movedHome && (changedZone || prev.path.length === 0)) ? home.r : prev.r,
-        state: (changedZone || prev.path.length === 0) ? baseState : prev.state,
-      });
-    } else {
-      next.push({
-        ...a,
-        shirt: shirtFor(a),
-        hair: a.kind === "staff" ? "#334155" : "#0f172a",
-        skin: a.kind === "owner" ? "#fed7aa" : "#fde68a",
-        crown: a.kind === "owner" || a.roleLabel === "CHAIR",
-        zone,
-        home,
-        c: home.c,
-        r: home.r,
-        state: baseState,
-        path: [],
-        animFrame: seed * 3,
-        waitTicks: 0,
-        screenX: pt.x,
-        screenY: pt.y,
-      });
-    }
-  };
-
-  const napSpot = (idx: number): TilePt => {
-    const base = NAP_BEDS[idx % NAP_BEDS.length]!;
-    const layer = Math.floor(idx / NAP_BEDS.length);
-    return layer === 0 ? base : { c: base.c + layer * 0.9, r: base.r + layer * 0.35 };
-  };
-
-  for (const a of owners) place(a, { c: 4, r: 3.8 }, "office", 0);
-
-  for (const a of bosses) {
-    const isRecent = projectRecency.has(a.projectName);
-    const shouldNap = a.resting || (!a.online && !a.busy);
-    // Keep recently active bosses + at least 1 Gemini on the Executive Floor;
-    // send bosses of untouched projects to Canteen (if online) or Nap Room (if resting/offline).
-    const keepGeminiOnFloor = a.provider === "gemini" && (isRecent || activeGeminiCount < 2);
-    const shouldCanteen = !shouldNap && (
-      (hasRecentActivity && !isRecent && !keepGeminiOnFloor && !a.busy) ||
-      bossIdx >= BOSS_SLOTS.length
-    );
-
-    if (shouldNap) {
-      place(a, napSpot(napIdx), "nap", napIdx + 10);
-      napIdx += 1;
-    } else if (shouldCanteen) {
-      if (canteenIdx < CANTEEN_SLOTS.length) {
-        place(a, CANTEEN_SLOTS[canteenIdx]!, "canteen", canteenIdx + 20);
-        canteenIdx += 1;
-      } else {
-        place(a, napSpot(napIdx), "nap", napIdx + 10);
-        napIdx += 1;
+      const moved = prev.home.c !== home.c || prev.home.r !== home.r;
+      const interrupt = prev.pendingMode === "stroll" && (a.busy || resting(a));
+      if (moved || interrupt) {
+        prev.path = walkingPath(prev, home);
+        prev.pendingMode = prev.path.length ? "return" : undefined;
+        prev.carrying = undefined;
+        prev.state = "walk";
+        if (!prev.path.length) Object.assign(prev, home);
       }
+      if (!prev.pendingMode) prev.state = homeState(a, zone);
+      next.push({...prev, ...a, ...appearance});
     } else {
-      place(a, BOSS_SLOTS[bossIdx]!, "office", bossIdx + 1);
-      bossIdx += 1;
-      if (a.provider === "gemini") activeGeminiCount += 1;
+      const point = toIso(home.c, home.r);
+      next.push({
+        ...a, ...appearance, ...home, hair: a.kind === "staff" ? "#4f332b" : "#171a30",
+        skin: a.kind === "owner" ? "#fed7aa" : "#ffcb95",
+        state: homeState(a, zone), path: [], animFrame: next.length * 3, waitTicks: 0,
+        screenX: point.x, screenY: point.y,
+      });
     }
   }
 
-  for (const a of staff) {
-    place(a, STAFF_SLOTS[staffIdx % STAFF_SLOTS.length]!, "office", staffIdx + 30);
-    staffIdx += 1;
-  }
-
-  const current = (old: OfficeChar | null | undefined) =>
-    old ? next.find(c => sameBinding(c, old)) : undefined;
-  if (selectedId.value && !current(prevById.get(selectedId.value))) {
+  const current = (old: OfficeChar | null | undefined) => old && next.find(c => sameBinding(c, old));
+  const selected = next.find(c => c.id === selectedId.value && matchesFilter(c));
+  const before = previous.get(selectedId.value);
+  if (selectedId.value && (!selected || (before && !sameBinding(selected, before)))) {
     selectedId.value = "";
     chatPrompt.value = "";
   }
   hoveredChar.value = current(hoveredChar.value) ?? null;
-  if (dragCandidate.value && !current(dragCandidate.value)) {
-    dragCandidate.value = null;
-    dragChar.value = null;
-    overChairZone.value = false;
+  if (dragCandidate.value) {
+    const updated = current(dragCandidate.value);
+    if (!updated || !matchesFilter(updated)) cancelPointer();
+    else {
+      dragCandidate.value = updated;
+      if (dragChar.value) dragChar.value = updated;
+    }
   }
-  chars.value = next;
+  chars.value = next.sort((a,b) => a.id.localeCompare(b.id));
 }
 
 const seenLiveIds = new Set<string>();
@@ -636,37 +501,26 @@ function resolveChar(id: string): OfficeChar | undefined {
 function animateRealEvent(ev: LiveOfficeEvent) {
   const from = resolveChar(ev.from);
   const to = resolveChar(ev.to);
-  if (!from || !to || from.id === to.id || from.resting) return;
-  from.path = [{ c: to.c, r: Math.min(ROWS - 1.5, to.r + 1.1) }];
+  if (!from || !to || !matchesFilter(from) || !matchesFilter(to) || from.id === to.id || from.resting || !(from.online || from.assigned || from.busy) ||
+      dragCandidate.value?.id === from.id) return;
+  from.bubble = { text: "→ " + agentName(to), ttl: 80, tone: "handoff" };
+  if (from.fixed) return;
+  const path = walkingPath(from, {c: to.c, r: Math.min(ROWS - 1, to.r + 1)});
+  if (!path.length) return;
+  from.path = path;
   from.state = ev.kind === "handoff" ? "handoff" : "walk";
-  from.targetId = to.id;
   from.pendingMode = ev.kind;
   from.pendingMsg = `${ev.projectName} ${ev.text}`;
   from.carrying = ev.kind === "handoff" ? { color: "#fbbf24" } : undefined;
-  from.bubble = { text: `${ev.projectName} → ${agentName(to)}`, ttl: 100, tone: "handoff" };
 }
 
 function shortActor(id: string): string {
-  const found = resolveChar(id);
-  return found ? agentName(found) : id;
+  const found = props.liveAgents.find(a => a.id === id);
+  return found ? agentName(found) : "Bridge";
 }
 
 function zoneLabel(z: OfficeZone): string {
-  return z === "office" ? "🏢 Ban Lãnh Đạo" : z === "canteen" ? "☕ Căn Tin & Cà Phê" : "💤 Phòng Ngủ Trưa";
-}
-
-function stateLabel(st: CharState): string {
-  const map: Record<CharState, string> = {
-    idle: "Đang chờ",
-    walk: "Đang di chuyển",
-    type: "Đang xử lý",
-    handoff: "Đang bàn giao",
-    talk: "Đang trao đổi",
-    rest: "Đang nghỉ",
-    canteen: "Nghỉ căn tin ☕",
-    nap: "Ngủ trưa 💤",
-  };
-  return map[st];
+  return z === "office" ? "Văn phòng" : z === "canteen" ? "Căn tin" : "Phòng nghỉ";
 }
 
 function canvasCoords(ev: MouseEvent): { mx: number; my: number } | null {
@@ -674,15 +528,15 @@ function canvasCoords(ev: MouseEvent): { mx: number; my: number } | null {
   if (!canvas) return null;
   const rect = canvas.getBoundingClientRect();
   return {
-    mx: ((ev.clientX - rect.left) / rect.width) * canvas.width,
-    my: ((ev.clientY - rect.top) / rect.height) * canvas.height,
+    mx: ((ev.clientX - rect.left) / rect.width) * CANVAS_W,
+    my: ((ev.clientY - rect.top) / rect.height) * CANVAS_H,
   };
 }
 
 function hitTestChar(ev: MouseEvent): OfficeChar | null {
   const pt = canvasCoords(ev);
   if (!pt) return null;
-  // 1. Check clickable deconflicted name tags first (front-most / selected priority)
+  // Labels are painted over the characters.
   const sortedByDepth = [...visibleChars.value].sort((a, b) => (b.c + b.r) - (a.c + a.r));
   for (const c of sortedByDepth) {
     const lr = c.labelRect;
@@ -692,11 +546,12 @@ function hitTestChar(ev: MouseEvent): OfficeChar | null {
   }
   // 2. Check character bodies in reverse render order (front-most wins)
   let best: OfficeChar | null = null;
-  let bestDist = 26 * Math.max(0.85, Math.sqrt(camZoom.value));
+  const scale = Math.max(1.36, camZoom.value * 1.48);
+  let bestDist = 14 * scale;
   for (const c of sortedByDepth) {
     const d = Math.min(
-      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 12 * camZoom.value)),
-      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 24 * camZoom.value)),
+      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 8 * scale)),
+      Math.hypot(pt.mx - c.screenX, pt.my - (c.screenY - 21 * scale)),
     );
     if (d < bestDist) {
       bestDist = d;
@@ -711,79 +566,103 @@ function isInChairZone(mx: number, my: number): boolean {
   return g.c >= CHAIR_GRID.c1 - 0.5 && g.c <= CHAIR_GRID.c2 + 0.5 && g.r >= CHAIR_GRID.r1 - 0.5 && g.r <= CHAIR_GRID.r2 + 0.5;
 }
 
-function onCanvasDown(ev: MouseEvent) {
+function beginDrag() {
+  if (!dragCandidate.value) return;
+  hoveredChar.value = null;
+  dragChar.value = dragCandidate.value;
+}
+
+function onCanvasDown(ev: PointerEvent) {
   const pt = canvasCoords(ev);
-  if (!pt) return;
+  if (pointerId !== null || ev.button !== 0 || !pt) return;
+  pointerId = ev.pointerId;
+  canvasRef.value?.setPointerCapture(pointerId);
   const found = hitTestChar(ev);
+  hoveredChar.value = null;
   if (found) {
-    if (selectedId.value !== found.id) chatPrompt.value = "";
-    selectedId.value = found.id;
-    if (canSetChair(found) && !props.chairSending) {
-      dragCandidate.value = found;
-      dragStart.value = { x: pt.mx, y: pt.my };
-      dragPos.value = { x: pt.mx, y: pt.my };
-    }
+    choose(found);
+    dragCandidate.value = found;
+    dragStart.value = { x: pt.mx, y: pt.my };
+    dragPos.value = { ...dragStart.value };
+    holdTimer = window.setTimeout(beginDrag, 260);
     return;
   }
-  // Dragging empty canvas pans the 3D camera (clamped to campus bounds)
   isPanning.value = true;
   panStart.value = { x: pt.mx, y: pt.my, panX: camPan.value.x, panY: camPan.value.y };
 }
 
-function onCanvasMove(ev: MouseEvent) {
+function updateDrop(mx: number, my: number) {
+  const c = dragChar.value;
+  if (!c) return;
+  dragPos.value = {x: mx, y: my};
+  const occupied = chars.value.filter(a => a.id !== c.id).map(a => a.home);
+  dropSpot.value = mx < 0 || mx > CANVAS_W || my < 0 || my > CANVAS_H ? undefined :
+    nearestFloor(screenToGrid(mx, my), occupied);
+  overChairZone.value = !!dropSpot.value && isInChairZone(mx, my) && canSetChair(c)
+    && c.roleLabel !== "CHAIR" && !props.chairSending;
+}
+
+function onCanvasMove(ev: PointerEvent) {
+  if (pointerId !== null && pointerId !== ev.pointerId) return;
   const pt = canvasCoords(ev);
   if (!pt) return;
   if (isPanning.value) {
-    camPan.value = clampPan(
-      panStart.value.panX + (pt.mx - panStart.value.x),
-      panStart.value.panY + (pt.my - panStart.value.y),
-    );
+    camPan.value = clampPan(panStart.value.panX + pt.mx - panStart.value.x,
+      panStart.value.panY + pt.my - panStart.value.y);
     return;
   }
   if (dragCandidate.value) {
-    const dist = Math.hypot(pt.mx - dragStart.value.x, pt.my - dragStart.value.y);
-    if (dist >= 6) {
-      dragChar.value = dragCandidate.value;
-      hoveredChar.value = null;
-    }
-    if (dragChar.value) {
-      dragPos.value = { x: pt.mx, y: pt.my };
-      overChairZone.value = isInChairZone(pt.mx, pt.my);
-      return;
-    }
+    if (Math.hypot(pt.mx - dragStart.value.x, pt.my - dragStart.value.y) >= 6) beginDrag();
+    updateDrop(pt.mx, pt.my);
+    return;
   }
-  const found = hitTestChar(ev);
-  hoveredChar.value = found;
-  if (found && canvasRef.value) {
+  if (ev.pointerType === "touch") return;
+  hoveredChar.value = hitTestChar(ev);
+  if (hoveredChar.value && canvasRef.value) {
     const rect = canvasRef.value.getBoundingClientRect();
     hoverPos.value = {
-      x: Math.min(rect.width - 240, Math.max(8, ev.clientX - rect.left + 14)),
-      y: Math.max(8, ev.clientY - rect.top - 84),
+      x: Math.max(6, Math.min(rect.width - 265, ev.clientX - rect.left + 18)),
+      y: Math.max(6, Math.min(rect.height - 136, ev.clientY - rect.top - 94)),
     };
   }
 }
 
-function onCanvasUp(ev: MouseEvent) {
+function onCanvasUp(ev: PointerEvent) {
+  if (pointerId !== ev.pointerId) return;
   const pt = canvasCoords(ev);
-  if (dragChar.value && pt && isInChairZone(pt.mx, pt.my)) {
-    requestChair(dragChar.value);
+  const c = dragChar.value;
+  if (c && pt && Math.hypot(pt.mx - dragStart.value.x, pt.my - dragStart.value.y) >= 6) {
+    updateDrop(pt.mx, pt.my);
+    const spot = dropSpot.value;
+    if (spot) {
+      if (overChairZone.value) {
+        if (window.confirm("Đặt " + agentName(c) + " làm chủ trì cho " + c.projectName + "?")) requestChair(c);
+      } else {
+        pinned.value.set(c.id, spot);
+        saveSeats();
+        Object.assign(c, spot, {home: spot, zone: zoneAt(spot), fixed: true, path: [],
+          state: homeState(c, zoneAt(spot)), pendingMode: undefined, bubble: undefined, carrying: undefined});
+      }
+    }
   }
+  cancelPointer();
+}
+
+function cancelPointer(ev?: PointerEvent) {
+  if (ev && ev.pointerId !== pointerId) return;
+  clearTimeout(holdTimer);
+  if (pointerId !== null && canvasRef.value?.hasPointerCapture(pointerId)) canvasRef.value.releasePointerCapture(pointerId);
+  pointerId = null;
   dragCandidate.value = null;
   dragChar.value = null;
+  dropSpot.value = undefined;
   overChairZone.value = false;
   isPanning.value = false;
 }
 
 function onCanvasWheel(ev: WheelEvent) {
-  adjustZoom(ev.deltaY < 0 ? 0.14 : -0.14);
-}
-
-function onStageLeave() {
-  hoveredChar.value = null;
-  dragCandidate.value = null;
-  dragChar.value = null;
-  overChairZone.value = false;
-  isPanning.value = false;
+  const pt = canvasCoords(ev);
+  if (pt && pointerId === null) adjustZoom(ev.deltaY < 0 ? 0.12 : -0.12, pt.mx, pt.my);
 }
 
 function canSetChair(a: LiveOfficeAgent): boolean {
@@ -830,54 +709,76 @@ async function copyChatId(id: string) {
 }
 
 let simTick = 0;
+let walker = 0;
+const destinations: TilePt[] = [
+  {c: 17, r: 15}, {c: 4, r: 24}, {c: 27, r: 8}, {c: 19, r: 31},
+  {c: 34, r: 26}, {c: 8, r: 17}, {c: 37, r: 9}, {c: 16, r: 23},
+];
+
+function startStroll() {
+  const idle = visibleChars.value.filter(c => (c.online || c.assigned) && !c.resting &&
+    !c.busy && !c.fixed && c !== dragCandidate.value && c !== hoveredChar.value);
+  const workers = idle.filter(c => c.kind !== "owner");
+  const pool = workers.length ? workers : idle;
+  if (!pool.length || pool.filter(c => c.pendingMode).length >= Math.ceil(pool.length / 3)) return;
+  const free = pool.filter(c => !c.pendingMode);
+  const c = free[walker++ % free.length];
+  const destination = destinations[(walker + Math.floor(simTick / 100)) % destinations.length];
+  c.path = walkingPath(c, destination);
+  if (!c.path.length) return;
+  c.pendingMode = "stroll";
+  c.state = "walk";
+}
 
 function stepAnimation() {
-  simTick += 1;
-  const speed = 0.14;
+  simTick++;
+  if (roaming.value && (simTick === 10 || simTick % 65 === 0)) startStroll();
   for (const c of chars.value) {
-    c.animFrame += 1;
-    if (c.bubble) {
-      c.bubble.ttl -= 1;
-      if (c.bubble.ttl <= 0) c.bubble = undefined;
+    if (c === dragCandidate.value || (c === hoveredChar.value && c.pendingMode === "stroll")) continue;
+    c.animFrame++;
+    if (c.bubble && --c.bubble.ttl <= 0) c.bubble = undefined;
+    if (c.pendingMode === "stroll" && !roaming.value) {
+      c.pendingMode = "return";
+      c.path = walkingPath(c, c.home);
+      c.waitTicks = 0;
     }
-    if (c.path.length > 0) {
-      const next = c.path[0]!;
-      const dc = next.c - c.c, dr = next.r - c.r;
-      const dist = Math.hypot(dc, dr);
-      if (dist <= speed) {
-        c.c = next.c; c.r = next.r; c.path.shift();
-      } else {
-        c.c += (dc / dist) * speed;
-        c.r += (dr / dist) * speed;
+    if (!c.path.length && c.pendingMode === "return" && --c.waitTicks <= 0) {
+      c.path = walkingPath(c, c.home);
+      c.state = "walk";
+      if (!c.path.length) {
+        c.pendingMode = undefined;
+        c.state = homeState(c, c.zone);
       }
-      if (c.path.length === 0) {
-        if (c.pendingMode === "handoff" || c.pendingMode === "talk") {
-          c.state = "talk";
-          c.carrying = undefined;
-          c.bubble = { text: c.pendingMsg ?? "Hoạt động Bridge", ttl: 120, tone: "handoff" };
-          c.pendingMode = "return";
-          c.waitTicks = 60;
-        } else if (c.pendingMode === "return") {
-          c.pendingMode = undefined;
-          c.targetId = undefined;
-          c.state = c.zone === "nap" ? "nap" : c.zone === "canteen" ? "canteen" : c.resting ? "rest" : c.busy ? "type" : "idle";
-        }
-      }
+    }
+    if (!c.path.length) continue;
+    const next = c.path[0];
+    const dc = next.c - c.c, dr = next.r - c.r;
+    const dist = Math.hypot(dc, dr);
+    const speed = c.pendingMode === "stroll" ? 0.15 : 0.21;
+    if (dist > speed) {
+      c.c += dc * speed / dist;
+      c.r += dr * speed / dist;
       continue;
     }
+    c.c = next.c;
+    c.r = next.r;
+    c.path.shift();
+    if (c.path.length) continue;
     if (c.pendingMode === "return") {
-      c.waitTicks -= 1;
-      if (c.waitTicks <= 0) {
-        c.path = [{ c: c.home.c, r: c.home.r }];
-        c.state = "walk";
+      c.pendingMode = undefined;
+      c.state = homeState(c, c.zone);
+      c.c = c.home.c;
+      c.r = c.home.r;
+    } else {
+      if (c.pendingMode === "stroll") {
+        c.state = zoneAt(c) === "canteen" ? "canteen" : "idle";
+      } else {
+        c.state = "talk";
+        c.carrying = undefined;
+        c.bubble = { text: c.pendingMsg ?? "Hoạt động Bridge", ttl: 80, tone: "handoff" };
       }
-    } else if (c.kind === "boss" && (c.zone === "canteen" || c.zone === "nap") && !c.resting && simTick % 160 === (c.animFrame % 160) && Math.random() < 0.18) {
-      // Occasional peaceful stroll around the outer garden promenade & back
-      const wp = GARDEN_WALK_POINTS[(simTick + c.animFrame) % GARDEN_WALK_POINTS.length]!;
-      c.path = [wp];
-      c.state = "walk";
       c.pendingMode = "return";
-      c.waitTicks = 90;
+      c.waitTicks = 45;
     }
   }
 }
@@ -944,26 +845,38 @@ function drawIsoBox(
 }
 
 function draw3DDesk(ctx: CanvasRenderingContext2D, c: number, r: number, w = 2.0, accent = "#38bdf8") {
-  // Desk legs/base + wood top
-  drawIsoBox(ctx, c - w / 2, r - 1.15, w, 0.85, 10, 0, "#b45309", "#78350f", "#92400e");
-  // Glowing monitor
-  drawIsoBox(ctx, c - 0.35, r - 0.95, 0.7, 0.2, 8, 10, "#1e293b", "#0f172a", (simTick >> 3) % 2 === 0 ? accent : "#22d3ee");
+  drawIsoQuad(ctx, c-w/2, r-1, c+w/2+.35, r+.28, 0, "#17213c50");
+  for (const edge of [-1, 1]) {
+    drawIsoBox(ctx, c + edge * (w/2 - .32), r - 1.25, .18, 1, 11, 0, "#495775", "#2c3754", "#1a263f");
+  }
+  drawIsoBox(ctx, c - w/2, r - 1.5, w, 1.26, 3, 11, "#f4bd88", "#b27957", "#98513f");
+  drawIsoBox(ctx, c - .18, r - 1.1, .45, .35, 3, 14, "#465977", "#26324b", "#11192e");
+  drawIsoBox(ctx, c - .62, r - 1.24, 1.24, .17, 14, 17, "#5f7493", "#182034", "#0c1630");
+  drawIsoBox(ctx, c - .54, r - 1.06, 1.06, .02, 10, 19, accent, accent, "#134065");
+  drawIsoBox(ctx, c - .38, r - .61, .85, .28, 1, 14, "#536783", "#28374d", "#11192e");
+  drawIsoBox(ctx, c + .76, r - .91, .25, .29, 5, 14, "#85512d", "#f5f1ec", "#d4dde9");
 }
 
 function draw3DCanteenTable(ctx: CanvasRenderingContext2D, c: number, r: number) {
-  drawIsoBox(ctx, c - 1.0, r - 0.65, 2.0, 1.1, 9, 0, "#d97706", "#9a3412", "#7c2d12");
-  // Lunch tray & coffee cup
-  drawIsoBox(ctx, c - 0.55, r - 0.35, 0.55, 0.45, 2, 9, "#f8fafc", "#cbd5e1", "#94a3b8");
-  drawIsoBox(ctx, c + 0.25, r - 0.25, 0.25, 0.25, 3, 9, "#fef3c7", "#f59e0b", "#b45309");
+  for (const dc of [-2, 1.2]) {
+    drawIsoBox(ctx, c + dc, r - .34, .82, .88, 8, 0, "#e88a4d", "#af4c33", "#ce683a");
+    drawIsoBox(ctx, c + dc, r - .34, .82, .15, 10, 8, "#ffbd71", "#d95932", "#af4c33");
+  }
+  drawIsoBox(ctx, c - .32, r - .28, .64, .56, 10, 0, "#ffd184", "#914d3b", "#79362c");
+  drawIsoBox(ctx, c - 1.2, r - .78, 2.4, 1.52, 4, 10, "#ffdb96", "#bc7654", "#9c5037");
+  drawIsoBox(ctx, c - .65, r - .35, .7, .6, 1, 14, "#ffffff","#f6f4e9","#cbd5e1");
+  drawIsoBox(ctx, c - .45, r - .26, .42, .4, 3, 15, "#e88547","#ba5834","#ac3941");
+  drawIsoBox(ctx, c + .45, r - .25, .32, .32, 5, 14, "#70382d", "#fff8f5", "#b8dce3");
 }
 
 function draw3DNapBed(ctx: CanvasRenderingContext2D, c: number, r: number) {
-  // Bed frame
-  drawIsoBox(ctx, c - 0.85, r - 0.65, 1.7, 1.15, 5, 0, "#312e81", "#1e1b4b", "#272463");
-  // Cozy blanket
-  drawIsoBox(ctx, c - 0.2, r - 0.55, 0.95, 0.95, 2, 5, "#4f46e5", "#3730a3", "#4338ca");
-  // White pillow
-  drawIsoBox(ctx, c - 0.78, r - 0.52, 0.48, 0.88, 3, 5, "#f8fafc", "#cbd5e1", "#e2e8f0");
+  drawIsoQuad(ctx, c-1.5, r-.6, c+2, r+1.35, 0, "#252b4e65");
+  drawIsoBox(ctx, c - 1.65, r - .96, 3.3, 1.92, 8, 0, "#9e9be6", "#5655a0", "#343e82");
+  drawIsoBox(ctx, c - 1.65, r - .96, .25, 1.92, 17, 0, "#c2b2fb", "#7773c8", "#525292");
+  drawIsoBox(ctx, c - 1.38, r - .89, 2.95, 1.78, 4, 8, "#efedff", "#bbbae7", "#a59edc");
+  drawIsoBox(ctx, c - .33, r - .93, 1.97, 1.86, 5, 9, "#8289f9", "#5557c1", "#4546a1");
+  drawIsoBox(ctx, c - .32, r - .94, .28, 1.88, 5, 10, "#b6baff", "#a5aef8", "#4546a1");
+  drawIsoBox(ctx, c - 1.26, r - .64, .68, 1.28, 4, 12, "#fffefa", "#dbdaf7", "#c0bde4");
 }
 
 function draw3DCoffeeBar(ctx: CanvasRenderingContext2D) {
@@ -983,20 +896,27 @@ function draw3DCoffeeBar(ctx: CanvasRenderingContext2D) {
 }
 
 function draw3DPlant(ctx: CanvasRenderingContext2D, p: TilePt) {
-  drawIsoBox(ctx, p.c - 0.35, p.r - 0.35, 0.7, 0.7, 6, 0, "#b45309", "#7c2d12", "#9a3412");
-  drawIsoBox(ctx, p.c - 0.5, p.r - 0.5, 1.0, 1.0, 11, 6, "#22c55e", "#15803d", "#16a34a");
+  const outside = p.c < 0 || p.c > COLS || p.r > ROWS;
+  const z = outside ? -8 : 0;
+  const size = outside ? 1.15 : .76;
+  drawIsoQuad(ctx, p.c - .4, p.r - .4, p.c + size, p.r + size, z, "#14294755");
+  drawIsoBox(ctx, p.c-.42, p.r-.42, .84, .84, 10, z, "#78463c", "#da7954", "#ac5743");
+  drawIsoBox(ctx, p.c-.47, p.r-.47, .94, .94, 3, z+8, "#ffe7bc", "#ffb176", "#e78d5d");
+  drawIsoBox(ctx, p.c-.12, p.r-.12, .24, .24, 12, z+10, "#916543", "#82412a", "#643829");
+  drawIsoBox(ctx, p.c-size, p.r-size, size*2, size*2, size*13, z+16, "#55d99a", "#129679", "#0c6a63");
+  drawIsoBox(ctx, p.c-size*.65, p.r-size*.65, size*1.3, size*1.3, size*10, z+16+size*12, "#9ee778", "#40bd79", "#299868");
 }
 
 function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideScreen?: { x: number; y: number }) {
-  const s = camZoom.value;
-  const pt = overrideScreen ?? toIso(c.c, c.r, c.state === "nap" ? 6 : 0);
+  const s = Math.max(1.36, camZoom.value * 1.48);
+  const pt = overrideScreen ?? toIso(c.c, c.r, c.state === "nap" ? 14 : 0);
   if (!overrideScreen) {
     c.screenX = pt.x;
     c.screenY = pt.y;
   }
   const walking = c.path.length > 0 && !overrideScreen;
   const typing = c.state === "type" && !overrideScreen;
-  const sleeping = c.resting || c.state === "nap";
+  const sleeping = !walking && (c.resting || c.state === "nap");
   const bob = typing ? Math.sin(c.animFrame * 0.4) * 1.4 * s : walking ? Math.abs(Math.sin(c.animFrame * 0.35)) * -3 * s : 0;
 
   // Selection / hover ring
@@ -1019,8 +939,17 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
 
   // 3D voxel-style torso + legs
   ctx.fillStyle = "#0f172a";
-  ctx.fillRect(px - 4.5 * s, py - 6 * s, 3.5 * s, 7 * s);
-  ctx.fillRect(px + 1 * s, py - 6 * s, 3.5 * s, 7 * s);
+  const stride = walking ? Math.sin(c.animFrame * 0.65) * 2.2 * s : 0;
+  for (const side of [-1, 1]) {
+    const foot = px + (side * 3 - 2) * s + side * stride;
+    const lift = Math.min(0, side * stride);
+    ctx.fillStyle = "#22273b";
+    ctx.fillRect(foot, py - 6 * s + lift, 4 * s, 7 * s);
+    ctx.fillStyle = "#fff9ed";
+    ctx.fillRect(foot, py - s + lift, 4 * s, 2 * s);
+    ctx.fillStyle = c.skin;
+    ctx.fillRect(px + (side * 7 - 1.5) * s, py - 10 * s + side * stride, 3 * s, 5 * s);
+  }
 
   // Shirt body (left/right 3D shading)
   ctx.fillStyle = c.shirt;
@@ -1032,7 +961,15 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
   ctx.fillStyle = c.skin;
   ctx.fillRect(px - 5.5 * s, py - 24 * s, 11 * s, 9 * s);
   ctx.fillStyle = c.hair;
-  ctx.fillRect(px - 5.5 * s, py - 25.5 * s, 11 * s, 3.5 * s);
+  ctx.fillRect(px - 6.5 * s, py - 26 * s, 13 * s, 4 * s);
+  ctx.fillRect(px - 6.5 * s, py - 23 * s, 2 * s, 4 * s);
+  ctx.fillRect(px - 4 * s, py - 27.5 * s, 8 * s, 2 * s);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(px - 2 * s, py - 15 * s, 4 * s, 2 * s);
+  if (c.carrying) {
+    ctx.fillStyle = c.carrying.color;
+    ctx.fillRect(px + 3 * s, py - 10 * s, 7 * s, 5 * s);
+  }
 
   // Eyes (closed when sleeping/resting)
   ctx.fillStyle = "#0f172a";
@@ -1073,21 +1010,13 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
 
 function compactTagText(c: OfficeChar): string {
   if (c.kind === "owner") return c.name;
-  const proj = c.projectName.replace(/^\//, "");
-  if (camZoom.value >= 1.5 || c.id === selectedId.value || hoveredChar.value?.id === c.id) {
-    return `${agentName(c)} · ${proj}`.slice(0, 26);
-  }
-  const roleShort = c.provider === "gemini" ? "Gem"
-    : c.provider === "claude" ? "Cla"
-    : c.provider === "codex" ? (canonicalRole(c) === "codex-cli" ? "CLI" : "Cdx")
-    : "GPT";
-  return `${roleShort}·${proj.slice(0, 11)}`;
+  return (c.fixed ? "• " : "") + agentName(c).slice(0, 19);
 }
 
 function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[]) {
   const s = camZoom.value;
-  const fontSize = Math.max(8, Math.min(12, Math.round(8.5 * Math.sqrt(s))));
-  ctx.font = `bold ${fontSize}px monospace`;
+  const fontSize = Math.max(14, Math.min(19, Math.round(14 * Math.sqrt(s))));
+  ctx.font = `600 ${fontSize}px sans-serif`;
   const pad = 4;
   const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
   const overlaps = (a: { x: number; y: number; w: number; h: number }) =>
@@ -1105,10 +1034,12 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
 
   for (const c of ordered) {
     const text = compactTagText(c);
-    const tw = Math.max(36, ctx.measureText(text).width + 8);
-    const th = fontSize + 5;
+    const tw = Math.max(36, ctx.measureText(text).width + 18);
+    const th = fontSize + 10;
     const anchorX = c.screenX;
-    const anchorY = c.screenY - 34 * s;
+    const anchorY = c.screenY - (c.crown ? 48 : 40) * Math.max(1.36, 1.48 * s);
+    c.labelRect = undefined;
+    if (anchorX < 0 || anchorX > CANVAS_W || c.screenY < 0 || c.screenY > CANVAS_H + 30) continue;
     const clampX = (v: number) => Math.max(6, Math.min(CANVAS_W - tw - 6, v));
     const clampY = (v: number) => Math.max(6, Math.min(CANVAS_H - th - 6, v));
     let bx = clampX(anchorX - tw / 2);
@@ -1149,16 +1080,16 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
     }
     const isFocus = c.id === selectedId.value || hoveredChar.value?.id === c.id;
     ctx.fillStyle = isFocus ? "rgba(15, 23, 42, 0.96)" : "rgba(15, 23, 42, 0.85)";
-    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.beginPath(); ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 6); ctx.fill();
     ctx.strokeStyle = isFocus ? "#fbbf24"
       : c.provider === "gemini" ? "rgba(59,130,246,0.75)"
       : c.provider === "claude" ? "rgba(16,185,129,0.75)"
       : c.crown ? "rgba(251,191,36,0.8)" : "rgba(148,163,184,0.35)";
     ctx.lineWidth = isFocus ? 1.5 : 1;
-    ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.stroke();
     ctx.fillStyle = c.crown ? "#fde68a" : c.zone === "canteen" ? "#fcd34d" : c.zone === "nap" ? "#93c5fd" : "#f1f5f9";
     ctx.textAlign = "center";
-    ctx.fillText(text, rect.x + rect.w / 2, rect.y + rect.h - 3.5);
+    ctx.fillText(text, rect.x + rect.w / 2, rect.y + rect.h - 7);
     ctx.textAlign = "left";
   }
 }
@@ -1166,19 +1097,122 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
 function drawBubble(ctx: CanvasRenderingContext2D, c: OfficeChar) {
   if (!c.bubble) return;
   const text = c.bubble.text.slice(0, 34);
-  ctx.font = "bold 9px sans-serif";
+  ctx.font = "bold 14px sans-serif";
   const tw = Math.max(52, ctx.measureText(text).width + 12);
   const bx = Math.max(8, Math.min(CANVAS_W - tw - 8, Math.round(c.screenX - tw / 2)));
-  const by = Math.max(8, Math.round(c.screenY - 62 * camZoom.value));
+  const by = Math.max(8, Math.round(c.screenY - 104 * Math.max(1, camZoom.value)));
   ctx.fillStyle = c.bubble.tone === "handoff" ? "#fef3c7" : "#f8fafc";
   ctx.strokeStyle = c.bubble.tone === "handoff" ? "#d97706" : "#334155";
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.roundRect(bx, by, tw, 18, 5);
+  ctx.roundRect(bx, by, tw, 22, 5);
   ctx.fill();
   ctx.stroke();
   ctx.fillStyle = "#0f172a";
-  ctx.fillText(text, bx + 6, by + 12);
+  ctx.fillText(text, bx + 6, by + 16);
+}
+
+// Cache the architecture at the current camera transform. Moving avatars and
+// desks are painted in depth order over it, without re-tiling on every frame.
+let backdrop: HTMLCanvasElement | undefined;
+let backdropKey = "";
+function drawBuilding(target: CanvasRenderingContext2D) {
+  const key = [target.canvas.width, camZoom.value, camPan.value.x, camPan.value.y].join("/");
+  if (!backdrop || backdropKey !== key) {
+    backdrop ??= document.createElement("canvas");
+    backdrop.width = target.canvas.width;
+    backdrop.height = target.canvas.height;
+    const background = backdrop.getContext("2d")!;
+    background.setTransform(target.getTransform());
+    paintBuilding(background);
+    backdropKey = key;
+  }
+  target.drawImage(backdrop, 0, 0, CANVAS_W, CANVAS_H);
+}
+
+function paintBuilding(ctx: CanvasRenderingContext2D) {
+  const sky = ctx.createRadialGradient(600, 300, 80, 600, 300, 690);
+  sky.addColorStop(0, "#274562");
+  sky.addColorStop(1, "#0c1526");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+  ctx.fillStyle = "#8eb1df20";
+  for (let y = 0; y < CANVAS_H; y += 16) {
+    for (let x = (y % 32) / 2; x < CANVAS_W; x += 32) ctx.fillRect(x, y, 2, 2);
+  }
+  drawIsoBox(ctx, -2.6, -2.6, COLS+5.2, ROWS+5.2, 20, -29, "#25635e", "#103b42", "#0b2a37");
+  drawIsoBox(ctx, -1.3, -1.3, COLS+2.6, ROWS+2.6, 5, -13, "#50777d", "#295268", "#1e4157");
+  drawIsoBox(ctx, 0, 0, COLS, ROWS, 16, -16, "#617998", "#485878", "#344567");
+  drawIsoQuad(ctx, 0, 0, COLS, 10.45, 0, "#728fa4");
+  drawIsoQuad(ctx, 0, 10.45, COLS, 20, 0, "#668699");
+  drawIsoQuad(ctx, 0, 20, 21, ROWS, 0, "#bb8166");
+  drawIsoQuad(ctx, 21, 20, COLS, ROWS, 0, "#797baf");
+  for (let r = 0; r < ROWS; r += 2) {
+    for (let c = 0; c < COLS; c += 2) {
+      drawIsoQuad(ctx, c, r, c+2, r+2, 0, (c+r)%4 ? "#fff1cc0c" : "#0e244211", "#24395828");
+    }
+  }
+  // Runner through both doorways and rugs in the two lounges.
+  drawIsoQuad(ctx, 15.6, 1, 19.8, 33, 0, "#426779", "#c1f6ec80");
+  drawIsoQuad(ctx, 16, 1, 19.4, 33, 0, "#477386", "#bdffed66");
+  drawIsoQuad(ctx, 2, 23, 14.9, 32.3, 0, "#a95b49", "#fcd19b");
+  drawIsoQuad(ctx, 2.25, 23.25, 14.65, 32.05, 0, "#bd7054", "#ffcf9077");
+  drawIsoQuad(ctx, 22.3, 25.5, 40.5, 28.2, 0, "#62649c", "#cdc5ff88");
+  drawIsoQuad(ctx, 1.4, 1.4, 8.1, 7.6, 0, "#815540", "#ffe3a4");
+  // Corner windows with a deep sill, midnight panes and warm transoms.
+  for (const edge of ["left", "right"]) {
+    const left = edge === "left";
+    const length = left ? ROWS : COLS;
+    function wall(x: number, offset: number, width: number, depth: number, z: number, height: number, top: string, face: string) {
+      drawIsoBox(ctx, left ? offset : x, left ? x : offset, left ? depth : width, left ? width : depth,
+        height, z, top, face, face);
+    }
+    wall(0, 0, length, .62, 0, 56, "#aec1d4", left ? "#36536f" : "#405576");
+    for (let i = 1; i < length-2; i += 4) {
+      wall(i, .63, 3.3, .05, 13, 36, "#0f233f", "#142c48");
+      for (const dx of [.10, 1.72]) {
+        wall(i+dx, .7, 1.48, .02, 16, 31, "#6fc6de", left ? "#589fc8" : "#679ac4");
+        wall(i+dx, .74, 1.48, .02, 16, 10, "#a1edee", "#93cfe2");
+        wall(i+dx, .78, 1.48, .02, 37, 2, "#c3f5ff", "#c3f5ff");
+      }
+      wall(i-.12, .6, 3.56, .38, 10, 4, "#eaf5ff", "#8ba7bf");
+      wall(i+3.55, .65, .18, .12, 23, 20, "#fff4bb", "#ffc780");
+    }
+    wall(0, 0, length, .75, 55, 3, "#d3e5f1", "#99adce");
+  }
+  for (const r of [10.3, 19.7]) {
+    for (const [c, width] of [[.5,15], [20,21.7]]) {
+      drawIsoBox(ctx, c,r,width,.34,12,0,"#a1b8cd","#344e69","#2d435b");
+      drawIsoBox(ctx, c,r,width,.34,3,12,"#cde4ea","#95bcd0","#80a6ba");
+      for (const x of [c, c+width-.42]) {
+        drawIsoBox(ctx,x,r-.06,.46,.46,21,0,"#93e9d9","#46738a","#335367");
+      }
+    }
+  }
+  for (const [r, depth] of [[20.2,4.5],[28,5.5]]) {
+    drawIsoBox(ctx,20.9,r,.35,depth,14,0,"#d3e2ff","#496486","#425377");
+  }
+  for (let i = 2; i < COLS; i+=4) {
+    drawIsoBox(ctx, i, ROWS, 1.5, .1, 3, -10, "#d4fff5","#8fe4e7","#3a8c9e");
+  }
+  for (let j = 1; j < ROWS; j+=4) {
+    drawIsoBox(ctx, COLS, j, .1, 1.5, 3, -10, "#e3e8ff","#957fe1","#acb9ff");
+  }
+  function stencil(c: number, r: number, text: string, col: string) {
+    const p = toIso(c, r);
+    ctx.save();
+    ctx.translate(p.x,p.y);
+    ctx.transform(camZoom.value, .5*camZoom.value, -camZoom.value, .5*camZoom.value, 0,0);
+    ctx.fillStyle = col;
+    ctx.font = "bold 17px sans-serif";
+    ctx.fillText(text, 0, 0);
+    ctx.restore();
+  }
+  stencil(3.2, 6.4, "CHAIR", "#fff0bd");
+  stencil(24, 8.7, "ĐIỀU HÀNH", "#223854");
+  stencil(4, 18.95, "NHÂN VIÊN", "#223854");
+  stencil(7, 28.2, "CĂN TIN", "#ffefc7");
+  stencil(28, 27.2, "PHÒNG NGHỈ", "#e9e9ff");
 }
 
 function renderOffice() {
@@ -1187,89 +1221,29 @@ function renderOffice() {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
-  // Deep studio backdrop
-  const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
-  grad.addColorStop(0, "#0b1220");
-  grad.addColorStop(1, "#0f1b2d");
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-
-  // Outer Courtyard Garden Promenade (walking path around the campus for resting bosses)
-  drawIsoBox(ctx, -3.5, -2.5, COLS + 8.5, ROWS + 7.0, 6, -14, "#132a24", "#0a1a16", "#0e221d");
-  drawIsoQuad(ctx, -2.6, -1.6, COLS + 4.0, ROWS + 3.6, -7.8, "#1c2e2c", "rgba(52,211,153,0.18)");
-
-  // Main Building 3D Base Slab
-  drawIsoBox(ctx, 0, 0, COLS, ROWS, 8, -8, "#1e293b", "#0f172a", "#172033");
-
-  // 4 Distinct Spacious Zone Floors
-  // 1. Executive Active Wing
-  drawIsoQuad(ctx, 0.4, 0.4, COLS - 0.4, 10.2, 0, "#1e293b", "rgba(148,163,184,0.18)");
-  // 2. Staff & Parallel Batch Wing
-  drawIsoQuad(ctx, 0.4, 10.8, COLS - 0.4, 19.6, 0, "#162033", "rgba(56,189,248,0.16)");
-  // 3. Canteen & Coffee Lounge (Bottom-Left)
-  drawIsoQuad(ctx, 0.4, 20.2, 20.8, ROWS - 0.4, 0, "#261f2f", "rgba(251,191,36,0.22)");
-  // 4. Nap Room (Bottom-Right)
-  drawIsoQuad(ctx, 21.4, 20.2, COLS - 0.4, ROWS - 0.4, 0, "#1a1b38", "rgba(147,197,253,0.22)");
-
-  // Subtle isometric floor grid lines
-  ctx.strokeStyle = "rgba(148,163,184,0.055)";
-  ctx.lineWidth = 1;
-  for (let c = 2; c < COLS; c += 2) {
-    const a = toIso(c, 0, 0), b = toIso(c, ROWS, 0);
-    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-  }
-  for (let r = 2; r < ROWS; r += 2) {
-    const a = toIso(0, r, 0), b = toIso(COLS, r, 0);
-    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-  }
-
-  // Back 3D Architectural Walls
-  drawIsoBox(ctx, 0, 0, COLS, 0.45, 22, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 0, 0, 0.45, ROWS, 22, 0, "#475569", "#334155", "#1e293b");
-
-  // Low glass/slate interior 3D room dividers with wide doorways
-  drawIsoBox(ctx, 0.5, 10.3, 15, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 20.0, 10.3, 21.5, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 0.5, 19.7, 15, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 20.0, 19.7, 21.5, 0.35, 10, 0, "#475569", "#334155", "#1e293b");
-  // Divider between Canteen and Nap Room
-  drawIsoBox(ctx, 20.9, 20.2, 0.35, 4.5, 10, 0, "#475569", "#334155", "#1e293b");
-  drawIsoBox(ctx, 20.9, 28.0, 0.35, 5.5, 10, 0, "#475569", "#334155", "#1e293b");
+  drawBuilding(ctx);
 
   // 👑 Golden 3D Chair Throne Dais (drag-and-drop target)
-  const glowFill = dragChar.value
+  const glowFill = dragChar.value && canSetChair(dragChar.value)
     ? (overChairZone.value ? "rgba(251, 191, 36, 0.42)" : "rgba(251, 191, 36, 0.20)")
     : "rgba(251, 191, 36, 0.09)";
-  const glowStroke = dragChar.value
+  const glowStroke = dragChar.value && canSetChair(dragChar.value)
     ? (overChairZone.value ? "#fbbf24" : "rgba(251, 191, 36, 0.85)")
     : "rgba(251, 191, 36, 0.4)";
   drawIsoQuad(ctx, CHAIR_GRID.c1, CHAIR_GRID.r1, CHAIR_GRID.c2, CHAIR_GRID.r2, 1, glowFill, glowStroke, dragChar.value ? 2.5 : 1.2);
   draw3DDesk(ctx, 4.6, 3.3, 2.6, "#fbbf24");
-
-  // Zone 3D Floor Labels
-  const labelAt = (c: number, r: number, text: string, color: string) => {
-    const p = toIso(c, r, 2);
-    ctx.font = `bold ${Math.max(9, Math.round(10 * Math.sqrt(camZoom.value)))}px monospace`;
-    ctx.fillStyle = color;
-    ctx.fillText(text, p.x, p.y);
-  };
-  labelAt(1.8, 7.1, dragChar.value ? "👑 THA VAO DAY = CHAIR" : "👑 CHAIR THRONE", "#fbbf24");
-  labelAt(11.5, 1.3, "🏢 BAN LANH DAO ACTIVE (GEMINI / CHAIR / ACTIVE)", "rgba(251, 191, 36, 0.88)");
-  labelAt(2.2, 11.7, "⚡ SAN NHAN VIEN & BATCH (CHATGPT / GEMINI CHAT)", "rgba(125, 211, 252, 0.85)");
-  labelAt(1.8, 21.0, "☕ CAN TIN & CA PHE (DU AN IT DUNG)", "rgba(252, 211, 77, 0.9)");
-  labelAt(22.5, 21.0, "💤 PHONG NGU TRUA (CLAUDE / CODEX / SEP NGHI)", "rgba(147, 197, 253, 0.9)");
 
   // Draw 3D Furniture sorted by isometric depth (c + r)
   type Drawable = { depth: number; draw: () => void };
   const scene: Drawable[] = [];
 
   for (const s of BOSS_SLOTS) {
-    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 2.2, "#60a5fa") });
+    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 3.2, "#7bd9ff") });
   }
   for (const s of STAFF_SLOTS) {
-    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 1.8, "#34d399") });
+    scene.push({ depth: s.c + s.r - 0.6, draw: () => draw3DDesk(ctx, s.c, s.r, 2.55, "#58edcb") });
   }
-  scene.push({ depth: 2.9 + 17.9, draw: () => draw3DCoffeeBar(ctx) });
+  scene.push({ depth: 2.9 + 22.3, draw: () => draw3DCoffeeBar(ctx) });
   for (const t of CANTEEN_TABLES) {
     scene.push({ depth: t.c + t.r, draw: () => draw3DCanteenTable(ctx, t.c, t.r) });
   }
@@ -1301,78 +1275,140 @@ function renderOffice() {
   drawDeconflictedLabels(ctx, visibleChars.value);
   for (const ch of visibleChars.value) drawBubble(ctx, ch);
 
-  // Floating dragged Boss under cursor
+  if (dragChar.value && dropSpot.value) {
+    const p = toIso(dropSpot.value.c, dropSpot.value.r);
+    ctx.fillStyle = "rgba(20, 240, 175, .4)";
+    ctx.strokeStyle = "#bbffeb";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, 22, 11, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
   if (dragChar.value) {
     draw3DCharacter(ctx, dragChar.value, { x: dragPos.value.x, y: dragPos.value.y + 12 * camZoom.value });
   }
 }
 
-let timer: number | undefined;
 let rafId = 0;
+let previousTime = 0;
+let onScreen = true;
+let visibilityObserver: IntersectionObserver | undefined;
+let lastDraw = 0;
+let sizeObserver: ResizeObserver | undefined;
+function frame(time: number) {
+  rafId = requestAnimationFrame(frame);
+  if (!onScreen || document.hidden || time - lastDraw < 30) return;
+  lastDraw = time;
+  if (time - previousTime > 150) previousTime = time - 50;
+  while (time - previousTime >= 50) {
+    stepAnimation();
+    previousTime += 50;
+  }
+  renderOffice();
+}
+
+function resizeCanvas() {
+  const canvas = canvasRef.value;
+  if (!canvas) return;
+  const scale = Math.min(2, Math.max(1, canvas.clientWidth * window.devicePixelRatio / CANVAS_W));
+  canvas.width = Math.round(CANVAS_W * scale);
+  canvas.height = Math.round(CANVAS_H * scale);
+  canvas.getContext("2d")?.setTransform(scale, 0, 0, scale, 0, 0);
+  renderOffice();
+}
+
+watch(() => props.activeProjects, projects => {
+  if (project.value && !projects.includes(project.value)) project.value = "";
+});
+watch([roster, activeFilter], syncRealAgents, {immediate: true});
+let initial = true;
+watch(() => props.liveActivity, list => {
+  if (!list.length) return;
+  for (const ev of [...list].reverse()) {
+    if (seenLiveIds.has(ev.id)) continue;
+    seenLiveIds.add(ev.id);
+    if ((!initial || ev.source === "registry") && (!ev.at || Date.now() - ev.at < 90_000)) animateRealEvent(ev);
+  }
+  initial = false;
+  while (seenLiveIds.size > 300) seenLiveIds.delete(seenLiveIds.values().next().value!);
+}, {immediate: true, flush: "post"});
 
 onMounted(() => {
-  syncRealAgents(props.liveAgents);
-  renderOffice();
-  timer = window.setInterval(() => {
-    if (document.hidden) return;
-    stepAnimation();
-    rafId = requestAnimationFrame(renderOffice);
-  }, 50);
+  resizeCanvas();
+  sizeObserver = new ResizeObserver(resizeCanvas);
+  if (canvasRef.value) {
+    sizeObserver.observe(canvasRef.value);
+    visibilityObserver = new IntersectionObserver(([entry]) => { onScreen = entry.isIntersecting; });
+    visibilityObserver.observe(canvasRef.value);
+  }
+  rafId = requestAnimationFrame(frame);
 });
-
-watch(() => props.liveAgents, (list) => { syncRealAgents(list); }, { deep: true });
-
-watch(() => props.liveActivity, (list) => {
-  syncRealAgents(props.liveAgents);
-  if (!list || list.length === 0) return;
-  const fresh = list.filter(ev => !seenLiveIds.has(ev.id));
-  if (seenLiveIds.size === 0) {
-    for (const ev of list) seenLiveIds.add(ev.id);
-    if (list[0]) animateRealEvent(list[0]);
-    return;
-  }
-  for (const ev of fresh.reverse()) {
-    seenLiveIds.add(ev.id);
-    animateRealEvent(ev);
-  }
-}, { deep: true });
-
 onBeforeUnmount(() => {
-  if (timer !== undefined) clearInterval(timer);
-  if (rafId) cancelAnimationFrame(rafId);
+  cancelPointer();
+  cancelAnimationFrame(rafId);
+  sizeObserver?.disconnect();
+  visibilityObserver?.disconnect();
 });
 </script>
 
 <style scoped>
-.pa-office { display: flex; flex-direction: column; gap: 10px; }
-.pa-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
-.pa-title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.pa-title { font-weight: 800; font-size: 0.98rem; color: #f8fafc; }
-.pa-badge { font-size: 0.72rem; padding: 2px 9px; border-radius: 999px; background: rgba(59,130,246,0.2); color: #93c5fd; border: 1px solid rgba(59,130,246,0.35); }
-.pa-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.pa-filter-group, .pa-zoom-group { display: flex; align-items: center; gap: 4px; }
-.pa-pill-btn { padding: 3px 9px; border-radius: 999px; border: 1px solid rgba(148,163,184,0.3); background: rgba(30,41,59,0.75); color: #cbd5e1; font-size: 0.72rem; cursor: pointer; }
-.pa-pill-btn--on { background: rgba(59,130,246,0.32); border-color: #60a5fa; color: #f8fafc; font-weight: 700; }
-.pa-zoom-val { font-family: monospace; font-size: 0.72rem; min-width: 38px; text-align: center; color: #cbd5e1; }
-.pa-subbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
-.pa-proj-list { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.pa-proj-pill { font-family: monospace; font-size: 0.71rem; padding: 2px 7px; border-radius: 999px; background: rgba(16,185,129,0.18); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); font-weight: 700; }
-.pa-live-dot { display: flex; align-items: center; gap: 6px; font-size: 0.73rem; color: #6ee7b7; }
-.dot-pulse { width: 8px; height: 8px; border-radius: 999px; background: #10b981; display: inline-block; box-shadow: 0 0 8px #10b981; }
-.pa-stage { position: relative; overflow: hidden; border-radius: 12px; border: 1px solid rgba(148,163,184,0.28); background: #0b1120; user-select: none; }
-.pa-canvas { display: block; width: 100%; height: auto; margin: 0 auto; cursor: grab; }
-.pa-canvas--dragging, .pa-canvas--panning { cursor: grabbing; }
-.pa-tooltip { position: absolute; pointer-events: none; z-index: 10; min-width: 210px; max-width: 290px; padding: 8px 10px; border-radius: 8px; background: rgba(15,23,42,0.96); border: 1px solid rgba(56,189,248,0.6); box-shadow: 0 8px 24px rgba(0,0,0,0.45); font-size: 0.76rem; color: #f8fafc; }
-.pa-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 3px; }
-.pa-tt-proj { font-family: monospace; font-size: 0.7rem; color: #6ee7b7; font-weight: 700; }
-.pa-tt-zone { font-size: 0.7rem; color: #fde68a; margin-bottom: 3px; }
-.pa-tt-id { margin-bottom: 3px; word-break: break-all; }
-.pa-tt-id code { color: #fde68a; font-size: 0.72rem; }
-.pa-tt-task { opacity: 0.8; font-size: 0.72rem; }
-.pa-bottom { display: grid; grid-template-columns: 1.25fr 1.15fr; gap: 10px; }
-@media (max-width: 820px) { .pa-bottom { grid-template-columns: 1fr; } }
-.pa-inspector, .pa-feed { padding: 10px 12px; border-radius: 10px; background: rgba(15,23,42,0.65); border: 1px solid rgba(148,163,184,0.22); }
-.pa-inspector--pinned { border-color: rgba(251,191,36,0.5); }
+.pa-office { display: grid; gap: 14px; font-size: .875rem; min-width: 0; }
+.pa-office button { transition: color .16s, background .16s; }
+.pa-office button:focus-visible { outline: 2px solid #82efce; outline-offset: -2px; }
+.pa-toolbar, .pa-controls, .pa-filter-group, .rail-heading, .map-footer, .map-legend, .map-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pa-toolbar, .rail-heading { justify-content: space-between; }
+.pa-filter-group { background: #131d2c; border: 1px solid var(--line); padding: 4px; border-radius: 11px; gap: 3px; }
+.pa-pill-btn { color: #b9c7da; padding: 5px 14px; border-radius: 7px; font-weight: 500; }
+.pa-pill-btn:hover, .map-tools button:hover, .person:hover { background: #223046; color: #fff; }
+.pa-pill-btn[aria-pressed=true] { color: #0b2826; background: #83eacb; font-weight: 650; }
+.pa-controls { font-size: .82rem; color: #c4d2e4; gap: 18px; }
+.pa-controls label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.pa-controls input { accent-color: #86edcf; width: 15px; height: 15px; }
+.pa-controls select, .roster input { border-radius: 8px; background: #151f30; border: 1px solid #35445a; padding: 8px 12px; color: #e4eefa; max-width: 240px; }
+.office-grid { display: grid; grid-template-columns: minmax(0, 1fr) clamp(300px, 24vw, 354px); gap: 16px; }
+.pa-stage, .pa-rail { position: relative; overflow: hidden; background: #111a29; border: 1px solid var(--line); border-radius: 16px; min-width: 0; }
+.pa-stage { align-self: start; user-select: none; }
+.pa-canvas { display: block; width: 100%; aspect-ratio: 5/3; cursor: grab; touch-action: none; }
+.pa-canvas--dragging { cursor: grabbing; }
+.map-legend, .map-tools { position: absolute; top: 14px; color: #d1dff0; font-size: .8rem; }
+.map-legend { left: 17px; pointer-events: none; gap: 6px; align-items: flex-start; flex-direction: column; }
+.map-legend span + span { color: var(--dim); }
+.map-legend i { display: inline-block; width: 8px; height: 8px; margin-right: 8px; background: #86edcf; border-radius: 2px; }
+.map-tools { right: 14px; background: #121e30ed; border: 1px solid #39485c; border-radius: 9px; gap: 0; overflow: hidden; }
+.map-tools button { min-width: 34px; height: 34px; font-size: 1.15rem; }
+.map-tools button:nth-child(2) { min-width: 52px; font: .78rem var(--font-mono); border-inline: 1px solid var(--line); }
+.map-footer { padding: 12px 16px; color: var(--dim); gap: 12px; border-top: 1px solid var(--line); font-size: .8rem; }
+.map-footer span { margin-right: auto; }
+.map-footer button, .rail-heading button { color: #83eacb; font-size: .8rem; }
+.map-footer button:hover, .rail-heading button:hover { text-decoration: underline; }
+.pa-tooltip { position: absolute; pointer-events: none; z-index: 2; width: min(255px, 92%); padding: 10px 12px; border-radius: 10px; background: #0c1424f5; border: 1px solid #456177; box-shadow: 0 6px 24px #0004; font-size: .8rem; overflow-wrap: anywhere; }
+.pa-tt-zone { color: #84ebd2; }
+.pa-tt-task { color: #d3dfed; max-height: 4.5em; overflow: hidden; }
+.pa-rail { display: grid; grid-template-rows: minmax(0, 57fr) minmax(0,43fr); height: 100%; contain: size; }
+.roster, .pa-feed, .pa-inspector { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 15px 16px; gap: 10px; }
+.pa-inspector { overflow: auto; overflow-wrap: anywhere; }
+.rail-heading h3 { font-size: 1rem; font-weight: 650; }
+.roster input { width: 100%; max-width: 100%; min-width: 0; }
+.people, .pa-feed-list { overflow: auto; min-height: 0; scrollbar-width: thin; scrollbar-color: #3c5068 transparent; }
+.people { margin: 0 -7px; }
+.person { width: 100%; border-radius: 8px; display: flex; align-items: center; text-align: left; gap: 10px; padding: 8px 7px; }
+.avatar { width: 33px; height: 33px; flex: none; border-radius: 9px; background: color-mix(in srgb, var(--shirt), #162238 75%); display: grid; place-items: center; }
+.avatar i { display: block; width: 12px; height: 12px; background: #ffc595; box-shadow: inset 0 4px #191832, 0 9px 0 var(--shirt); transform: translateY(-4px); }
+.avatar i::after { content: ""; display: block; background: #221c35; width: 2px; height: 2px; transform: translate(2px,6px); box-shadow: 6px 0 #221c35; }
+.who { flex: 1; display: grid; min-width: 0; }
+.who > * { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.who b, .pa-feed-list b { font-weight: 550; }
+.who small, .pa-feed-list time { color: #9cacc1; font-size: .72rem; font-variant-numeric: tabular-nums; }
+.presence { font-size: .72rem; color: #a2b2c9; flex: none; }
+.presence.online { color: #75dfbb; }
+.presence.busy { color: #ffca82; }
+.pa-feed { border-top: 1px solid var(--line); }
+.pa-feed-list { margin: 0; font-size: .8rem; }
+.pa-feed-list li { position: relative; padding-left: 15px; padding-bottom: 14px; overflow-wrap: anywhere; }
+.pa-feed-list li::before { content: ""; position: absolute; width: 6px; height: 6px; border-radius: 50%; top: 6px; left: 0; background: #7e8fb1; }
+.pa-feed-list li:first-child::before { background: #81ebcb; }
+.pa-feed-list li > div { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.pa-feed-list time { flex: none; }
+.pa-feed-list p { margin-top: 3px; color: #acbcd1; }
+.pa-proj-pill { font-size: .8rem; color: #7ae2c1; }
 .pa-ins-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
 .pa-role { font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; background: rgba(245,158,11,0.2); color: #fde68a; font-weight: 700; }
 .pa-state { font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; background: rgba(59,130,246,0.2); color: #93c5fd; }
@@ -1389,9 +1425,27 @@ onBeforeUnmount(() => {
 .pa-chat-input { flex: 1; padding: 6px 9px; border-radius: 6px; border: 1px solid rgba(148,163,184,0.35); background: rgba(15,23,42,0.9); color: #f8fafc; font-size: 0.78rem; }
 .pa-chat-feedback { font-size: 0.74rem; color: #6ee7b7; }
 .pa-hint { font-size: 0.78rem; opacity: 0.78; line-height: 1.45; }
-.pa-feed-title { font-size: 0.76rem; font-weight: 700; opacity: 0.85; margin-bottom: 6px; }
-.pa-feed-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 140px; overflow-y: auto; font-size: 0.75rem; }
-.pa-feed-list li { display: flex; gap: 6px; align-items: baseline; }
-.pa-ts { font-family: monospace; opacity: 0.55; flex-shrink: 0; }
-.pa-ev-proj { font-family: monospace; color: #6ee7b7; font-size: 0.72rem; flex-shrink: 0; }
+
+.pa-chat-input { min-width: 0; }
+.pa-inspector > button { align-self: flex-start; }
+@media (max-width: 1000px) {
+ .office-grid { grid-template-columns: minmax(0,1fr); }
+ .pa-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: 295px; contain: none; }
+ .pa-feed { border-top: 0; border-left: 1px solid var(--line); }
+}
+@media (max-width: 620px) {
+ .pa-office { gap: 10px; }
+ .pa-controls, .pa-filter-group { width: 100%; justify-content: space-between; gap: 2px; font-size: .78rem; }
+ .pa-controls select { max-width: 48%; }
+ .pa-pill-btn { padding: 6px 5px; flex: 1 1 auto; }
+ .map-legend { left: 9px; gap: 0; }
+ .map-legend, .map-tools { top: 7px; font-size: .68rem; }
+ .map-tools { right: 7px; }
+ .map-tools button { min-width: 28px; height: 28px; }
+ .map-tools button:nth-child(2) { min-width: 40px; font-size: .67rem; }
+ .map-footer { gap: 6px 14px; padding: 9px 11px; font-size: .73rem; }
+ .pa-rail { display: flex; height: auto; flex-direction: column; }
+ .pa-feed { border: 0; border-top: 1px solid var(--line); }
+ .roster, .pa-feed { max-height: 295px; }
+}
 </style>

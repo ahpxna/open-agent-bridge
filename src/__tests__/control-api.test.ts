@@ -371,3 +371,26 @@ describe('registry server control mount', () => {
     expect(existsSync(join(runtime, 'state.sqlite.native.sqlite'))).toBe(true);
   });
 });
+
+describe('company activity', () => {
+  it('distinguishes assignments and unhealthy clients from live agents, and sorts across midnight', async () => {
+    const f = await fixture();
+    Object.assign(f.claude, {healthy: false});
+    writeFileSync(join(f.runtime, 'company.json'), JSON.stringify({
+      default: {}, projects: {[f.project]: {gemini: 'c_1234567890abcdef'}},
+    }));
+    const before = new Date();
+    before.setDate(before.getDate() - 1);
+    const stamp = before.toLocaleDateString('sv-SE').slice(5);
+    writeFileSync(join(f.project, 'gemini.md'), '- [' + stamp + ' 23:58] Claude: earlier\n');
+    const now = new Date().toISOString();
+    mkdirSync(join(f.runtime, 'logs'), {recursive: true});
+    writeFileSync(join(f.runtime, 'logs/company-router.jsonl'),
+      JSON.stringify({ts: now, action: 'delegate', project: f.project, detail: 'newest'}) + '\n');
+    const {body, status} = await f.request('/company');
+    expect(status).toBe(200);
+    expect(body.liveAgents).toContainEqual(expect.objectContaining({agentId: 'claude-test', online: false}));
+    expect(body.liveAgents).toContainEqual(expect.objectContaining({chatId: 'c_1234567890abcdef', assigned: true, online: false}));
+    expect(body.liveActivity.slice(0, 2).map((e: {text: string}) => e.text)).toEqual(['newest', 'earlier']);
+  });
+});

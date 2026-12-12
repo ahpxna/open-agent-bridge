@@ -53,7 +53,8 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   const registryUrl = options.registryUrl ?? 'http://localhost:4999', registry = new RegistryClient(registryUrl), transport = new ChannelTransport({registryUrl});
   const clients = options.clients ?? (async () => {
     const [live, offline] = await Promise.all([registry.listAgents(), registry.listOfflineClients()]);
-    return [...live, ...offline.filter(c => !live.some(a => a.agentId === c.agentId))];
+    const connected = new Set(live.map(a => a.agentId));
+    return [...live, ...offline.filter(c => !connected.has(c.agentId))];
   });
   const post = options.post ?? ((message: ChannelMessage) => transport.postChannelMessage(message));
   const project = (value: unknown) => {
@@ -348,13 +349,22 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     return {error: `Không tìm thấy phiên ${expectedRole ?? 'agent'} khớp điều kiện đã chọn.`};
   };
 
+  // Live events can arrive in bursts. A missing login or a failed quota
+  // provider must not launch a fresh subprocess on every dashboard read.
+  const quotaAttempts = new Map<string, number>();
+  function refreshDue(key: string, now: number) {
+    if (now - (quotaAttempts.get(key) ?? 0) < 30_000) return false;
+    quotaAttempts.set(key, now);
+    return true;
+  }
+
   get('/company', async () => {
     const state = company.readState();
     const allClients = await clients();
     const onlineRoles = new Set<string>();
     let chatgptOnline = false;
     for (const c of allClients) {
-      if ('offline' in c && c.offline) continue;
+      if (('offline' in c && c.offline) || ('healthy' in c && c.healthy === false)) continue;
       if (c.agentId.startsWith('client-chatgpt-')) chatgptOnline = true;
       const cls = classifyRegistrationBossRole(c);
       if (cls.ok) onlineRoles.add(cls.role);
@@ -367,12 +377,12 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       const binary = process.env.OAB_CODEX_BINARY ?? 'codex';
       for (const h of [homes.desktop, homes.cli]) {
         const cached = cachedCodexLiveRateLimits(h);
-        if (!cached || nowMs - cached.at > 90_000) {
+        if ((!cached || nowMs - cached.at > 90_000) && refreshDue(h, nowMs)) {
           void codexLiveRateLimits(binary, 15_000, {home: h}).catch(() => null);
         }
       }
       const agyCache = readAgyUsageCache(join(runtime, 'antigravity-usage.json'));
-      if (!agyCache || nowMs - (agyCache.at ?? 0) > 300_000) {
+      if ((!agyCache || nowMs - (agyCache.at ?? 0) > 300_000) && refreshDue('agy', nowMs)) {
         const agy = findAgyBinary();
         if (agy) void fetchAgyUsage(agy, runtime).catch(() => null);
       }
@@ -407,7 +417,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
         const ageMs = Math.max(0, nowMs - r.at);
         return {
           source: live ? 'live' : 'rollout',
-          stale: !live && ageMs > 10 * 60_000,
+          stale: ageMs > (live ? 120_000 : 10 * 60_000),
           at: r.at,
           primaryUsed: r.primary,
           secondaryUsed: r.secondary,
@@ -460,6 +470,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     const {liveAgents, liveActivity, activeProjects} = collectLiveOfficeState({
       home,
       runtimeDir: runtime,
+      statePath,
       state,
       clients: allClients,
       debugEvents: debug,
@@ -474,7 +485,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
         quotaReading: b.role === 'codex' ? codexHomes.desktop.reading : b.role === 'codex-cli' ? codexHomes.cli.reading : undefined,
         quotaInfo: buildBossQuota(b.role),
         accountsCount: b.role === 'codex' ? codexHomes.desktop.accounts.length : b.role === 'codex-cli' ? codexHomes.cli.accounts.length : undefined,
-        online: b.role === 'gemini' ? true : onlineRoles.has(b.role),
+        online: onlineRoles.has(b.role) || liveAgents.some(a => a.bossRole === b.role && a.online),
         resting: state.resting.includes(b.role),
         isDefaultChair: state.defaultChair.role === b.role,
       })),

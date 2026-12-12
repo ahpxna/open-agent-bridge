@@ -3,7 +3,8 @@ import { DefaultDashboardClientProfileResolver } from "@/lib/dashboard-client-pr
 import { createChannelMessage, deregisterClient, registerClient, sendClientHeartbeat } from "@/lib/registry-client";
 import type { ChannelAckPayload, ChannelMessagePayload, RegistryAgent, WsMessage } from "@/types";
 
-const REGISTRY_WS = import.meta.env.VITE_REGISTRY_WS ?? "ws://localhost:4999/ws";
+const REGISTRY_WS = import.meta.env.VITE_REGISTRY_WS ?? (typeof window === "undefined"
+  ? "ws://localhost:4999/ws" : new URL("/ws", window.location.origin.replace(/^http/, "ws")).href);
 const MAX_RECONNECT_DELAY = 30_000;
 const DASHBOARD_CLIENT_ID = "client-dashboard-ui";
 const DASHBOARD_PROJECT_NAME = "dashboard";
@@ -29,6 +30,7 @@ class DashboardChannelRuntime {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private destroyed = false;
   private registered = false;
+  private observer = false;
   private started = false;
   private listeners = new Map<keyof RuntimeEventMap, Set<Function>>();
 
@@ -165,16 +167,20 @@ class DashboardChannelRuntime {
     this.ws.onopen = () => {
       this.emit("status", "connected");
       this.reconnectDelay = 1_000;
-      this.ws?.send(JSON.stringify({ type: "identify", agentId: this.clientId }));
-      // Only register via HTTP if not already registered; identify handles WS mapping
-      if (!this.registered) {
-        void this.ensureRegistered();
-      }
+      if (!this.observer) this.identify();
     };
 
     this.ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data as string) as WsMessage;
+        if (this.observer && (
+          (msg.type === "snapshot" && !msg.agents.some(a => a.agentId === this.clientId)) ||
+          ((msg.type === "agent.deregistered" || msg.type === "agent.removed") && msg.data.agentId === this.clientId)
+        )) {
+          // The active tab exited. Restore the shared address on a remaining tab.
+          this.observer = false;
+          this.identify();
+        }
         // Emit critical channel events FIRST (chat panel depends on these)
         if (msg.type === "channel.message" && this.clientProfile.acceptsDirectedMessage(msg.data, this.clientId)) {
           this.emit("channelMessage", msg.data);
@@ -190,16 +196,29 @@ class DashboardChannelRuntime {
     };
 
     this.ws.onclose = (event: CloseEvent) => {
-      if (!this.destroyed && event.code !== 4001) {
-        this.emit("status", "disconnected");
-        this.scheduleReconnect();
+      if (this.destroyed) return;
+      this.emit("status", "disconnected");
+      if (event.code === 4001) {
+        // The newer tab owns the dashboard client ID. Subscribe to broadcasts
+        // without claiming it back or deregistering it on unload.
+        this.observer = true;
       }
+      // The registry removes the owner when its socket drops.
+      this.registered = false;
+      if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+      this.scheduleReconnect();
     };
 
     this.ws.onerror = () => {
       this.emit("status", "error");
       this.ws?.close();
     };
+  }
+
+  private identify(): void {
+    this.ws?.send(JSON.stringify({ type: "identify", agentId: this.clientId }));
+    if (!this.registered) void this.ensureRegistered();
   }
 
   private scheduleReconnect(): void {
@@ -213,7 +232,9 @@ class DashboardChannelRuntime {
 
   private async ensureRegistered(): Promise<void> {
     try {
+      const socket = this.ws;
       await registerClient(this.getClientRegistration());
+      if (this.destroyed || this.observer || socket !== this.ws || socket?.readyState !== WebSocket.OPEN) return;
       this.registered = true;
       this.startHeartbeat();
     } catch {
@@ -236,7 +257,7 @@ class DashboardChannelRuntime {
 
   private handleBeforeUnload = () => {
     if (!this.registered) return;
-    void fetch(`${import.meta.env.VITE_REGISTRY_URL ?? "http://localhost:4999"}/agents/${encodeURIComponent(this.clientId)}`, {
+    void fetch(`${import.meta.env.VITE_REGISTRY_URL ?? window.location.origin}/agents/${encodeURIComponent(this.clientId)}`, {
       method: "DELETE",
       keepalive: true,
     }).catch(() => undefined);

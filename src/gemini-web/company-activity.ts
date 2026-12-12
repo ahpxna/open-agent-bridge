@@ -8,6 +8,7 @@ import {readCompany} from './company-roster.js';
 import type {CodexTwin} from './codex-twins.js';
 import {NativeWorkflow} from './native-workflow.js';
 import {classifyRegistrationBossRole} from './session-router.js';
+import {readWorkerLanes} from './worker-status.js';
 import {discoverMeetingFiles} from './meeting-watch.js';
 
 export interface LiveOfficeAgent {
@@ -28,12 +29,14 @@ export interface LiveOfficeAgent {
   online: boolean;
   resting: boolean;
   busy: boolean;
+  assigned?: boolean;
   currentTask: string;
 }
 
 export interface LiveOfficeEvent {
   id: string;
   ts: string;
+  at: number;
   from: string;
   to: string;
   projectName: string;
@@ -88,6 +91,7 @@ function actorLabel(raw: string): string {
 export function collectLiveOfficeState(opts: {
   home: string;
   runtimeDir: string;
+  statePath?: string;
   state: CompanyState;
   clients: AgentRegistration[];
   debugEvents: CompanyDebugEvent[];
@@ -108,6 +112,7 @@ export function collectLiveOfficeState(opts: {
     agents.set(agent.id, previous ? {
       ...previous,
       online: previous.online || agent.online,
+      assigned: previous.assigned || agent.assigned,
       busy: previous.busy || agent.busy,
       currentTask: agent.busy || !previous.online ? agent.currentTask : previous.currentTask,
     } : agent);
@@ -132,7 +137,7 @@ export function collectLiveOfficeState(opts: {
     if (!project || !nonempty(c.agentId)) continue;
     const identity = c.identity ?? 'global';
     if (!nonempty(identity)) continue;
-    const online = !('offline' in c && c.offline === true);
+    const online = !('offline' in c && c.offline === true) && !('healthy' in c && c.healthy === false);
     const result = classifyRegistrationBossRole(c);
     if (result.ok) {
       const {role, provider, sessionId, twin, home} = result;
@@ -172,17 +177,22 @@ export function collectLiveOfficeState(opts: {
   // 2. Worker lanes: a home must be present and validated. Without an explicit
   // namespace, the lane cannot be merged into any registry identity.
   const workerStatusPath = join(opts.runtimeDir, 'worker-status.json');
-  if (existsSync(workerStatusPath)) {
+  const statePath = opts.statePath ?? join(opts.runtimeDir, 'gemini-web.sqlite');
+  const hasLaneDb = existsSync(statePath + '.resumes.sqlite');
+  if (hasLaneDb || existsSync(workerStatusPath)) {
     try {
-      const ws = JSON.parse(readFileSync(workerStatusPath, 'utf8')) as {
+      // The relay snapshot can lag by a minute. The lane reader checks the current
+      // PID and progress timestamps without changing the queue or opening a writer.
+      const ws = hasLaneDb ? {lanes: readWorkerLanes(statePath)} : JSON.parse(readFileSync(workerStatusPath, 'utf8')) as {
         lanes?: Array<{lane?: string; threadId?: string; cwd?: string; home?: string;
           identity?: string; lastTask?: string; running?: boolean; codexTwin?: CodexTwin}>;
       };
+      const age = hasLaneDb ? 0 : Date.now() - statSync(workerStatusPath).mtimeMs;
       for (const lane of ws.lanes ?? []) {
         const project = canonicalProject(lane.cwd);
         if (!project || !nonempty(lane.threadId)) continue;
         const identity = nonempty(lane.identity) ? lane.identity : explicitIdentity;
-        const result = nonempty(lane.home) ? classifyRegistrationBossRole({
+        const result = nonempty(lane.home) && lane.codexTwin !== 'unknown' ? classifyRegistrationBossRole({
           sessionContext: {provider: 'codex', sessionId: lane.threadId,
             codexHome: lane.home, codexTwin: lane.codexTwin},
         }) : undefined;
@@ -190,6 +200,7 @@ export function collectLiveOfficeState(opts: {
         const role = result?.ok ? result.role : undefined;
         const home = result?.ok ? result.home : undefined;
         const verifiedIds = bound ? [lane.threadId] : undefined;
+        const running = bound && lane.running === true && age >= -1000 && age <= 120_000;
         track({
           id: officeId(bound ? 'verified' : 'unresolved-lane', identity, project,
             role ?? 'codex', home, lane.threadId),
@@ -198,8 +209,8 @@ export function collectLiveOfficeState(opts: {
           codexHome: home, identity, sessionId: lane.threadId,
           roleLabel: bound ? 'Boss' : 'Unresolved',
           projectName: projectTag(project), projectPath: project, chatId: lane.threadId,
-          online: bound && lane.running === true, resting: role ? resting.has(role) : false,
-          busy: bound && lane.running === true,
+          online: running, resting: role ? resting.has(role) : false,
+          busy: running,
           currentTask: bound ? (lane.lastTask ? 'Task: ' + lane.lastTask : 'Lane ' + (lane.lane ?? 'meeting'))
             : result?.ok ? 'Lane identity unavailable' : result?.detail ?? 'Lane home unavailable',
         }, verifiedIds);
@@ -229,7 +240,7 @@ export function collectLiveOfficeState(opts: {
         identity, sessionId: geminiId,
         roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
         projectName: projectTag(project), projectPath: project, chatId: geminiId,
-        online: true, resting: resting.has('gemini'), busy: false,
+        online: false, assigned: true, resting: resting.has('gemini'), busy: false,
         currentTask: 'Gemini Task Boss tại ' + projectTag(project),
       }, [geminiId]);
     }
@@ -242,7 +253,7 @@ export function collectLiveOfficeState(opts: {
         identity, sessionId: claudeId,
         roleLabel: resting.has('claude') ? 'Nghỉ' : 'Boss',
         projectName: projectTag(project), projectPath: project, chatId: claudeId,
-        online: false, resting: resting.has('claude'), busy: false,
+        online: false, assigned: true, resting: resting.has('claude'), busy: false,
         currentTask: resting.has('claude') ? 'Claude đang nghỉ tại ' + projectTag(project) : 'Claude Boss tại ' + projectTag(project),
       }, [claudeId]);
     }
@@ -266,7 +277,7 @@ export function collectLiveOfficeState(opts: {
             identity, sessionId: routeId,
             roleLabel: resting.has('gemini') ? 'Nghỉ' : 'Boss',
             projectName: projectTag(project), projectPath: project, chatId: routeId,
-            online: true, resting: resting.has('gemini'), busy: false,
+            online: false, assigned: true, resting: resting.has('gemini'), busy: false,
             currentTask: 'Gemini Task (' + routeId + ') tại ' + projectTag(project),
           }, [routeId]);
         }
@@ -337,7 +348,7 @@ export function collectLiveOfficeState(opts: {
       sessionId: staffSession,
       roleLabel: s.provider === 'chatgpt' ? 'ChatGPT Staff' : 'Gemini Staff',
       projectName: projectTag(project), projectPath: project,
-      chatId: s.chatUrl || s.thread || s.staffId, online: false, resting: false, busy: false,
+      chatId: s.chatUrl || s.thread || s.staffId, online: false, assigned: true, resting: false, busy: s.status === 'busy',
       currentTask: s.lastTask || 'Configured staff (offline)',
     }, [staffSession, s.staffId]);
   }
@@ -387,7 +398,7 @@ export function collectLiveOfficeState(opts: {
   const seenEv = new Set<string>();
   const addEvent = (project: string, ev: Omit<LiveOfficeEvent, 'id' | 'projectName' | 'projectPath'>) => {
     projects.add(project);
-    const id = digest([ev.ts, project, ev.from, ev.to, ev.text, ev.source]);
+    const id = digest([ev.at, project, ev.from, ev.to, ev.text, ev.source]);
     if (seenEv.has(id)) return;
     seenEv.add(id);
     events.push({id, projectName: projectTag(project), projectPath: project, ...ev});
@@ -422,7 +433,7 @@ export function collectLiveOfficeState(opts: {
             chatId: it.conversationId, online: false, resting: false, busy: stillRunning,
             currentTask: (stillRunning ? 'Đang chạy lô ' : 'Đã xong lô ') + (data.task ?? '') + ': ' + it.thread,
           }, identity !== undefined ? [it.conversationId] : undefined);
-          addEvent(project, {ts, from: UNKNOWN, to: identity !== undefined ? id : UNKNOWN, kind: 'handoff',
+          addEvent(project, {ts, at: mtime, from: UNKNOWN, to: identity !== undefined ? id : UNKNOWN, kind: 'handoff',
             text: shortText('Phát lô ChatGPT (' + (data.task ?? 'batch') + '): ' + it.thread), source: 'batch'});
         }
       }
@@ -439,16 +450,20 @@ export function collectLiveOfficeState(opts: {
     try { return [{f, mtime: statSync(f).mtimeMs}]; } catch { return []; }
   }).sort((a, b) => b.mtime - a.mtime).slice(0, 8);
 
-  for (const {f: file} of sortedMeetingFiles) {
+  for (const {f: file, mtime} of sortedMeetingFiles) {
     const project = canonicalProject(dirname(file));
     if (!project) continue;
     try {
-      const matched: Array<{ts: string; who: string; body: string}> = [];
+      const matched: Array<{ts: string; at: number; who: string; body: string}> = [];
       for (const line of readFileSync(file, 'utf8').split('\n')) {
         const m = LOG_LINE_RE.exec(line.trim());
-        if (m) matched.push({ts: m[1]!, who: m[2]!.trim(), body: m[3]!.trim()});
+        if (!m) continue;
+        // Log lines omit the year, including files spanning New Year.
+        const date = new Date(new Date(mtime).getFullYear() + '-' + m[1]!.replace(' ', 'T'));
+        if (date.getTime() > mtime + 86_400_000) date.setFullYear(date.getFullYear() - 1);
+        matched.push({ts: m[1]!, at: date.getTime() || 0, who: m[2]!.trim(), body: m[3]!.trim()});
       }
-      matched.sort((a, b) => b.ts.localeCompare(a.ts));
+      matched.sort((a, b) => b.at - a.at);
       for (const item of matched.slice(0, 12)) {
         const from = actor(item.who, project, explicitIdentity);
         const identity = explicitIdentity ?? agents.get(from)?.identity;
@@ -461,7 +476,7 @@ export function collectLiveOfficeState(opts: {
         // Several targets or unresolved targets cannot be represented as one edge.
         const to = targets.size === 1 ? [...targets][0]! : UNKNOWN;
         if (from !== UNKNOWN && from === to) continue;
-        addEvent(project, {ts: item.ts, from, to, kind: mentions.length ? 'handoff' : 'talk',
+        addEvent(project, {ts: item.ts, at: item.at, from, to, kind: mentions.length ? 'handoff' : 'talk',
           text: shortText(item.body), source: 'gemini.md'});
       }
     } catch { /* Ignore unreadable meeting file. */ }
@@ -474,7 +489,7 @@ export function collectLiveOfficeState(opts: {
     const project = canonicalProject(d.project);
     if (!project) continue;
     const staffMatch = d.action === 'delegate' ? /\b(bot-[a-z]+-\d+)\b/i.exec(d.detail) : null;
-    addEvent(project, {ts: d.ts.slice(11, 16), from: UNKNOWN,
+    addEvent(project, {ts: new Date(d.ts).toTimeString().slice(0, 5), at: Date.parse(d.ts) || 0, from: UNKNOWN,
       to: staffMatch ? exact(staffMatch[1]!, project, explicitIdentity) : UNKNOWN,
       kind: 'handoff', text: shortText(d.detail), source: 'router'});
   }
@@ -489,7 +504,7 @@ export function collectLiveOfficeState(opts: {
   const label = (project: string) => (byTag.get(projectTag(project)) ?? 0) > 1 ? project : projectTag(project);
   for (const a of agents.values()) if (a.kind !== 'owner') a.projectName = label(a.projectPath);
   for (const ev of events) if (ev.projectPath) ev.projectName = label(ev.projectPath);
-  events.sort((a, b) => b.ts.localeCompare(a.ts));
+  events.sort((a, b) => b.at - a.at);
   return {
     liveAgents: [...agents.values()],
     liveActivity: events.slice(0, opts.limit ?? 30),

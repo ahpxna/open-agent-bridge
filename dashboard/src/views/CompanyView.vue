@@ -13,11 +13,53 @@
       </div>
     </div>
 
+    <header class="office-header">
+      <div class="office-brand">
+        <RouterLink to="/" aria-label="Về dashboard" title="Về dashboard">
+          <svg viewBox="0 0 32 32" width="29" height="29" fill="none" aria-hidden="true">
+            <path d="m2 10 14-7 14 7-14 7z" fill="#8bf5d2"/>
+            <path d="m2 15 14 7 14-7M2 21l14 7 14-7" stroke="#5ec4fc" stroke-width="3" stroke-linejoin="round"/>
+          </svg>
+          Agent Bridge
+        </RouterLink>
+        <span class="office-slash">/</span>
+        <h1>Văn phòng</h1>
+      </div>
+      <div class="owner-actions">
+        <span class="sync" :class="{ delayed: stale || status !== 'Trực tiếp' }" role="status">
+          <i/>{{ status }} <time v-if="lastSync">{{ new Date(lastSync).toLocaleTimeString('vi-VN') }}</time>
+        </span>
+        <button class="btn btn--sm reload" :disabled="loading" @click="load" title="Cập nhật ngay" aria-label="Tải lại">
+          <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+            <path d="M21 4v6h-6M20 10a8.5 8.5 0 1 0-.6 6"/>
+          </svg>
+        </button>
+        <button class="btn btn--sm" @click="controls?.scrollIntoView({block:'start'})">Điều hành ↓</button>
+      </div>
+    </header>
+    <div v-if="loadError" role="alert" class="banner banner--error">
+      {{ loadError }} · Đang thử kết nối lại{{ lastSync ? ". Đang hiển thị bản cập nhật gần nhất." : "…" }}
+    </div>
+    <!-- LIVE 3D ISOMETRIC OFFICE (REAL MULTI-PROJECT BRIDGE MONITOR) -->
+    <section v-if="showOffice2D" class="section">
+      <CompanyOffice2D
+        :live-agents="data?.liveAgents ?? []"
+        :live-activity="activity"
+        :active-projects="data?.activeProjects ?? []"
+        :chat-sending="chatSending"
+        :chat-feedback="chatFeedback"
+        :chair-sending="busy"
+        :chair-feedback="chairFeedback"
+        @set-chair="onOfficeSetChair"
+        @chat-agent="onOfficeChatAgent"
+      />
+    </section>
+
     <!-- TIER 1 (TOP): 4 BOSSES (BAN GIÁM ĐỐC) -->
-    <section class="section boss-section">
+    <section class="section boss-section" ref="controls">
       <div class="section-head">
         <div class="top-head-left">
-          <h2>Ban Giám Đốc ({{ data?.bosses?.length ?? 4 }} Sếp) — Điều khiển</h2>
+          <h2>Điều hành</h2>
           <div class="owner-stats">
             <span class="pill pill--gold">Chair: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
             <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
@@ -28,10 +70,9 @@
         </div>
         <div class="owner-actions">
           <button class="btn btn--sm" :disabled="quotaRefreshing" @click="refreshQuotaNow">
-            {{ quotaRefreshing ? "Đang đọc Quota…" : "🔄 Quota Realtime" }}
+            {{ quotaRefreshing ? "Đang đọc Quota…" : "Đọc lại quota" }}
           </button>
-          <button class="btn btn--sm" @click="showOffice2D = !showOffice2D">{{ showOffice2D ? "Ẩn Office 3D" : "Hiện Office 3D" }}</button>
-          <button class="btn btn--sm" :disabled="loading" @click="load">{{ loading ? "Đang tải…" : "Tải lại" }}</button>
+          <button class="btn btn--sm" @click="showOffice2D = !showOffice2D">{{ showOffice2D ? "Ẩn bản đồ" : "Hiện bản đồ" }}</button>
         </div>
       </div>
       <p v-if="busy" class="form-hint" role="status">Đang xử lý thao tác điều khiển…</p>
@@ -117,21 +158,6 @@
           </form>
         </article>
       </div>
-    </section>
-
-    <!-- LIVE 3D ISOMETRIC OFFICE (REAL MULTI-PROJECT BRIDGE MONITOR) -->
-    <section v-if="showOffice2D" class="section panel">
-      <CompanyOffice2D
-        :live-agents="data?.liveAgents ?? []"
-        :live-activity="data?.liveActivity ?? []"
-        :active-projects="data?.activeProjects ?? []"
-        :chat-sending="chatSending"
-        :chat-feedback="chatFeedback"
-        :chair-sending="busy"
-        :chair-feedback="chairFeedback"
-        @set-chair="onOfficeSetChair"
-        @chat-agent="onOfficeChatAgent"
-      />
     </section>
 
     <!-- TIER 2.5: DIRECT PRIVATE CHAT WITH ANY SPECIFIC BOSS OR STAFF -->
@@ -306,18 +332,22 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { useControlStore } from "@/stores/control";
 import CompanyOffice2D from "@/components/company/CompanyOffice2D.vue";
 
+import { useCompanyLive } from "@/components/company/useCompanyLive";
+
 const control = useControlStore();
+const controls = ref<HTMLElement>();
+const { data, load, loading, loadError, status, activity, lastSync, stale, now } = useCompanyLive();
 const showOffice2D = ref(true);
-const loading = ref(false);
+
 const quotaRefreshing = ref(false);
 const busy = ref(false);
 const error = ref("");
 const notice = ref("");
-const data = ref<any>(null);
+
 const preview = ref<any>(null);
 const escalateTarget = ref<"codex" | "codex-cli">("codex");
 const escalateText = ref("");
@@ -328,7 +358,7 @@ const directAgentId = ref("");
 const directPrompt = ref("");
 
 const form = reactive({
-  project: "/Users/phanan/AgentBridge",
+  project: "",
   topic: "",
   prefer: "chatgpt",
   task: "",
@@ -337,7 +367,7 @@ const form = reactive({
 
 const projectOptions = computed(() => {
   const list = data.value?.projects ?? [];
-  return list.length ? list : ["/Users/phanan/AgentBridge", "/Users/phanan/job-apply-os", "/Users/phanan/HackPrinceton"];
+  return list as string[];
 });
 
 const chatableAgents = computed(() => {
@@ -385,7 +415,7 @@ function formatQuotaLine(boss: any): string {
 }
 
 function formatAge(ts: number): string {
-  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const sec = Math.max(0, Math.floor((now.value - ts) / 1000));
   if (sec < 60) return `${sec}s trước`;
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}p trước`;
@@ -407,7 +437,7 @@ async function refreshQuotaNow() {
   try {
     await control.request("/workers/quota", {});
     await load();
-    notice.value = "Đã cập nhật quota realtime cho các Sếp.";
+    if (!loadError.value) notice.value = "Đã yêu cầu đọc lại quota. Xem thời gian cập nhật trên từng thẻ.";
   } catch (e: any) {
     error.value = e?.message ?? String(e);
   } finally {
@@ -468,20 +498,9 @@ function botCellTitle(idx: number) {
   return `${s.staffId} (${s.provider}) · ${shortPath(s.project)} · thread=${s.thread} · topics: ${s.topics.join(", ")}`;
 }
 
-async function load() {
-  loading.value = true;
-  error.value = "";
-  try {
-    data.value = await control.request("/company");
-    if (data.value?.projects?.length && !data.value.projects.includes(form.project)) {
-      form.project = data.value.projects[0];
-    }
-  } catch (e: any) {
-    error.value = e?.message ?? String(e);
-  } finally {
-    loading.value = false;
-  }
-}
+watch(projectOptions, projects => {
+  if (!projects.includes(form.project)) form.project = projects[0] ?? "";
+});
 
 async function setChair(role: string) {
   if (formBusy.value) return;
@@ -645,16 +664,6 @@ async function copyGuide() {
   } catch {}
 }
 
-let pollTimer: number | undefined;
-onMounted(() => {
-  void load();
-  pollTimer = window.setInterval(() => {
-    if (!document.hidden && !busy.value) void load();
-  }, 5000);
-});
-onBeforeUnmount(() => {
-  if (pollTimer !== undefined) clearInterval(pollTimer);
-});
 </script>
 
 <style scoped>
@@ -664,7 +673,7 @@ onBeforeUnmount(() => {
   --company-input-text: #f4f4f5;
   --company-placeholder: #b4b4bf;
   --company-focus: #a5b4fc;
-  width: 100%; max-width: 1380px; min-width: 0; box-sizing: border-box;
+  width: 100%; max-width: 1540px; min-width: 0; box-sizing: border-box;
   margin: 0 auto; padding: 18px 20px; display: flex; flex-direction: column;
   gap: 16px; color: #f4f4f5;
 }
@@ -785,4 +794,32 @@ select.input option { background: var(--company-input-bg); color: var(--company-
 .debug-ts { font-family: var(--font-mono); color: #a1a1aa; }
 .debug-act { font-family: var(--font-mono); font-weight: 700; color: #93c5fd; }
 .debug-detail { color: #e4e4e7; min-width: 0; overflow-wrap: anywhere; }
+
+:global(body:has(.company-page)) { background: #0b101a; animation: none; }
+.company-page { --line: #293446; --dim: #a2b2c9; padding: 0 clamp(12px, 2.5vw, 40px) 42px; gap: 18px; }
+.office-header, .office-brand, .office-brand a, .sync { display: flex; align-items: center; gap: 12px; }
+.office-header { justify-content: space-between; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding: 16px 0; }
+.office-brand a { font-weight: 650; letter-spacing: -.45px; font-size: 1.15rem; gap: 9px; }
+.office-slash { color: #53637a; }
+.office-brand h1 { font-size: 1.06rem; font-weight: 500; color: #c5d2e4; }
+.sync { font-size: .82rem; color: #6ee7bd; gap: 8px; margin-right: 10px; }
+.sync i { width: 7px; height: 7px; background: currentColor; border-radius: 50%; box-shadow: 0 0 8px currentColor; }
+.sync.delayed { color: #ffd080; }
+.sync time { font: .75rem var(--font-mono); color: var(--dim); }
+.reload { display: grid; place-items: center; }
+.section-head { align-items: center; }
+.boss-section { scroll-margin-top: 14px; }
+.company-page .panel, .boss-card { background: #121b2a; border-color: var(--line); box-shadow: none; }
+.boss-card--chair { border-color: #ac823e; }
+.quota-box, .guide-box, .company-page .input { background: #0c1421; border-color: #344358; }
+.company-page .btn:not(.btn--primary,.btn--warn) { background: #172233; border-color: #35445a; }
+.company-page .btn:not(:disabled):hover { border-color: #85b8ec; }
+.debug-list li,.owner-actions { flex-wrap: wrap; }
+@media(max-width: 620px) {
+ .company-page { gap: 12px; }
+ .office-header { padding: 12px 0; }
+ .office-header .owner-actions { width: 100%; }
+ .sync { margin-right: auto; }
+ .bot-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+}
 </style>

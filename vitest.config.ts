@@ -9,8 +9,8 @@ import { randomUUID } from "node:crypto";
 // test count drift with whatever happened to be in dist/.
 export default defineConfig({
   test: {
-    include: ["src/**/*.test.ts"],
-    exclude: ["**/node_modules/**", "dist/**", "dashboard/**"],
+    include: ["src/**/*.test.ts", "dashboard/tests/*.test.ts"],
+    exclude: ["**/node_modules/**", "dist/**", "dashboard/dist/**"],
     // Tests never see this machine's Codex CLI twin (~/.codex-cli); twin tests stub their own.
     // Nor the Claude chat that ran them: an inherited messaging socket let an adapter under test
     // push its fixture messages into that real chat as new turns.

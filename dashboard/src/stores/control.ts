@@ -6,14 +6,14 @@ export const useControlStore = defineStore("control", () => {
   const reconnecting = ref(false);
   const error = ref("");
   const busy = ref(false);
-  async function request(path: string, body?: unknown): Promise<any> {
+  async function request(path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
     if (body !== undefined && !token.value) await session();
     const response = await fetch(`/api/control${path}`, {
       method: body === undefined ? "GET" : "POST",
       credentials: "same-origin",
       headers: body === undefined ? {} : { "Content-Type": "application/json", "x-agent-bridge-control": token.value },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(120_000),
+      signal: signal ?? AbortSignal.timeout(120_000),
     });
     const result = await response.json().catch(() => ({ error: "Registry chưa sẵn sàng" }));
     if (!response.ok) {
