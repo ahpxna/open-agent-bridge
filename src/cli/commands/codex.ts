@@ -204,13 +204,20 @@ export function registerCodexCommand(program: Command): void {
 
   account
     .command("add")
-    .description("Sign another ChatGPT account into Codex and save it (the current login stays active)")
+    .description("Print a link to sign in with another browser profile and save the account (current login stays active)")
     .addOption(binaryOption())
     .option("--use", "Switch Codex to it right away")
-    .option("--default-browser", "Open the sign-in page in the default browser instead of a private Chrome window")
+    .option("--default-browser", "Open the sign-in page in the default browser instead of printing the link")
     .action(async (o) => {
-      console.log("Opening the ChatGPT sign-in page; finish signing in there (10 minutes at most)…");
-      const added = await addCodexAccount(o.codexBinary, (url) => openSignIn(url, !o.defaultBrowser));
+      const added = await addCodexAccount(o.codexBinary, async (url) => {
+        if (o.defaultBrowser) {
+          console.log("Complete sign-in in the default browser within 10 minutes.");
+          return openSignIn(url, false);
+        }
+        console.log("Copy this private link into the browser profile you want to use on this computer.");
+        console.log("Keep this terminal open and finish signing in within 10 minutes. Do not share the link.");
+        console.log(url);
+      });
       console.log(chalk.green("✓") + ` Saved ${label(added)}.`);
       if (o.use) process.exit(report(await switchCodexAccount(o.codexBinary, added.id)));
     });

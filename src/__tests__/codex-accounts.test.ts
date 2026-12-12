@@ -55,6 +55,27 @@ function ui(answers:Array<string|null>){
   return {u,calls};
 }
 
+it.each([false,true])('account add only opens a browser with --default-browser (flag set: %s)',async(auto)=>{
+  const {Command}=await import('commander');
+  const accounts=await import('../gemini-web/codex-accounts.js');
+  const {registerCodexCommand}=await import('../cli/commands/codex.js');
+  const f=fixture(login('acct-a'));
+  vi.stubEnv('CODEX_HOME',f.home);
+  vi.stubEnv('FAKE_LOGIN',login('acct-b'));
+  const open=vi.spyOn(accounts,'openSignIn').mockResolvedValue(undefined);
+  const log=vi.spyOn(console,'log').mockImplementation(()=>{});
+  try{
+    const program=new Command();
+    registerCodexCommand(program);
+    await program.parseAsync(['codex','account','add','--codex-binary',f.bin,...(auto?['--default-browser']:[])],{from:'user'});
+    const url='https://auth.example/oauth?state=x';
+    expect(open.mock.calls).toEqual(auto?[[url,false]]:[]);
+    expect(log.mock.calls.flat().join('\n').includes(url)).toBe(!auto);
+    expect(f.live()).toBe(login('acct-a'));
+    expect(f.saved('acct-b')).toBe(login('acct-b'));
+  }finally{open.mockRestore();log.mockRestore();}
+});
+
 it('saves the active login owner-only and signs another account in without touching the active one',async()=>{
   const f=fixture(login('acct-a',{allowed:false,primary:100}));
   expect(await saveActiveCodexAccount(f.bin,f.home)).toEqual({id:'acct-a',email:'acct-a@example.com',plan:'plus'});
