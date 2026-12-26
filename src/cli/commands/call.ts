@@ -93,14 +93,15 @@ export function registerCallCommand(program: Command): void {
       }
     });
   for (const target of Object.keys(CALL_TARGETS).filter(target => target !== 'chatgpt')) {
-    call.command(target + ' <msg>')
-      .description('Call ' + target)
+    const command = call.command(target + ' <msg>').description('Call ' + target);
+    if (target === 'gemini-app') command.option('--folder <path>', 'Repo to connect (path, or a name under home)').option('--edit', 'Let it change files');
+    command
       .option('--task <id>', 'Meeting TASK id (default: company-desk)')
       .option('--file <path>', 'Explicit gemini.md path')
       .option('--registry-url <url>', 'Registry URL', 'http://localhost:4999')
-      .action(async (msg: string, opts: {task?: string; file?: string; registryUrl: string}) => {
+      .action(async (msg: string, opts: {task?: string; file?: string; folder?: string; edit?: boolean; registryUrl: string}) => {
         try {
-          const result = await dispatchCall(target, {prompt: msg, task: opts.task, file: opts.file}, {
+          const result = await dispatchCall(target, {prompt: msg, task: opts.task, file: opts.file, folder: opts.folder, edit: opts.edit}, {
             ...cliCaller(), project: process.cwd(), identity: process.env.AGENT_BRIDGE_IDENTITY ?? 'global', registryUrl: opts.registryUrl,
           });
           console.log(result.text);

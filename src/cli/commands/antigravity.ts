@@ -240,7 +240,7 @@ export function registerAntigravityCommand(program: Command): void {
   antigravity
     .command("run")
     .description(
-      "Run one headless Antigravity job (no app window): [--model M|flash|flash-low|sonnet|opus|gpt] [--effort E] " +
+      "Run one headless Antigravity job (no app window): [--model M|flash|flash-low|helium|sonnet|opus|gpt] [--effort E] " +
         "[--mode plan|accept-edits] [--conversation ID] [--timeout S] [--skip-permissions] [--oab-force] -- <prompt>. " +
         "Plan mode, the default, is read-only. " +
         "Refuses when the model group's quota is low, gives agy its Claude contact (and a progress file when it edits), " +

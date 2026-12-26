@@ -18,7 +18,7 @@ const destinationNames: [string, ...string[]] = [
   callTargetNames[0],
   ...new Set([...callTargetNames.slice(1), ...BOSS_ROLE_ALIASES].filter(name => name !== callTargetNames[0])),
 ];
-const destinationDescription = `Destination: ${destinationNames.join(', ')}. codex (alias codex-desktop) selects Desktop; codex-cli selects CLI.`;
+const destinationDescription = `Destination: ${destinationNames.join(', ')}. codex (alias codex-desktop) selects Desktop; codex-cli selects CLI. gemini-chat = Gemini web, no local files. gemini-app = Gemini app working inside a local folder (needs task; pass folder, else it uses the TASK's project).`;
 const destinationSchema = z.enum(destinationNames).describe(destinationDescription);
 
 function inferMeetingFromHints(manifestFile?: string, sampleText?: string): string | undefined {
@@ -206,6 +206,8 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
     inputSchema: {to: destinationSchema, prompt: z.string().min(1).max(CHATGPT_MAX_PROMPT),
       task: z.string().min(1).max(200).optional(), thread: z.string().min(1).max(80).optional(),
       chatUrl: z.string().max(256).optional(), file: z.string().min(1).max(1024).optional(), chat: z.string().max(64).optional(),
+      folder: z.string().min(1).max(1024).optional().describe('gemini-app only: repo to connect, a path or a name under home'),
+      edit: z.boolean().optional().describe('gemini-app only: let it change files (default: read only)'),
       waitSec: z.number().min(0).max(15).optional()},
     annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: true},
   }, async ({to, chat, ...input}, extra) => {
@@ -254,7 +256,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
   });
   server.registerTool('claim_chair', {
     description:
-      'Claim Chair authority using the owner secret code (default 0112), automatically resting the previous Chair role and redirecting open TASK wakes to the new Chair.',
+      'Claim Chair authority using the owner secret code (default 0112), for one project, or for the whole company with project "all" (which also rests the previous Chair role), redirecting open TASK wakes to the new Chair.',
     inputSchema: {
       secret: z.string().min(1).max(128),
       role: z.enum(['claude', 'codex', 'codex-desktop', 'codex-cli', 'gemini']),

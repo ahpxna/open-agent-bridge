@@ -21,12 +21,12 @@ describe('Gemini chat thread store', () => {
 });
 
 describe('Gemini chat label matching', () => {
-  it('prefers Neon regardless of order', () => {
-    expect(chooseModel([{label: 'Auto', disabled: false}, {label: 'Neon 3', disabled: false}])?.label).toBe('Neon 3');
+  it('prefers Helium regardless of order', () => {
+    expect(chooseModel([{label: 'Auto', disabled: false}, {label: 'Everyday help Helium', disabled: false}])?.label).toBe('Everyday help Helium');
   });
-  it('falls back to English or Vietnamese Auto on quota or missing Neon', () => {
+  it('falls back to English or Vietnamese Auto on quota or missing Helium', () => {
     for (const label of ['Auto', 'Tự động (nhanh)'])
-      expect(chooseModel([{label: 'Neon', disabled: true}, {label, disabled: false}])?.label).toBe(label);
+      expect(chooseModel([{label: 'Helium', disabled: true}, {label, disabled: false}])?.label).toBe(label);
     expect(chooseModel([{label: 'Auto', disabled: false}])?.label).toBe('Auto');
   });
   it('never chooses disabled Auto or an unrelated model', () => {

@@ -1,8 +1,8 @@
 /** Accessible names are provisional until the live probe is reviewed. */
 export const labels = {
-  composer: /^(?:Enter a prompt(?: here)?|Ask Gemini|Message Gemini|Type a message|Nhập (?:lời nhắc|câu lệnh|tin nhắn)(?: tại đây)?|Hỏi Gemini|Nhắn tin cho Gemini)$/i,
-  modelPicker: /^(?:Choose (?:a )?model|Select (?:a )?model|Model(?: picker)?|Chọn (?:mô hình|kiểu máy)|Mô hình|Neon|Auto|Tự động|Fast|Thinking|Pro)(?:\b|$)/i,
-  neon: /Neon/i,
+  composer: /^(?:Enter a prompt(?: here| for Gemini)?|Ask Gemini|Message Gemini|Type a message|Nhập (?:lời nhắc|câu lệnh|tin nhắn)(?: tại đây)?|Hỏi Gemini|Nhắn tin cho Gemini)$/i,
+  modelPicker: /^(?:Open mode picker|Choose (?:a )?model|Select (?:a )?model|Model(?: picker)?|Chọn (?:mô hình|kiểu máy)|Mô hình|Helium|Neon|Auto|Tự động|Fast|Thinking|Pro)(?:\b|$)/i,
+  helium: /Helium/i,
   auto: /^(Auto|Tự động)/i,
   send: /^(?:Send(?: message| prompt)?|Submit prompt|Gửi(?: tin nhắn| lời nhắc| câu lệnh)?)$/i,
   stop: /^(?:Stop(?: generating| response| generation)?|Dừng(?: tạo| phản hồi| tạo câu trả lời)?)$/i,
@@ -25,6 +25,6 @@ export const labels = {
 } as const;
 
 export function chooseModel<T extends {label: string; disabled: boolean}>(items: readonly T[]): T | undefined {
-  return items.find(item => !item.disabled && labels.neon.test(item.label)) ??
+  return items.find(item => !item.disabled && labels.helium.test(item.label)) ??
     items.find(item => !item.disabled && labels.auto.test(item.label));
 }

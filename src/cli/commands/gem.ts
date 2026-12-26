@@ -45,7 +45,7 @@ export function logGeminiChatAnswer(
 
 export function registerGemCommand(program: Command): void {
   program.command('gem [prompt...]')
-    .description('Ask the relay-owned Gemini plain-chat employee (Neon/Auto), or --probe its UI')
+    .description('Ask Gemini on the web (Helium, else Auto): no access to local folders; for work inside a repo use gem-app. --probe saves its UI')
     .option('--probe', 'Save ARIA snapshots of new chat, upload dialog and model picker without sending')
     .option('-f, --file <path>', 'append a file text (repeatable)', (v: string, a: string[]) => [...a, v], [])
     .option('-t, --thread <name>', 'shared thread name (default: current folder name)')

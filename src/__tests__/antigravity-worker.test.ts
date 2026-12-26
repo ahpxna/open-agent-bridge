@@ -47,11 +47,11 @@ describe('Antigravity worker', () => {
     expect(f.acks.map(a => [a.messageId, a.state])).toEqual([['m1', 'delivered_to_bridge'], ['m1', 'answered']]);
     expect(f.runJob).toHaveBeenCalledTimes(1);
     const [args, opts] = f.runJob.mock.calls[0];
-    expect(args).toMatchObject({model: 'gemini-3.8-flash-high', mode: 'plan', conversation: undefined, prompt: expect.stringMatching(/^Task from Claude chat \(claude-1\).*\n\nIs the parser correct\?$/s)});
+    expect(args).toMatchObject({model: 'gemini-4-hydrogen-high', mode: 'plan', conversation: undefined, prompt: expect.stringMatching(/^Task from Claude chat \(claude-1\).*\n\nIs the parser correct\?$/s)});
     expect(opts).toMatchObject({cwd: f.project, identity: 'global', contactLabel: 'The agent that gave you this task (Claude chat)'});
     expect(await opts.claudeContact!()).toBe('claude-1');
     expect(f.posted).toEqual([expect.objectContaining({replyTo: m.messageId, toAgentId: 'claude-1', fromAgentId: 'antigravity-worker', kind: 'chat', expectsResponse: false,
-      content: expect.stringMatching(/^The parser is fine\.\n\n— Antigravity worker · model gemini-3.8-flash-high · plan · .* · agy conversation agy-conv-1 · 900 tokens$/s)})]);
+      content: expect.stringMatching(/^The parser is fine\.\n\n— Antigravity worker · model gemini-4-hydrogen-high · plan · .* · agy conversation agy-conv-1 · 900 tokens$/s)})]);
     await f.step();
     expect(f.runJob).toHaveBeenCalledTimes(1);
   });

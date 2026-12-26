@@ -3,6 +3,7 @@ import {chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSyn
 import {homedir} from 'node:os';
 import {delimiter, dirname, join, resolve} from 'node:path';
 import {FEW_TESTS, NativeWorkflow} from './native-workflow.js';
+import {markWork} from './live-work.js';
 import {CODEX_MAX_OUTAGE_MS} from './codex-quota.js';
 import {recordEdit} from './edit-ledger.js';
 import {RegistryClient} from '../client/registry-client.js';
@@ -16,15 +17,16 @@ export interface AgyUsage {at:number; groups:Array<{group:AgyGroup;name:string;b
 /** A run is not started below these shares left: a long task could stop halfway (Codex: 85% / 95% used). */
 export const AGY_PREFLIGHT={fiveHour:0.15,weekly:0.05};
 export const AGY_PREFLIGHT_EXIT=75;
-export const AGY_DEFAULT_MODEL='gemini-3.8-flash-high';
+export const AGY_DEFAULT_MODEL='gemini-4-hydrogen-high';
 /** How long agy waits inside one question to Claude. */
 export const AGY_ASK_WAIT_MS=600_000;
 // Headless agy auto-denies terminal commands outside the read-only allow-rules in
 // ~/.gemini/antigravity-cli/settings.json, and a denied one ends the turn with no answer.
 export const AGY_NO_TERMINAL='This headless run allows only the read-only terminal commands ls, cat, head, wc and grep, with no pipes, redirects or chained commands. Any other command is blocked and ends your turn with no answer: never run one. Otherwise use your file, search and web tools.';
 export const agyGroup=(model:string):AgyGroup=>/^gemini/i.test(model)?'gemini':'3p';
-/** Short names for `agy models` (agy 1.3.4); anything else is passed to agy as is. */
-export const AGY_MODEL_ALIASES:Record<string,string>={flash:'gemini-3.8-flash-high','flash-high':'gemini-3.8-flash-high','flash-medium':'gemini-3.8-flash-medium','flash-low':'gemini-3.8-flash-low',
+/** Short names for `agy models` (agy 1.5.5, where Hydrogen replaced Flash); anything else is passed to agy as is. */
+export const AGY_MODEL_ALIASES:Record<string,string>={flash:AGY_DEFAULT_MODEL,'flash-high':AGY_DEFAULT_MODEL,'flash-medium':'gemini-4-hydrogen-medium','flash-low':'gemini-4-hydrogen-low',
+  helium:'gemini-helium-high','helium-high':'gemini-helium-high','helium-medium':'gemini-helium-medium','helium-low':'gemini-helium-low',
   neon:'gemini-4-neon-high','neon-high':'gemini-4-neon-high','neon-xhigh':'gemini-4-neon-xhigh',
   sonnet:'claude-sonnet-4-6',opus:'claude-opus-4-6-thinking',gpt:'gpt-oss-120b-medium','gpt-oss':'gpt-oss-120b-medium'};
 export const agyModel=(name:string)=>AGY_MODEL_ALIASES[name.trim().toLowerCase()]??name.trim();
@@ -248,7 +250,8 @@ export async function runAgyJob(a:AgyRunArgs,o:AntigravityRunOptions={}):Promise
     if(s.step_type==='agent_response'&&typeof s.text_delta==='string')out(s.text_delta);
     else if(s.step_type==='tool'&&s.state==='ACTIVE'){const p=s.tool_info?.parameters??{};out(`\n· ${s.tool_name}${p.Path?` ${p.Path}`:p.CommandLine?` ${String(p.CommandLine).slice(0,120)}`:''}\n`);}
   };
-  const {code,stdout,stderr}=await (o.exec??passThrough(err))(binary,args,cwd,env,show);
+  const idle=markWork(runtimeDir,{provider:'antigravity',project:cwd,title:`Antigravity · ${a.model}`});
+  const {code,stdout,stderr}=await (o.exec??passThrough(err))(binary,args,cwd,env,show).finally(idle);
   const trace=parseAgyStream(stdout),ledger=ledgerIdsFor(agyLedgerHome(),trace.conversationId);
   out(`\n[oab antigravity run] conversation ${trace.conversationId??'?'} · model ${a.model} · status ${trace.status??`exit ${code}`} · tokens ${trace.totalTokens??'?'}${trace.files.length?` · edited ${trace.files.join(', ')}`:''}${ledger.length?` · ledger ${ledger.join(', ')}`:''}${trace.denied.length?` · denied ${trace.denied.join(', ')}`:''}\n`);
   // agy reports SUCCESS even when a blocked tool ended the turn before any answer.

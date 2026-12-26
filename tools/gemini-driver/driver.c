@@ -48,7 +48,9 @@ extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *window)
 #ifndef TARGET_APP
 #define TARGET_APP "/Applications/Gemini.app/Contents/MacOS/Gemini"
 #define TARGET_NAME "gemini"
+#ifndef DRIVER_NAME
 #define DRIVER_NAME "ArgonGeminiDriver"
+#endif
 #endif
 static const char *TARGET = TARGET_APP;
 static FILE *out;

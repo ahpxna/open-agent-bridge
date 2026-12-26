@@ -100,13 +100,13 @@ async function openChat(page: Page, url: string): Promise<boolean> {
 
 async function selectModel(page: Page): Promise<string> {
   await (await one(picker(page), 'model picker')).click();
-  const candidates = page.getByRole('menuitem', {name: labels.neon}).or(page.getByRole('option', {name: labels.neon}))
-    .or(page.getByRole('radio', {name: labels.neon}))
+  const candidates = page.getByRole('menuitem', {name: labels.helium}).or(page.getByRole('option', {name: labels.helium}))
+    .or(page.getByRole('radio', {name: labels.helium}))
     .or(page.getByRole('menuitem', {name: labels.auto})).or(page.getByRole('option', {name: labels.auto}))
     .or(page.getByRole('radio', {name: labels.auto}))
-    .or(page.getByRole('menuitemradio', {name: labels.neon})).or(page.getByRole('menuitemradio', {name: labels.auto}))
+    .or(page.getByRole('menuitemradio', {name: labels.helium})).or(page.getByRole('menuitemradio', {name: labels.auto}))
     .or(page.getByRole('menu', {name: /.*/}).or(page.getByRole('listbox', {name: /.*/})).or(page.getByRole('dialog', {name: /.*/}))
-      .getByRole('button', {name: /Neon|^(Auto|Tự động)/i}));
+      .getByRole('button', {name: /Helium|^(Auto|Tự động)/i}));
   await candidates.filter({visible: true}).first().waitFor({state: 'visible', timeout: READY_TIMEOUT});
   const items = await Promise.all((await visible(candidates)).map(async locator => ({
     locator,
@@ -114,7 +114,7 @@ async function selectModel(page: Page): Promise<string> {
     disabled: !(await locator.isEnabled()),
   })));
   const chosen = chooseModel(items);
-  if (!chosen) throw new ChatPageError('Neither Neon nor Auto is enabled');
+  if (!chosen) throw new ChatPageError('Neither Helium nor Auto is enabled');
   await chosen.locator.click();
   return chosen.label;
 }

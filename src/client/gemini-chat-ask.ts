@@ -1,6 +1,7 @@
 import {request} from 'node:http';
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
+import {markWork} from '../gemini-web/live-work.js';
 import type {ChatGPTPoll} from './chatgpt-ask.js';
 
 export interface GeminiChatInput { prompt: string; thread: string; chatUrl?: string; code?: string }
@@ -45,13 +46,16 @@ export async function waitGeminiChat(
   timeoutMs = 10 * 60_000,
   stateDir?: string,
 ): Promise<GeminiChatPoll> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const res = await pollGeminiChat(ask, stateDir);
-    if (res.state !== 'pending') return res;
-    await new Promise(r => setTimeout(r, 1500));
-  }
-  return {state: 'pending'};
+  const deadline = Date.now() + timeoutMs, runtime = stateDir ?? dirname(geminiChatSocket());
+  const idle = markWork(runtime, {provider: 'gemini-chat', project: dirname(runtime), title: 'Đang trả lời trên Gemini web'});
+  try {
+    while (Date.now() < deadline) {
+      const res = await pollGeminiChat(ask, stateDir);
+      if (res.state !== 'pending') return res;
+      await new Promise(r => setTimeout(r, 1500));
+    }
+    return {state: 'pending'};
+  } finally { idle(); }
 }
 export function probeGeminiChat(stateDir?: string): Promise<string[]> {
   return rpc('/probe', {}, stateDir);

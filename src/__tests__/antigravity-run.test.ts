@@ -12,7 +12,7 @@ const usageJson = (gemini5h: number, thirdParty5h = 0.9) => JSON.stringify({comm
   {name: 'Claude and GPT models', buckets: [{window: '5h', remaining_fraction: thirdParty5h, reset_time: '2026-10-21T17:00:00Z'}, {window: 'weekly', remaining_fraction: 0.9, reset_time: '2026-10-25T00:00:00Z'}]},
 ]}}});
 const stream = (status = 'SUCCESS', response = 'Done now.') => [
-  {event: 'init', conversation_id: 'c-1234567890', init: {model: 'gemini-3.8-flash-high'}},
+  {event: 'init', conversation_id: 'c-1234567890', init: {model: 'gemini-4-hydrogen-high'}},
   {event: 'step_update', step_update: {conversation_id: 'c-1234567890', step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'write_file', tool_info: {name: 'write_file', parameters: {Path: '/w/a.ts'}}}},
   {event: 'step_update', step_update: {conversation_id: 'c-1234567890', step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: {name: 'run_command', parameters: {CommandLine: 'npm test'}}}},
   {event: 'step_update', step_update: {conversation_id: 'c-1234567890', step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Done '}},
@@ -77,7 +77,7 @@ describe('Antigravity quota', () => {
   });
 
   it('finds only real quota error lines', () => {
-    for (const error of ['Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-3.8-flash-high', 'RESOURCE_EXHAUSTED: quota for Gemini models',
+    for (const error of ['Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-4-hydrogen-high', 'RESOURCE_EXHAUSTED: quota for Gemini models',
       'You have exhausted your capacity on this model.', 'Error: 429 from the model server', '429 Too Many Requests'])
       expect(agyLimitLine(`working\n${error}\n`)).toBe(error);
     // Answers about code or APIs mention quotas, limits and 429s without being an error.
@@ -98,7 +98,7 @@ describe('Antigravity quota', () => {
 describe('oab antigravity run', () => {
   it('parses options, model aliases and the prompt', () => {
     expect(parseAgyRunArgs(['-m', 'sonnet', '--mode', 'plan', '--effort', 'high', '--', 'review', '--this'])).toMatchObject({model: 'claude-sonnet-4-6', mode: 'plan', effort: 'high', prompt: 'review --this'});
-    expect(parseAgyRunArgs(['fix', 'it'])).toMatchObject({model: 'gemini-3.8-flash-high', mode: 'plan', force: false, prompt: 'fix it'});
+    expect(parseAgyRunArgs(['fix', 'it'])).toMatchObject({model: 'gemini-4-hydrogen-high', mode: 'plan', force: false, prompt: 'fix it'});
     expect(() => parseAgyRunArgs(['--mode', 'yolo', 'x'])).toThrow(/plan or accept-edits/);
     expect(() => parseAgyRunArgs(['--bogus', 'x'])).toThrow(/Unknown option/);
     expect(() => parseAgyRunArgs(['--model', 'flash'])).toThrow(/prompt is required/);
@@ -115,10 +115,10 @@ describe('oab antigravity run', () => {
     const [binary, args, , env] = exec.mock.calls[0];
     expect(binary).toBe('agy');
     expect(args).toEqual(['-p', expect.stringMatching(/^\[Agent Bridge\] Your Claude partner .*clientId="claude-1".*overwrite .*antigravity-progress-.*\.md.*\n\nfix the parser$/s),
-      '--model', 'gemini-3.8-flash-low', '--output-format', 'stream-json', '--mode', 'accept-edits', '--add-dir', join(f.root, 'handoffs')]);
+      '--model', 'gemini-4-hydrogen-low', '--output-format', 'stream-json', '--mode', 'accept-edits', '--add-dir', join(f.root, 'handoffs')]);
     expect(args[1]).toContain(AGY_NO_TERMINAL);
     expect(env).toMatchObject({OAB_AGY_RUN: '1', OAB_CLAUDE_CONTACT: 'claude-1', OAB_AGY_PROGRESS: expect.stringContaining('antigravity-progress-')});
-    expect(f.printed()).toContain('[oab antigravity run] conversation c-1234567890 · model gemini-3.8-flash-low · status SUCCESS · tokens 1234 · edited /w/a.ts');
+    expect(f.printed()).toContain('[oab antigravity run] conversation c-1234567890 · model gemini-4-hydrogen-low · status SUCCESS · tokens 1234 · edited /w/a.ts');
     expect(f.status()).toEqual({out: {}, notices: []});
   });
 
@@ -126,7 +126,7 @@ describe('oab antigravity run', () => {
     const f = fixture(), plan = f.run(['review it'], {code: 0, stdout: stream()});
     expect(await plan.done).toBe(0);
     const [, args] = plan.exec.mock.calls[0];
-    expect(args).toEqual(['-p', expect.stringContaining(`${AGY_NO_TERMINAL} This run is read-only`), '--model', 'gemini-3.8-flash-high', '--output-format', 'stream-json', '--mode', 'plan']);
+    expect(args).toEqual(['-p', expect.stringContaining(`${AGY_NO_TERMINAL} This run is read-only`), '--model', 'gemini-4-hydrogen-high', '--output-format', 'stream-json', '--mode', 'plan']);
     const skip = f.run(['--skip-permissions', 'review it'], {code: 0, stdout: stream()});
     expect(await skip.done).toBe(0);
     expect(skip.exec.mock.calls[0][1][1]).not.toContain(AGY_NO_TERMINAL);
@@ -147,7 +147,7 @@ describe('oab antigravity run', () => {
 
   it('on a quota stop writes the takeover note and records the outage for that model group', async () => {
     const f = fixture();
-    const {exec, done} = f.run(['fix the parser'], {code: 1, stdout: stream('ERROR', ''), stderr: 'Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-3.8-flash-high\n'},
+    const {exec, done} = f.run(['fix the parser'], {code: 1, stdout: stream('ERROR', ''), stderr: 'Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-4-hydrogen-high\n'},
       {usage: vi.fn().mockResolvedValueOnce(parseAgyUsage(usageJson(0.9), NOW)).mockResolvedValueOnce(parseAgyUsage(usageJson(0), NOW))});
     exec.mockImplementation(async (_b, _a, _c, env) => { writeFileSync(env.OAB_AGY_PROGRESS, 'Objective: parser\nDone: tokenizer\nNext: errors'); return {code: 1, stdout: stream('ERROR', ''), stderr: 'Error: RESOURCE_EXHAUSTED: quota exceeded\n'}; });
     expect(await done).toBe(1);
@@ -185,11 +185,11 @@ describe('Antigravity edit ledger hook', () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-ledger-')), ledger = join(root, 'ledger'), file = join(root, 'a.ts');
     clean.push(() => rmSync(root, {recursive: true, force: true}));
     writeFileSync(file, 'old\n');
-    const payload = (name: string, args: Record<string, unknown>) => JSON.stringify({toolCall: {name, args}, conversationId: 'conv-9', workspacePaths: [root], modelName: 'gemini-3.8-flash-high'});
+    const payload = (name: string, args: Record<string, unknown>) => JSON.stringify({toolCall: {name, args}, conversationId: 'conv-9', workspacePaths: [root], modelName: 'gemini-4-hydrogen-high'});
     const id = recordAgyEdit(payload('edit_file', {Path: 'a.ts', Target: 'old', Replacement: 'new'}), ledger)!;
     expect(id).toMatch(/^\d{8}T\d{6}-[0-9a-f]{6}$/);
     const entry = JSON.parse(readFileSync(join(ledger, 'ledger.jsonl'), 'utf8').trim());
-    expect(entry).toMatchObject({id, agent: 'antigravity', session: 'conv-9', cwd: root, tool: 'edit_file', model: 'gemini-3.8-flash-high', files: [{path: file, existed: true, sha256: expect.any(String)}]});
+    expect(entry).toMatchObject({id, agent: 'antigravity', session: 'conv-9', cwd: root, tool: 'edit_file', model: 'gemini-4-hydrogen-high', files: [{path: file, existed: true, sha256: expect.any(String)}]});
     expect(readFileSync(join(ledger, 'blobs', entry.files[0].sha256.slice(0, 2), entry.files[0].sha256), 'utf8')).toBe('old\n');
     expect(recordAgyEdit(payload('write_file', {Path: join(root, 'new.ts'), Content: 'x'}), ledger)).toMatch(/T/);
     expect(recordAgyEdit(payload('read_file', {Path: file}), ledger)).toBeNull();

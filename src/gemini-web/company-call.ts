@@ -5,6 +5,7 @@ import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {askChatGPT, buildPrompt, waitChatGPT, type ChatGPTPoll, type ChatGPTAsk} from '../client/chatgpt-ask.js';
 import {askGeminiChat, waitGeminiChat} from '../client/gemini-chat-ask.js';
+import {appTaskFolder, startAppTask} from '../client/gemini-app-ask.js';
 import {appendLog, readRegularMeetingFile} from './meeting-file.js';
 import {meetingRoom, parseMeetingFile, projectRoot} from './meeting-watch.js';
 import {CompanyBell} from './company-bell.js';
@@ -13,7 +14,7 @@ import {bossDisplayName, type BossRole} from './boss-roles.js';
 import {classifyRegistrationBossRole, sessionContext} from './session-router.js';
 import {CompanyRouter, enrichPromptWithAutoTool} from './company-router.js';
 
-export interface CallInput {prompt: string; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number; structuredReceipt?: boolean}
+export interface CallInput {prompt: string; folder?: string; edit?: boolean; task?: string; thread?: string; chatUrl?: string; code?: string; file?: string; waitSec?: number; structuredReceipt?: boolean}
 export interface CallContext {
   author: string; caller: string; project: string; identity: string; registryUrl: string; runtime?: string;
   /** MCP worker validates its selected meeting before any filesystem write. */
@@ -162,7 +163,7 @@ function trackerCall(input: CallInput, context: CallContext): CallResult {
   } finally {bell.close();}
   return {text: 'queued for tracker'};
 }
-/** P3: Relay-owned Gemini plain-chat employee (Neon/Auto + optional --code). */
+/** P3: Relay-owned Gemini plain-chat employee (Helium/Auto + optional --code). */
 async function geminiChatCall(input: CallInput, context: CallContext): Promise<CallResult> {
   const file = input.task ? callMeeting(input, context) : undefined;
   const ids = await askGeminiChat({
@@ -183,6 +184,14 @@ async function geminiChatCall(input: CallInput, context: CallContext): Promise<C
   return r.state === 'answered' ? {text: r.reply}
     : r.state === 'failed' ? {text: 'Gemini chat failed: ' + r.error, isError: true}
     : {text: `pending (${ids.model}); call oab gem --wait-id ${ids.conversationId}:${ids.messageId}`};
+}
+/** Gemini app Task inside a local folder. It takes minutes, so its answer goes to the TASK. */
+function geminiAppCall(input: CallInput, context: CallContext): CallResult {
+  if (!input.task) throw Error('gemini-app needs a task id (the answer is logged there); without a TASK run: oab gem-app --folder <repo> "<prompt>"');
+  const file = callMeeting(input, context);
+  const folder = appTaskFolder({folder: input.folder, meeting: file, cwd: context.project, prompt: input.prompt});
+  startAppTask({folder, prompt: input.prompt, task: input.task, meeting: file, edit: input.edit});
+  return {text: `started in the Gemini app on ${folder}; the answer will be logged to TASK ${input.task} and wake its chair`};
 }
 function geminiQuotaOut(runtime?: string): boolean {
   try {
@@ -218,6 +227,7 @@ export const CALL_TARGETS = {
   gemini: boss('gemini'),
   chatgpt: chatgptCall,
   'gemini-chat': geminiChatCall,
+  'gemini-app': geminiAppCall,
   staff: staffCall,
   tracker: trackerCall,
 } satisfies Record<string, Handler>;

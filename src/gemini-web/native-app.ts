@@ -68,7 +68,7 @@ export function appDriver(appPath: string, opts: {mayActivate?: () => Promise<bo
   // All Desktops", not full screen, not minimized/hidden) Accessibility can read it,
   // set text and press Send without bringing Gemini forward.
   const visible = async () => (await call(['tree', '0'])).nodes.length > 0;
-  const noStealMsg = 'Gemini window is not visible on the current desktop; background-only mode will not steal your screen (keep Gemini unminimized on All Desktops)';
+  const noStealMsg = 'The Gemini app has no window the bridge can read, and it will not open one over your screen. Open the Gemini window once: hiding (Cmd+H) or minimizing it is fine, closing it is not';
   const bringForward = async () => {
     if (opts.noStealFocus) throw new ScreenInUse(noStealMsg);
     for (const deadline = Date.now() + 5000; ; await sleep(200)) {
@@ -77,17 +77,33 @@ export function appDriver(appPath: string, opts: {mayActivate?: () => Promise<bo
       if (Date.now() > deadline) throw Error('Gemini window not visible');
     }
   };
-  const ensureWindow = async () => { if (!(await visible())) await bringForward(); };
+  // A frozen app also lists no window, but only after the helper's 5 s Accessibility timeout;
+  // a closed window is reported at once.
+  const readable = async () => {
+    for (let quick = 0, deadline = Date.now() + 60_000; quick < 3 && Date.now() < deadline; await sleep(300)) {
+      const asked = Date.now();
+      if (await visible()) return true;
+      if (Date.now() - asked < 4000) quick++;
+    }
+    return false;
+  };
+  const ensureWindow = async () => { if (!(await (opts.noStealFocus ? readable() : visible()))) await bringForward(); };
   return tracedDriver({
     // Every operation starts here. In noStealFocus mode, never pull Gemini over the user's screen.
     async activate() {
+      if (opts.noStealFocus) return ensureWindow();
       if (await visible()) return;
-      if (opts.noStealFocus) throw new ScreenInUse(noStealMsg);
       if (opts.mayActivate && !(await opts.mayActivate()))
         throw new ScreenInUse('Gemini is not on your screen and you are using the computer; waiting until you step away to bring it forward');
       await bringForward();
     },
-    async tree(depth = 60, valueChars = 8192) { await ensureWindow(); return (await call(['tree', String(depth), String(valueChars)])).nodes; },
+    async tree(depth = 60, valueChars = 8192) {
+      for (let again = opts.noStealFocus ? 2 : 0; ; again--) {
+        await ensureWindow();
+        const {nodes} = await call(['tree', String(depth), String(valueChars)]);
+        if (nodes.length || again <= 0) return nodes;
+      }
+    },
     async press(path, role, l) {
       await ensureWindow();
       try {

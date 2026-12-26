@@ -164,9 +164,9 @@ it('antigravity: a plan-mode agy turn, its quota group checked first, a quota st
   for(const f of [ok,stopped])chmodSync(f,0o755);
   const fine={at:0,groups:[{group:'gemini' as const,name:'Gemini',buckets:[{window:'5h' as const,remaining:0.6,resetAt:Date.now()+3_600_000}]}]};
   const r=await antigravityRunner(ok,{statePath:join(d,'s.sqlite'),usage:async()=>fine})({system:'S',prompt:'P',timeoutMs:60_000,research:true});
-  expect(r).toMatchObject({text:'AGY_OK',model:'gemini-3.8-flash-high',inputTokens:8524,outputTokens:317});
+  expect(r).toMatchObject({text:'AGY_OK',model:'gemini-4-hydrogen-high',inputTokens:8524,outputTokens:317});
   const args=readFileSync(join(d,'args'),'utf8').split('\0');
-  expect(args.slice(2)).toEqual(['--model','gemini-3.8-flash-high','--output-format','stream-json','--mode','plan','--sandbox','']);
+  expect(args.slice(2)).toEqual(['--model','gemini-4-hydrogen-high','--output-format','stream-json','--mode','plan','--sandbox','']);
   expect(args[1]).toMatch(/^S\n\nUse only web search[\s\S]*Sources:[\s\S]*\n\nP$/);
   expect(readFileSync(join(d,'env'),'utf8').trim()).toBe('1');   // the bridge hook must not ask agy to attach
   const low={...fine,groups:[{...fine.groups[0],buckets:[{window:'5h' as const,remaining:0.05,resetAt:Date.now()+3_600_000}]}]};

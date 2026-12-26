@@ -18,7 +18,7 @@ Thay hàng chục lệnh/tool rải rác bằng đúng **4 nhóm động từ** 
 | **Điều khiển** | `oab hold \| release` | — | Tạm dừng / mở lại pipeline khi user tự thao tác |
 
 - **Prompt tối giản:** mọi tin nội bộ dùng khung 1 dòng (`[bridge] <content>`), không lặp UUID/header/BEGIN-END khi không cần reply.
-- **ChatGPT làm worker mặc định không giới hạn:** `oab call gpt` / `bridge_call("gpt", ...)` ép `thread` ổn định theo dự án, tự chọn `gpt-6.2` + `high`, hỗ trợ `--chat <url|id>` và `OAB_CHATGPT_ALLOW_TOOLS=1` (`@websearch`, `@browser`, `@github`).
+- **ChatGPT làm worker mặc định không giới hạn:** `oab call gpt` / `bridge_call("gpt", ...)` ép `thread` ổn định theo dự án, giữ model đang chọn trên ChatGPT, hỗ trợ `--chat <url|id>` và `OAB_CHATGPT_ALLOW_TOOLS=1` (`@websearch`, `@browser`, `@github`).
 
 ## 2. Những phần bỏ khỏi bản chạy trên Mac (đã lưu trên GitHub)
 - **Tầng UI Accessibility cũ (`~1.5k+` dòng + 2 helper app):** `ArgonGeminiDriver.app`, `ArgonChatGPTDriver.app`, `native-app.ts`, `ui-lock.ts`, `top-chats.ts`, phần UI-wake cũ trong `gemini-file-watch.ts`.
