@@ -74,6 +74,8 @@ program
 
 // A known command loads just its module; help, no command, or an unknown name loads them all.
 const asked = process.argv[2];
+// Activity Monitor and `ps` show "AgentBridge registry" and so on, together, instead of many "node".
+if (asked && !asked.startsWith("-")) process.title = `AgentBridge ${asked}`;
 const own = asked && !asked.startsWith("-") ? MODULES.find(([names]) => names.includes(asked)) : undefined;
 for (const [, load] of own ? [own] : MODULES) (await load())(program);
 
