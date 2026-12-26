@@ -668,6 +668,8 @@ def trim_chrome_cache(chrome_dir, limit=CHROME_CACHE_LIMIT):
         shutil.rmtree(d, ignore_errors=True)
     return size
 
+BROWSER_CLOSED = 75  # exit code; BROWSER_CLOSED in chatgpt-bridge-service.ts
+
 def chrome_launch_args(chrome_dir, port):
     return [
         "open", "-g", "-j", "-na", "Google Chrome", "--args",
@@ -676,6 +678,8 @@ def chrome_launch_args(chrome_dir, port):
         "--no-first-run",
         f"--disk-cache-size={CHROME_CACHE_LIMIT // 2}",
         # No startup window or about:blank tab; the page is created minimized over CDP.
+        # With this flag Cmd+Q only closes the tabs, so chrome_closed() finishes the quit;
+        # --silent-launch quits by itself but brings Chrome to the front.
         "--no-startup-window",
     ]
 
@@ -717,6 +721,16 @@ def wait_for_cdp(port, timeout=20.0):
             pass
         time.sleep(0.2)
     raise Blocked("browser_launch_failed")
+
+def chrome_closed(chrome_dir, port):
+    """True once the user quit: the process is gone, or it is an empty shell without tabs."""
+    if find_chrome_pid(chrome_dir, port) is None:
+        return True
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2.0) as resp:
+            return not any(t.get("type") == "page" for t in json.loads(resp.read().decode()))
+    except Exception:
+        return False
 
 def terminate_pid(pid, wait_seconds=5.0):
     if not pid:
@@ -1065,15 +1079,19 @@ def serve_active(args, root, pause):
         closing = threading.Event()
         brake = RepeatBrake()
         if transport_kind == "chrome-cdp":
-            # A browser that died (killed to free RAM, crashed) leaves every later ask failing at
-            # connect_over_cdp; exit so the bridge starts a fresh worker and browser.
+            # Without its browser (the user quit it, or it crashed) every later ask would fail at
+            # connect_over_cdp; exit so the bridge opens a fresh one for the next job.
             chrome_dir = root / "chrome"
 
             def watch_browser():
-                while not closing.wait(5):
-                    if not pause.reason and find_chrome_pid(chrome_dir, port) is None and not closing.is_set():
-                        print("[chatgpt] browser exited; worker restarting", file=sys.stderr, flush=True)
-                        os._exit(75)
+                empty = 0
+                while not closing.wait(1.5):
+                    # Twice in a row: a tab may be about to open.
+                    empty = empty + 1 if chrome_closed(chrome_dir, port) else 0
+                    if empty >= 2 and not pause.reason and not closing.is_set():
+                        terminate_pid(find_chrome_pid(chrome_dir, port))
+                        print("[chatgpt] browser closed; worker exits", file=sys.stderr, flush=True)
+                        os._exit(BROWSER_CLOSED)
 
             threading.Thread(target=watch_browser, daemon=True).start()
 

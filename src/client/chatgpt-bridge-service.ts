@@ -66,6 +66,8 @@ export function chatGPTRetryAt(started: number, attempts: number, now: number): 
   return Math.min(started + RETRY_LIMIT_MS, now + RETRY_DELAYS_MS[Math.min(attempts, RETRY_DELAYS_MS.length - 1)]!);
 }
 export const isChatGPTAuthFailure = (kind?: string): boolean => kind === "login_required" || kind === "challenge";
+/** Exit code of a worker whose Chrome was closed; BROWSER_CLOSED in worker.py. */
+const BROWSER_CLOSED = 75;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const workerPath = fileURLToPath(new URL("../../drivers/chatgpt/worker.py", import.meta.url));
 
@@ -175,6 +177,9 @@ export class ChatGPTBridgeService {
   private stopped = false;
   private stopping?: Promise<void>;
   private worker?: ChildProcess;
+  /** Set while Chrome is closed: it opens again only for a job. */
+  private closed = false;
+  private opening?: Promise<void>;
   private restarts: number[] = [];
   private rescan = false;
   private pauseKind?: string;
@@ -213,7 +218,10 @@ export class ChatGPTBridgeService {
         for (const p of this.pending.values()) p.reject(error);
         this.pending.clear();
         child.stdin?.end();
-        if (ready && !this.stopped) this.restartWorker(child);
+        if (ready && !this.stopped) {
+          if (child.exitCode === BROWSER_CLOSED) this.closeWorker(child);
+          else this.restartWorker(child);
+        }
       };
       child.on("error", fail);
       child.stdin?.on("error", fail);
@@ -258,6 +266,23 @@ export class ChatGPTBridgeService {
     });
   }
 
+  /** The user quit Chrome (or it crashed): leave it closed until there is work. */
+  private closeWorker(dead: ChildProcess): void {
+    if (this.worker === dead) this.worker = undefined;
+    this.closed = true;
+    console.error("[chatgpt] Chrome was closed; it opens again for the next job");
+  }
+
+  /** Opens Chrome again if it was closed. */
+  async open(): Promise<void> {
+    if (!this.closed || this.stopped) return;
+    await (this.opening ??= this.startWorker().then(() => { this.closed = false; }, async (err: unknown) => {
+      console.error("[chatgpt] Chrome could not open:", err instanceof Error ? err.message : String(err));
+      void this.stop().finally(() => { process.exitCode = 1; });
+      throw err;
+    }).finally(() => { this.opening = undefined; }));
+  }
+
   /** The worker (and its Chrome) died after it was ready: start a fresh one instead of leaving the
    * peer registered but dead. In-flight asks were already failed as uncertain (never resent). A
    * worker that cannot start again, or crashes too often, stops the service as before. */
@@ -281,7 +306,8 @@ export class ChatGPTBridgeService {
     }, 5_000);
   }
 
-  private workerTurn(request: { messageId: string } & Record<string, unknown>, onText?: (text: string) => void): Promise<WorkerResult> {
+  private async workerTurn(request: { messageId: string } & Record<string, unknown>, onText?: (text: string) => void): Promise<WorkerResult> {
+    await this.open();
     return new Promise((resolveResult, reject) => {
       const input = this.worker?.stdin;
       if (!input?.writable || this.pending.has(request.messageId)) {
@@ -329,7 +355,7 @@ export class ChatGPTBridgeService {
     this.kick();
   }
   private kick(): void {
-    if (this.stopped || !this.worker) return;
+    if (this.stopped || !(this.worker || this.closed)) return;
     if (this.running) { this.rescan = true; return; }
     this.running = this.scan().catch((err: unknown) => {
       console.error("[chatgpt] registry scan failed:", err instanceof Error ? err.name : "error");

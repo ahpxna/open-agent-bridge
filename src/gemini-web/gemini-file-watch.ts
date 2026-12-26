@@ -127,7 +127,7 @@ export class GeminiFileWatch {
       }
 
       const before = next.files[file];
-      if (before?.sig === sig) {
+      if (before?.sig === sig && before.lines) {
         this.changedAt.delete(file);
         continue;
       }

@@ -47,6 +47,8 @@ export function registerChatGPTCommand(program: Command): void {
             stopping = true;
             void service.stop().catch(() => { process.exitCode = 1; });
           };
+          // Gemini web shares this Chrome and asks for it with this signal.
+          process.on("SIGUSR2", () => { void service.open().catch(() => undefined); });
           process.once("SIGINT", stop);
           process.once("SIGTERM", stop);
         } catch (err) {

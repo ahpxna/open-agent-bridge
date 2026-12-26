@@ -37,11 +37,20 @@ export class GeminiBrowser {
     return bridgeChromePort((await run('ps', ['-axo', 'command='], {maxBuffer: 16_000_000})).stdout);
   }
 
+  /** The user may quit this Chrome at any time; the ChatGPT peer, its owner, opens it again. */
+  private async open(): Promise<number> {
+    await run('launchctl', ['kill', 'SIGUSR2', `gui/${process.getuid!()}/io.ahpxna.agent-bridge.chatgpt`]).catch(() => undefined);
+    for (const end = Date.now() + 40_000; Date.now() < end; await new Promise(r => setTimeout(r, 500))) {
+      const port = await this.port();
+      if (port && await fetch(`http://127.0.0.1:${port}/json/version`).then(r => r.ok, () => false)) return port;
+    }
+    throw new Error(CHROME_CLOSED);
+  }
+
   async running(): Promise<boolean> { return (await this.port()) !== undefined; }
 
   private async connected<T>(work: (browser: Browser) => Promise<T>): Promise<T> {
-    const port = await this.port();
-    if (!port) throw new Error(CHROME_CLOSED);
+    const port = await this.port() ?? await this.open();
     const browser = await chromium.connectOverCDP('http://127.0.0.1:' + port, {timeout: 30_000});
     // Closing a CDP connection only disconnects: Chrome and the other tabs stay.
     try { return await work(browser); } finally { await browser.close().catch(() => undefined); }
