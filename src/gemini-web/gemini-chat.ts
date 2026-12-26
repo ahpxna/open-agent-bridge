@@ -12,6 +12,8 @@ import {jobsDir, startJob} from '../shared/job-log.js';
 const PAUSED = 'gemini-web paused: the user runs oab gemini-web login';
 const TURN_TIMEOUT = 10 * 60_000;
 const READY_TIMEOUT = 20_000;
+// Gemini gives a new chat its link only when it starts to answer, which can take over 20 s.
+const LINK_TIMEOUT = 90_000;
 const RETAIN_MS = 60 * 60_000;
 const MAX_PENDING = 32;
 /** Chats answering at the same time, each in its own tab. */
@@ -287,7 +289,7 @@ export class GeminiChat {
     // The send creates the chat's link: keep it even if the answer fails later.
     await page.waitForURL(u => {
       try { chatUrl(u.href); return true; } catch { return false; }
-    }, {timeout: READY_TIMEOUT, waitUntil: 'domcontentloaded'});
+    }, {timeout: LINK_TIMEOUT, waitUntil: 'domcontentloaded'});
     this.threads.set(thread, chatUrl(page.url()));
     return {before, model};
   }
