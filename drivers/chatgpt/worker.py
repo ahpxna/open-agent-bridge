@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -653,12 +654,27 @@ def pick_free_port():
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
+# Files Chrome downloads again by itself. Sign-ins, cookies and site data are not in here.
+CHROME_CACHES = ("Default/Cache", "Default/Code Cache", "component_crx_cache")
+CHROME_CACHE_LIMIT = 150 * 1024 * 1024
+
+def trim_chrome_cache(chrome_dir, limit=CHROME_CACHE_LIMIT):
+    """Empty the profile's caches once they pass the limit. Only while its Chrome is not running."""
+    caches = [d for d in (chrome_dir / name for name in CHROME_CACHES) if d.is_dir() and not d.is_symlink()]
+    size = sum(f.lstat().st_size for d in caches for f in d.rglob("*") if not f.is_dir())
+    if size <= limit:
+        return 0
+    for d in caches:
+        shutil.rmtree(d, ignore_errors=True)
+    return size
+
 def chrome_launch_args(chrome_dir, port):
     return [
         "open", "-g", "-j", "-na", "Google Chrome", "--args",
         f"--user-data-dir={chrome_dir}",
         f"--remote-debugging-port={port}",
         "--no-first-run",
+        f"--disk-cache-size={CHROME_CACHE_LIMIT // 2}",
         # No startup window or about:blank tab; the page is created minimized over CDP.
         "--no-startup-window",
     ]
@@ -734,6 +750,7 @@ def open_background_chrome(pw, chrome_dir, port=None, reclaim_stale=False):
         terminate_pid(stale)
         if find_chrome_pid(chrome_dir) is not None:
             raise Blocked("profile_busy")
+    trim_chrome_cache(chrome_dir)
     port = port if port is not None else pick_free_port()
     subprocess.run(chrome_launch_args(chrome_dir, port), check=True)
     pid = None

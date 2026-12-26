@@ -109,7 +109,8 @@ export function readyChatGPTMessages(messages: readonly ChannelMessage[], active
 }
 
 function workerEnv(o: ChatGPTOptions): NodeJS.ProcessEnv {
-  return { ...process.env, PYTHONUNBUFFERED: "1",
+  // Playwright runs on this node, so its own 110 MB copy is not needed.
+  return { PLAYWRIGHT_NODEJS_PATH: process.execPath, ...process.env, PYTHONUNBUFFERED: "1",
     JOBOS_CHATGPT_MODEL: o.model ?? "",
     JOBOS_CHATGPT_EFFORT: o.effort ?? "",
     JOBOS_CHATGPT_ENFORCE_MODEL_EFFORT: "true" };
