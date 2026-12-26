@@ -79,17 +79,18 @@ LOADED_EMPTY_SECONDS = 45
 #: While a reply is being written, the page may be unreadable this long (a
 #: browser hiccup) before the wait gives up; the reply is then collected later.
 UNREADABLE_SECONDS = 180
-#: Model & reasoning effort enforced on every ChatGPT turn (ported from Mac AgentBridge).
-DEFAULT_MODEL = "gpt-6.2"
-DEFAULT_EFFORT = "high"
+#: A new chat may briefly show the previous page's messages while its profile loads.
+NEW_CHAT_SETTLE_SECONDS = 15
 
 
 def target_model() -> str:
-    return (os.getenv("JOBOS_CHATGPT_MODEL", DEFAULT_MODEL) or "").strip()
+    """The model to require, or "" to keep the one ChatGPT has selected."""
+    return os.getenv("JOBOS_CHATGPT_MODEL", "").strip()
 
 
 def target_effort() -> str:
-    return (os.getenv("JOBOS_CHATGPT_EFFORT", DEFAULT_EFFORT) or "").strip()
+    """The reasoning effort to require, or "" to keep the one ChatGPT has selected."""
+    return os.getenv("JOBOS_CHATGPT_EFFORT", "").strip()
 
 
 def enforce_model_effort() -> bool:
@@ -180,10 +181,27 @@ PAGE_STATE_FN = r"""() => {
   const lastMsg = messages[messages.length - 1];
   const last = assistants[assistants.length - 1];
   const lastUser = users[users.length - 1];
-  let lastText = '', blocks = [];
+  let lastText = '', blocks = [], codePartial = false;
+  // The code viewer (CodeMirror) only puts the lines near the viewport in the
+  // DOM, so a long block is read from the editor's own document.
+  const fullCode = (box) => {
+    const content = box.querySelector('.cm-content');
+    if (!content) return null;
+    const holder = content.cmTile || content.cmView || {};
+    const view = holder.view || (holder.rootView && holder.rootView.view);
+    if (view && view.state && view.state.doc) return view.state.doc.toString();
+    if (content.querySelector('.cm-gap')) codePartial = true;
+    return null;
+  };
   if (last) {
     const md = last.querySelector('.markdown') || last;
     lastText = txt(md);
+    for (const box of md.querySelectorAll('[data-code-block]')) {
+      const code = fullCode(box), shown = txt(box);
+      if (code === null || !shown) continue;
+      const fence = '`'.repeat(Math.max(3, ...(code.match(/`+/g) || []).map((t) => t.length + 1)));
+      lastText = lastText.replace(shown, () => `${fence}${box.getAttribute('data-language') || ''}\n${code}\n${fence}`);
+    }
     // Code blocks: <pre>, or a block-level code component of the newer
     // renderer (never inline code: a short `true` would parse as the JSON).
     const codeEls = Array.from(md.querySelectorAll('pre, [data-d-component]')).filter((e) => e.tagName === 'PRE'
@@ -224,8 +242,8 @@ PAGE_STATE_FN = r"""() => {
   const notice = clean(notices.join(' | ')).slice(0, 200);
   const status = notices.join('\n');
   const limit = (status.match(/You[’']ve (?:reached|hit) (?:our|your)[^\n]{0,40}limit[^\n]{0,200}/i)
+    || status.match(/out of (?:usage|messages)[^\n]{0,200}/i)
     || status.match(/usage (?:cap|limit)[^\n]{0,200}/i) || [null])[0];
-  const downgrade = (status.match(/(?:responses|replies) will use another model[^\n]{0,120}|switched to (?:a |another )?(?:smaller|lighter|different|another|mini) model[^\n]{0,120}/i) || [null])[0];
   const formButtons = attachRow ? Array.from(attachRow.querySelectorAll('button')).filter(visible).slice(0, 10)
     .map((b) => clean([b.getAttribute('data-testid') || '', b.getAttribute('aria-label') || '',
       (b.disabled || b.getAttribute('aria-disabled') === 'true') ? 'off' : 'on'].join(':')).slice(0, 50)) : null;
@@ -237,8 +255,8 @@ PAGE_STATE_FN = r"""() => {
     assistantCount: assistants.length, userCount: users.length,
     lastRole: lastMsg ? roleOf(lastMsg) : '',
     lastUserHead: lastUser ? txt(lastUser).slice(0, 200) : '',
-    lastText: lastText.slice(0, 400000), blocks: blocks.slice(-12),
-    limit: limit, temporaryLimit: temporaryLimit, downgrade: downgrade, error: error || (/no response from chatgpt/i.test(notice) ? notice : null), full: full, notFound: notFound, loggedOut: loggedOut, challenge: challenge,
+    lastText: lastText.slice(0, 400000), codePartial: codePartial, blocks: blocks.slice(-12),
+    limit: limit, temporaryLimit: temporaryLimit, error: error || (/no response from chatgpt/i.test(notice) ? notice : null), full: full, notFound: notFound, loggedOut: loggedOut, challenge: challenge,
     continueButton: !!byText(/^continue generating$/i), retryButton: !!byText(/^(retry|regenerate|try again)$/i),
     attachments: chips.length, uploading: uploading, notice: notice, formButtons: formButtons,
   };
@@ -629,29 +647,6 @@ def conversation_url(url: str) -> str | None:
     return f"https://chatgpt.com/c/{m.group(1)}"
 
 
-def parse_retry_at(phrase: str | None, *, now: datetime | None = None) -> datetime | None:
-    """'try again after 3:45 PM' / 'resets in 2 hours' -> an aware UTC time; None when it does not say."""
-    if not phrase:
-        return None
-    now = now or datetime.now(timezone.utc)
-    m = re.search(r"in\s+(\d+)\s*(minute|min|hour|hr|day)s?", phrase, re.I)
-    if m:
-        unit = m.group(2).lower()
-        delta = {"minute": 60, "min": 60, "hour": 3600, "hr": 3600, "day": 86400}[unit] * int(m.group(1))
-        return now + timedelta(seconds=delta)
-    m = re.search(r"(\d{1,2}):(\d{2})\s*([AP]M)?", phrase, re.I)
-    if m:
-        hour, minute = int(m.group(1)) % 24, int(m.group(2))
-        if m.group(3):
-            hour = hour % 12 + (12 if m.group(3).upper() == "PM" else 0)
-        local = datetime.now().astimezone()
-        at = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if at <= local:
-            at += timedelta(days=1)
-        return at.astimezone(timezone.utc)
-    return None
-
-
 def extract_json(reply: Reply) -> Any:
     """The reply's JSON: its last json code block, else any code block that
     parses, else the outermost {...} or [...] in the text. Raises ValueError."""
@@ -745,16 +740,13 @@ class ChatGPTPage:
         return str(getattr(self.t, "WHERE", "the JobOS Chrome"))
 
     def check_blockers(self, state: dict[str, Any]) -> None:
+        """A usage-limit banner is not a blocker: ChatGPT keeps answering with a lighter model."""
         if state.get("temporaryLimit"):
             raise ChatBlocked("temporary_limit", "ChatGPT reports a temporary limit preventing this chat from loading")
         if state.get("challenge"):
             raise ChatBlocked("challenge", f"ChatGPT shows a human-verification page; solve it in {self.where}")
         if state.get("loggedOut"):
             raise ChatBlocked("login_required", f"ChatGPT is signed out in {self.where}; sign in there once")
-        if state.get("limit"): 
-            raise ChatBlocked("usage_cap", str(state["limit"])[:200], retry_at=parse_retry_at(state["limit"]))
-        if state.get("downgrade"):
-            raise ChatBlocked("usage_cap", f"ChatGPT downgraded the model: {str(state['downgrade'])[:180]}")
         if state.get("notFound"):
             raise ChatLost("conversation_gone", "ChatGPT cannot load this conversation (deleted or unavailable)")
         if state.get("full"):
@@ -785,6 +777,16 @@ class ChatGPTPage:
             if time.monotonic() > deadline:
                 raise ChatPageError("page_not_ready", "the ChatGPT composer never appeared")
             time.sleep(POLL_SECONDS)
+
+    def wait_new_chat(self) -> dict[str, Any]:
+        """Wait for the composer of a new chat, then for the page to show no messages.
+        Returns the last state either way; the caller refuses a chat that stays non-empty."""
+        state = self.wait_ready()
+        deadline = time.monotonic() + NEW_CHAT_SETTLE_SECONDS
+        while state.get("userCount") and not conversation_url(state.get("url")) and time.monotonic() < deadline:
+            time.sleep(POLL_SECONDS)
+            state = self.wait_ready()
+        return state
 
     def wait_loaded(self) -> dict[str, Any]:
         """After reopening a saved conversation by its URL: wait until its

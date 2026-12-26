@@ -14,6 +14,7 @@ export interface ChatGPTOptions {
   registryUrl: string;
   identity: string;
   python?: string;
+  /** Require this model / effort before each send; unset keeps what ChatGPT has selected. */
   model?: string;
   effort?: string;
   maxParallel?: number;
@@ -73,7 +74,7 @@ export function normalizeChatGPTOptions(o: ChatGPTOptions): ChatGPTOptions {
       url.username || url.password || url.search || url.hash || url.pathname !== "/") {
     throw new Error("ChatGPT provider requires a trusted loopback HTTP registry (use an SSH tunnel for remote access)");
   }
-  if (!o.identity.trim() || !(o.model ?? "gpt-6.2").trim() || !(o.effort ?? "high").trim()) throw new Error("identity, model and effort cannot be empty");
+  if (!o.identity.trim()) throw new Error("identity cannot be empty");
   const maxParallel = o.maxParallel;
   if (maxParallel !== undefined && (!Number.isSafeInteger(maxParallel) || maxParallel < 1)) throw new Error("ChatGPT maxParallel must be a positive integer");
   return { ...o, maxParallel, projectPath: realpathSync(resolve(o.projectPath)), registryUrl: url.origin };
@@ -108,8 +109,8 @@ export function readyChatGPTMessages(messages: readonly ChannelMessage[], active
 
 function workerEnv(o: ChatGPTOptions): NodeJS.ProcessEnv {
   return { ...process.env, PYTHONUNBUFFERED: "1",
-    JOBOS_CHATGPT_MODEL: o.model ?? "gpt-6.2",
-    JOBOS_CHATGPT_EFFORT: o.effort ?? "high",
+    JOBOS_CHATGPT_MODEL: o.model ?? "",
+    JOBOS_CHATGPT_EFFORT: o.effort ?? "",
     JOBOS_CHATGPT_ENFORCE_MODEL_EFFORT: "true" };
 }
 

@@ -65,7 +65,7 @@ class Contracts(unittest.TestCase):
                                (str(i), conv, "fingerprint", "marker", "done", url, "reply"))
             transport = Mock()
             with patch.object(worker.driver, "ChatGPTPage") as page:
-                page.return_value.wait_ready.side_effect = worker.Blocked("stop_before_send")
+                page.return_value.wait_new_chat.side_effect = worker.Blocked("stop_before_send")
                 with self.assertRaisesRegex(worker.Blocked, "stop_before_send"):
                     worker.execute_turn(db, transport, {**self.req, "conversationId": conv, "chatUrl": url})
             transport.navigate.assert_called_once_with(worker.TARGET, worker.driver.NEW_CHAT_URL)
@@ -86,7 +86,7 @@ class Contracts(unittest.TestCase):
                 with self.assertRaisesRegex(worker.Blocked, "conversation_full"):
                     worker.execute_turn(db, transport, req)
                 self.assertIsNone(db.execute("SELECT url FROM conversations WHERE id=?", (conv,)).fetchone())
-                page.return_value.wait_ready.side_effect = worker.Blocked("stop_before_send")
+                page.return_value.wait_new_chat.side_effect = worker.Blocked("stop_before_send")
                 with self.assertRaisesRegex(worker.Blocked, "stop_before_send"):
                     worker.execute_turn(db, transport, {**req, "messageId": "next"})
                 transport.navigate.assert_called_with(worker.TARGET, worker.driver.NEW_CHAT_URL)
@@ -143,6 +143,14 @@ class Contracts(unittest.TestCase):
             self.assertEqual(restarted.reason, "challenge")
             with self.assertRaisesRegex(worker.Blocked, "challenge"):
                 restarted.check()
+
+    def test_repeated_page_failure_engages_brake(self):
+        brake, failed = worker.RepeatBrake(), {"ok": False, "kind": "send_not_ready"}
+        for result in (failed, failed, {"ok": True}, failed, failed, {"ok": False, "kind": "invalid_request"}):
+            brake.record(result)
+        self.assertFalse(brake.engaged())
+        brake.record(failed)
+        self.assertTrue(brake.engaged())
 
     def test_login_redirect_latches_before_conversation_mismatch(self):
         pause = worker.AskPause()

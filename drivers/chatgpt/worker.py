@@ -34,6 +34,12 @@ PRE_SEND_RETRYABLE = frozenset({
     "model_not_confirmed", "effort_not_confirmed", "composer_write_unverified", "composer_content_mismatch",
     "send_not_ready", "chat_not_idle", "wrong_target", "tool_selection_unconfirmed"})
 PRE_SEND_ATTEMPTS = 3
+#: Failures of the ChatGPT page or account, not of one request.
+PAGE_FAILURES = PRE_SEND_RETRYABLE - {"wrong_target", "tool_selection_unconfirmed"} | {
+    "new_chat_not_empty", "send_uncertain", "chat_reply_error", "no_verified_reply",
+    "usage_cap", "temporary_limit", "temporary_only"}
+REPEAT_LIMIT = 3
+REPEAT_COOLDOWN_SECONDS = 15 * 60
 COMPOSER_ATTEMPTS = 3
 SEND_PACE_SECONDS = max(0.0, float(os.getenv("OAB_CHATGPT_SEND_PACE_SECONDS", "1.5")))
 CLOSE_TAB_AFTER_SEND = os.getenv("OAB_CHATGPT_CLOSE_TAB_AFTER_SEND", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -251,6 +257,31 @@ class AskPause:
             return page.evaluate(fn)
 
 
+class RepeatBrake:
+    """Refuses new asks for a while after the same page failure several times
+    in a row, so a broken page or account is not flooded with new chats."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.kind, self.count, self.until = None, 0, 0.0
+
+    def engaged(self):
+        return time.monotonic() < self.until
+
+    def record(self, result):
+        kind = result.get("kind")
+        with self.lock:
+            if result.get("ok"):
+                self.kind, self.count = None, 0
+            elif kind in PAGE_FAILURES:
+                self.count = self.count + 1 if kind == self.kind else 1
+                self.kind = kind
+                if self.count >= REPEAT_LIMIT:
+                    print(f"[chatgpt] {kind} {self.count} times in a row; refusing asks for "
+                          f"{REPEAT_COOLDOWN_SECONDS // 60} minutes", file=sys.stderr, flush=True)
+                    self.until = time.monotonic() + REPEAT_COOLDOWN_SECONDS
+                    self.kind, self.count = None, 0
+
+
 class HeadlessTransport:
     """Implements the small AppOS page-driver interface, using only Playwright.
     No bring_to_front, OS keyboard, clipboard, or global mouse."""
@@ -339,6 +370,8 @@ def wait_for_answer(page, marker, assistants_before=None):
         # even when ChatGPT virtualizes older nodes in long reused threads.
         if (text.strip() and state.get("lastRole") == "assistant"
                 and not state.get("streaming") and time.monotonic() - stable_since >= driver.STABLE_SECONDS):
+            if state.get("codePartial"):
+                raise Blocked("code_block_unreadable")
             return text, url
         if not state.get("streaming") and time.monotonic() > no_start:
             raise Blocked("no_verified_reply")
@@ -498,7 +531,7 @@ def _execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=F
     with (dispatch_lock if dispatch_lock is not None else contextlib.nullcontext()):
         transport.navigate(TARGET, saved["url"] if saved else driver.NEW_CHAT_URL)
         page = driver.ChatGPTPage(transport, TARGET)
-        state = page.wait_loaded() if saved else page.wait_ready()
+        state = page.wait_loaded() if saved else page.wait_new_chat()
         if state.get("streaming"):
             raise Blocked("chat_not_idle")
         if state.get("composerText") or state.get("attachments"):
@@ -533,7 +566,7 @@ def _execute_turn(db, transport, request, dispatch_lock=None, close_after_bind=F
             if before.get("sendEnabled") and not before.get("uploading"):
                 break
             if time.monotonic() >= deadline:
-                raise Blocked("send_not_ready")
+                raise Blocked("usage_cap" if before.get("limit") else "send_not_ready")
             time.sleep(driver.POLL_SECONDS)
         # Check the prepared DOM text immediately before creating a durable fence.
         # Normalize only browser line endings; allow leading blue @tool chip when tool_name is active.
@@ -885,6 +918,8 @@ def poll_bound_reply(db, pw, port, creation_lock, pause, mid, url, marker, assis
                 chat.check_blockers(state2)
                 text2 = str(state2.get("lastText") or "")
                 if not state2.get("streaming") and text2 == text:
+                    if state2.get("codePartial"):
+                        raise Blocked("code_block_unreadable")
                     return finish(db, mid, text2, url)
             elif not state.get("streaming") and time.monotonic() > no_start:
                 raise Blocked("no_verified_reply")
@@ -1006,6 +1041,7 @@ def serve_active(args, root, pause):
         anchor.goto("about:blank")
         emit({"ok": True})
         closing = threading.Event()
+        brake = RepeatBrake()
         if transport_kind == "chrome-cdp":
             # A browser that died (killed to free RAM, crashed) leaves every later ask failing at
             # connect_over_cdp; exit so the bridge starts a fresh worker and browser.
@@ -1027,6 +1063,8 @@ def serve_active(args, root, pause):
                 if kind in AUTH_FAILURES:
                     pause.stop(kind)
                 result = {"ok": False, "kind": pause.reason or kind, "uncertain": True}
+            if not request.get("action"):
+                brake.record(result)
             with active_lock:
                 active_threads.remove(conv)
                 emit({"id": mid, "result": result})
@@ -1038,6 +1076,8 @@ def serve_active(args, root, pause):
                 with active_lock:
                     if pause.reason:
                         emit({"id": mid, "result": {"ok": False, "kind": pause.reason}})
+                    elif brake.engaged() and not request.get("action"):
+                        emit({"id": mid, "result": {"ok": False, "kind": "repeated_failure"}})
                     elif conv in active_threads or (args.max_parallel is not None and len(active_threads) >= args.max_parallel):
                         # Internal protocol violation, not a retryable browser lock.
                         emit({"id": mid, "result": {"ok": False, "kind": "admission_violation"}})

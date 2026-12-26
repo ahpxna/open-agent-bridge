@@ -22,7 +22,7 @@ export function registerGptCommand(program: Command, companyAlias = false): void
   const command = program.command("gpt [prompt...]");
   if (companyAlias) command.alias("chatgpt");
   command
-    .description("Ask the ChatGPT peer; prints only its answer. Prompt '-' reads stdin")
+    .description("Ask the ChatGPT peer; prints only its answer. Prompt '-' reads stdin. For code, ask for a fenced code block: ChatGPT's page drops parts of unfenced code")
     .option("-f, --file <path>", "append a file's text (repeatable; the agent need not read it)", (v: string, a: string[]) => [...a, v], [])
     .option("-t, --thread <name>", "shared thread/task-group name (default: current folder name so related tasks reuse one chat)")
     .option("--new", "explicitly start a brand-new ChatGPT chat instead of reusing the project/thread chat")
