@@ -3,18 +3,9 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { askChatGPT, buildPrompt, chatgptPeer, waitChatGPT } from "../../client/chatgpt-ask.js";
+import { withTool } from "../../client/employees.js";
 import { logChatGPTAnswer, notifyChatGPTSent } from "../../gemini-web/chatgpt-task-wake.js";
 import { resolveMeetingFile } from "./meeting.js";
-
-const TOOLS = new Set(["github", "websearch", "browser"]);
-
-/** The worker selects (and proves) the tool named on the prompt's first line. */
-function withTool(prompt: string, tool?: string): string {
-  if (!tool) return prompt;
-  const name = tool.replace(/^@/, "").toLowerCase();
-  if (!TOOLS.has(name)) throw new Error(`--tool must be one of: ${[...TOOLS].join(", ")}`);
-  return `@${name}\n${prompt}`;
-}
 
 /** `oab gpt "<prompt>" [-f file]...`: ask the ChatGPT peer and print only its answer (token-lean for agents).
  * With `--task <id>` it returns at once; the answer is logged to that TASK in gemini.md and wakes its chair. */

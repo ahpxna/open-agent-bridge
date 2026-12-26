@@ -377,6 +377,12 @@ export class RegistryServer {
       .filter((id) => this.channelStore.getMessage(id)?.fromAgentId === message.fromAgentId).length;
   }
 
+  /** A reply to a question whose sender still waits for it inside a shell command. */
+  private awaitedByCommand(message: ChannelMessage): boolean {
+    const asked = message.replyTo ? this.channelStore.getMessage(message.replyTo) : undefined;
+    return asked?.meta?.commandWaits === true && asked.fromAgentId === message.toAgentId && (asked.expiresAt ?? 0) > Date.now();
+  }
+
   /** A worker's progress note that no one waits on: batched for a Claude chat (holdAsBatch).
    *  Questions, answers to the chat's own questions, errors, the user's commands and anything that
    *  needs the user go through at once. */
@@ -824,7 +830,10 @@ export class RegistryServer {
           isLiveTarget && claudeTarget?.provider === "claude" && message.meta?.claudeQuotaResume !== true
             ? claudeTarget.sessionId
             : undefined;
-        if (limitUntil !== undefined) {
+        if (this.awaitedByCommand(message)) {
+          // `oab say --wait` prints this reply and acks it. Unread (the command was stopped), it stays
+          // pending, so the chat's next sync shows it instead.
+        } else if (limitUntil !== undefined) {
           heldReceipt = this.holdForLimit(message, claudeTarget!.sessionId, limitUntil);
         } else if (claudeLive && !quietSession && this.batchable(message)) {
           heldReceipt = this.holdAsBatch(message, claudeLive);

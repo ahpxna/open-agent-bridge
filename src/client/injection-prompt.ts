@@ -94,7 +94,7 @@ export function buildInjectionPrompt(
     );
   } else if (expectsReply) {
     lines.push(
-      `▶ The sender is waiting. Reply now, fields verbatim: ${replyTool}(agentId="${message.fromAgentId}", conversationId="${message.conversationId}", replyTo="${message.messageId}", message="<answer>").`,
+      `▶ The sender is waiting. Reply now, fields verbatim: ${replyTool}(agentId="${message.fromAgentId}", conversationId="${message.conversationId}", replyTo="${message.messageId}", message="<answer>"), or in a shell: oab reply --to ${message.messageId.slice(0, 8)} "<answer>".`,
       "Use reply, not message_client_session. If you cannot help, say so briefly. Earlier turns: channel_inbox(pendingOnly=false).",
     );
   } else if (remoteUser) {

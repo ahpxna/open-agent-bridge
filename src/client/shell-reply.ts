@@ -87,9 +87,27 @@ export async function shellMessage(registry: RegistryClient, transport: ChannelT
     }
     target = chats[0];
   }
-  target = await deliverableTarget(target, () => registry.listAgents());
-  const me = own[0];
-  const sent = await transport.postChannelMessage({
+  const sent = await postToChat(registry, transport, own[0], target, { message: input.message, expectsResponse: input.expectsResponse });
+  return { toAgentId: sent.toAgentId ?? target.agentId, chat: target.name, conversationId: sent.conversationId, messageId: sent.messageId, deliveryState: sent.deliveryState ?? "sent" };
+}
+
+export interface PostInput {
+  message: string;
+  expectsResponse?: boolean;
+  expiresAt?: number;
+  /** The target has no live connection: keep the message for it, and wake it when `wake` is set. */
+  offline?: boolean;
+  wake?: boolean;
+  /** The sending command waits for the reply and prints it, so it is not also pushed as a new turn. */
+  commandWaits?: boolean;
+  /** A note for a Claude chat's next prompt; it starts no turn. */
+  quiet?: boolean;
+}
+
+/** Posts one message from this chat to another; the registry delivers, queues or holds it. */
+export async function postToChat(registry: RegistryClient, transport: ChannelTransport, me: AgentRegistration, to: RegistryEntry, input: PostInput) {
+  const target = input.offline ? to : await deliverableTarget(to, () => registry.listAgents());
+  return transport.postChannelMessage({
     fromAgentId: me.agentId,
     fromAgentName: me.projectName,
     toAgentId: target.agentId,
@@ -97,15 +115,20 @@ export async function shellMessage(registry: RegistryClient, transport: ChannelT
     content: input.message,
     requiresAck: true,
     expectsResponse: input.expectsResponse ?? false,
+    ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     identity: me.identity,
     meta: {
       targetClientId: target.agentId,
       targetProject: target.projectPath,
       targetClientName: target.clientInfo?.clientName,
       ...(target.sessionContext ? { targetProvider: target.sessionContext.provider, targetSessionId: target.sessionContext.sessionId } : {}),
+      ...(target.sessionContext?.codexTwin ? { targetCodexTwin: target.sessionContext.codexTwin } : {}),
+      ...(input.offline ? { queuedOffline: true } : {}),
+      ...(input.offline && input.wake ? { wakeIfOffline: true } : {}),
+      ...(input.commandWaits ? { commandWaits: true } : {}),
+      ...(input.quiet ? { quiet: true } : {}),
     },
   });
-  return { toAgentId: target.agentId, chat: target.name, conversationId: sent.conversationId, messageId: sent.messageId, deliveryState: sent.deliveryState ?? "sent" };
 }
 
 export interface ShellReplyInput {

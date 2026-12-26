@@ -278,10 +278,7 @@ const DEFAULT_STATE: CompanyState = {
   version: 1,
   poolSize: 100,
   defaultChair: {role: 'gemini', id: 'c_d49651caadc65d24'},
-  projectChairs: {
-    '/Users/phanan/AgentBridge': {role: 'gemini', id: 'c_d49651caadc65d24'},
-    '/Users/phanan/job-apply-os': {role: 'gemini', id: 'c_457f612352b3f7de'},
-  },
+  projectChairs: {},
   resting: ['claude'],
   staff: [],
 };

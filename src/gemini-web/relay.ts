@@ -192,7 +192,9 @@ export class GeminiWebRelay {
     const runtime = dirname(statePath), roster = readCompany(runtime);
     const routed = (_file: string, line: string) => bossTags(line).some(role => role !== 'gemini' || !!companyBoss(roster, dirname(_file), role));
     const bell = new CompanyBell(runtime);
-    const resting = new Set(new CompanyRouter(runtime).readState().resting.map(normalizeBossRole));
+    const company = new CompanyRouter(runtime).readState(), resting = new Set(company.resting.map(normalizeBossRole));
+    /** The chair the user set for the project of this meeting room; the company default does not count. */
+    const chairOfRoom = (file: string) => {const project = dirname(file); return Object.hasOwn(company.projectChairs, project) ? company.projectChairs[project] : undefined;};
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
         try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
@@ -241,7 +243,19 @@ export class GeminiWebRelay {
             bell.done(event);
             continue;
           }
-          // Claude and non-boss/tracker events are deliberately not woken by this relay.
+          if (role === 'claude') {
+            // A Claude chat is woken only as the chair the user gave its project, never as the default chair.
+            const chair = event.file && !resting.has(role) ? chairOfRoom(event.file) : undefined;
+            const to = chair?.role === role ? wakePool(livePool, o.identity, role, event.file).filter(a => a.sessionContext!.sessionId.toLowerCase() === chair.id.toLowerCase()) : [];
+            const binding = to.length ? wakeBinding(to[0], role) : undefined;
+            if (!binding) continue;
+            await this.deliver({messageId: 'company-' + event.event, conversationId: 'company-' + event.event, fromAgentId: o.agentId, fromAgentName: 'Agent Bridge (company)',
+              toAgentId: to[0].agentId, identity: o.identity, kind: 'chat', createdAt: event.since, requiresAck: false, expectsResponse: false,
+              content: 'gemini.md TASK ' + event.task + ' (' + event.file + '): ' + event.line, meta: {meetingWatch: true, file: event.file, taskId: event.task, ...binding}});
+            bell.done(event);
+            continue;
+          }
+          // Tracker events are deliberately not woken by this relay.
           if (role !== 'codex' && role !== 'codex-cli') continue;
           const resolved = pinned.get(event.event);
           if (!resolved || resting.has(role)) continue;
@@ -306,17 +320,14 @@ export class GeminiWebRelay {
     if(waiting.length){
       // A chair that is offline keeps its wake until it is back; a wake a day old is dropped, sent or not.
       const clients=await this.registry.listAgents();
-      const companyState=new CompanyRouter(runtime).readState();
       for(const w of waiting){
         if(watch.expired(w)){writeEvent({component:'relay',step:'meeting-watch',event:'wake_expired',outcome:'skip',message:`${w.file} TASK ${w.id}`,duration_ms:0});watch.done(w);continue;}
         if(!watch.current(w)){watch.done(w);continue;}
         // Honor active CompanyRouter project chair automatically so switching Chair via secret code
         // redirects wakes for all open TASKs without hand-editing From: lines in gemini.md.
-        const projectDir=dirname(w.file);
-        const routerChair=Object.prototype.hasOwnProperty.call(companyState.projectChairs,projectDir)
-          ?companyState.projectChairs[projectDir]:undefined;
+        const routerChair=chairOfRoom(w.file);
         const effectiveRole=normalizeBossRole(routerChair?.role??w.bossRole??w.provider);
-        if(!effectiveRole||effectiveRole==='claude'||resting.has(effectiveRole))continue;
+        if(!effectiveRole||(effectiveRole==='claude'&&!routerChair)||resting.has(effectiveRole))continue;
         if(effectiveRole==='gemini'){
           if(routerChair?.id){
             this.geminiWebWake().enqueueCompanyWake(normalizeBossId('gemini',routerChair.id).slice(2),w.id,w.file);
@@ -324,7 +335,8 @@ export class GeminiWebRelay {
           }
           continue;
         }
-        const effectiveWake=routerChair?{...w,provider:'codex' as const,bossRole:effectiveRole,codexTwin:effectiveRole==='codex-cli'?'cli' as const:'desktop' as const,session:routerChair.id,chair:undefined}:w;
+        const effectiveWake=routerChair?{...w,bossRole:effectiveRole,session:routerChair.id,chair:undefined,worktree:undefined,
+          ...(effectiveRole==='claude'?{provider:'claude' as const,codexTwin:undefined}:{provider:'codex' as const,codexTwin:effectiveRole==='codex-cli'?'cli' as const:'desktop' as const})}:w;
         const pool=wakePool(clients.filter(a=>a.healthy!==false),o.identity,effectiveRole,w.file);
         const selected=chairTarget(pool,o.identity,w.file,effectiveWake);
         const binding=selected?wakeBinding(selected,effectiveRole):undefined;
