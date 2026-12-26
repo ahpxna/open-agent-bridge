@@ -59,7 +59,7 @@ guessed or copied one.
      expectsResponse=true; Claude answers "received" with `reply`, then works in the Log.
    - Gemini: nothing to send; give the TASK `Gemini: chat "<name>" (c_<id>)` (the web id from
      gemini.google.com/app/<id> the user gave; never guessed, else ask the user) and the bridge's
-     headless Chrome types only "wake up" into that web chat (once a minute at most; no schedules).
+     own Chrome types only "wake up" into that web chat (once a minute at most; no schedules).
      If a send fails, the bridge pauses and pops up "Để sau / Đăng nhập lại" for the user: never
      retry or type "wake up" yourself; sends resume after the user logs in again. Name Gemini's part plainly in Split. After logging, Gemini itself waits
      up to 5 × 20 s for your reply with argon_worker_wait_meeting, so answer its questions promptly.

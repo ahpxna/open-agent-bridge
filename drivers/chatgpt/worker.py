@@ -344,6 +344,9 @@ class HeadlessTransport:
         # No fallback to OS input, other pages, or file chooser.
         raise Blocked("unsupported_transport_command")
 
+# Set by the thread that serves a turn: receives the answer as it grows.
+progress = threading.local()
+
 def wait_for_answer(page, marker, assistants_before=None):
     """Only accept the assistant reply after our exact last-user marker."""
     last = None
@@ -363,6 +366,8 @@ def wait_for_answer(page, marker, assistants_before=None):
         if not url:
             raise Blocked("conversation_not_saved")
         text = str(state.get("lastText") or "")
+        if text != last and state.get("lastRole") == "assistant" and hasattr(progress, "report"):
+            progress.report(text)
         if text != last or state.get("streaming"):
             last, stable_since = text, time.monotonic()
         # marker_matches(state, marker) above already proves our unique SHA-256 marker is the
@@ -1056,6 +1061,7 @@ def serve_active(args, root, pause):
             threading.Thread(target=watch_browser, daemon=True).start()
 
         def work(request, conv, mid):
+            progress.report = lambda text: emit({"id": mid, "text": text})
             try:
                 result = service_turn(root, port, creation_lock, pause, request, dispatch_lock=dispatch_lock)
             except Exception as exc:

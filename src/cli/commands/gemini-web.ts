@@ -15,7 +15,8 @@ import { localRegistry } from '../../gemini-web/relay.js';
 import { GeminiWebRelay } from '../../gemini-web/relay.js';
 import { GeminiChat } from '../../gemini-web/gemini-chat.js';
 import { serveGeminiChat } from '../../gemini-web/gemini-chat-service.js';
-import { profileInUse } from '../../gemini-web/gemini-browser.js';
+import { GeminiBrowser } from '../../gemini-web/gemini-browser.js';
+import { clearPause } from '../../gemini-web/gemini-web-wake.js';
 import { launchCodexSwitchPrompt } from '../../gemini-web/codex-accounts.js';
 import { appDriver, IdleGate, NativeAppCoordinator, screenLocked, userAway, type GeminiDriver } from '../../gemini-web/native-app.js';
 import { takeOver, giveBack, listHolds } from '../../gemini-web/takeover.js';
@@ -28,16 +29,14 @@ export function registerGeminiWebCommand(program: Command): void {
     try { const result = await action(store); if (result !== undefined) console.log(JSON.stringify(result, null, 2)); }
     finally { store.close(); }
   };
-  group.command('login').description('Open plain Chrome with the gemini-web-wake profile so the user can sign into Gemini')
+  group.command('login').description("Show a Gemini tab in the bridge's Chrome, wait until it is signed in, and let the bridge send again")
     .action(async () => {
-      const statePath = group.getOptionValueSource('state') === 'cli'
-        ? group.opts().state
-        : (process.env.OAB_GEMINI_STATE ?? resolve(homedir(), 'AgentBridge/runtime/gemini-web.sqlite'));
-      const profile = join(dirname(resolve(statePath)), 'gemini-web-profile');
-      mkdirSync(profile, {recursive: true, mode: 0o700});
-      if (profileInUse(profile)) throw new Error('Gemini Chrome profile is already in use; close it or let the relay finish before login');
-      await promisify(execFile)('open', ['-na', 'Google Chrome', '--args', `--user-data-dir=${profile}`, 'https://gemini.google.com/app']);
-      console.log('Đăng nhập Gemini trong cửa sổ Chrome vừa mở, rồi đóng hẳn cửa sổ đó (Cmd+Q).');
+      console.log('Đăng nhập Gemini trong tab vừa mở của Chrome bridge.');
+      if (!(await new GeminiBrowser().signIn())) throw new Error('Gemini chưa đăng nhập xong');
+      clearPause(dirname(resolve(group.getOptionValueSource('state') === 'cli' ? group.opts().state
+        : process.env.OAB_GEMINI_STATE ?? resolve(homedir(), 'AgentBridge/runtime/gemini-web.sqlite'))));
+      console.log('Đã đăng nhập; bridge gửi lại được.');
+      process.exit(0);
     });
   group.command('native-config').description('Load reviewed exact project/chat bindings; never discovers or guesses chats').requiredOption('--file <path>')
     .action(o=>{const n=new NativeWorkflow(group.opts().state+'.native.sqlite');try{

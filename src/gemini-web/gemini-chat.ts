@@ -7,12 +7,15 @@ import {chooseModel, labels} from './gemini-chat-labels.js';
 import {buildSanitizedCodeCopy, isGithubRepoUrl} from './gemini-chat-code.js';
 import type {GeminiWebWake} from './gemini-web-wake.js';
 import type {GeminiChatAsk, GeminiChatInput, GeminiChatPoll} from '../client/gemini-chat-ask.js';
+import {jobsDir, startJob} from '../shared/job-log.js';
 
 const PAUSED = 'gemini-web paused: the user runs oab gemini-web login';
 const TURN_TIMEOUT = 10 * 60_000;
 const READY_TIMEOUT = 20_000;
 const RETAIN_MS = 60 * 60_000;
 const MAX_PENDING = 32;
+/** Chats answering at the same time, each in its own tab. */
+const MAX_TABS = 6;
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 type PauseReason = 'logged_out' | 'captcha';
 class ChatPageError extends Error {
@@ -42,9 +45,22 @@ async function snapshot(page: Page, dir: string, label: string): Promise<string>
 const composer = (page: Page) => page.getByRole('textbox', {name: labels.composer});
 const picker = (page: Page) => page.getByRole('button', {name: labels.modelPicker});
 const stop = (page: Page) => page.getByRole('button', {name: labels.stop});
-const responses = (page: Page) => page.getByRole('article', {name: labels.response})
-  .or(page.getByRole('region', {name: labels.response}))
-  .or(page.getByRole('group', {name: labels.response}));
+const responses = (page: Page) => page.locator('model-response');
+
+/** The answer as text, with every code block fenced (the page shows them as a box with a header). */
+const answerText = (response: Locator) => response.evaluate((el: any) => {
+  const md = el.querySelector('message-content .markdown') ?? el.querySelector('.markdown');
+  if (!md) return '';
+  let text: string = md.innerText;
+  for (const box of md.querySelectorAll('code-block')) {
+    const shown: string = box.innerText.trim(), code: string | undefined = box.querySelector('code')?.innerText;
+    if (!code || !shown) continue;
+    const fence = '`'.repeat(Math.max(3, ...(code.match(/`+/g) ?? []).map(t => t.length + 1)));
+    const lang = shown.startsWith(code.trim()) ? '' : shown.split('\n')[0]!.trim().toLowerCase();
+    text = text.replace(shown, () => `${fence}${lang}\n${code.trimEnd()}\n${fence}`);
+  }
+  return text.trim();
+}, undefined, {timeout: 5000}) as Promise<string>;
 
 async function checkAccess(page: Page): Promise<void> {
   if (page.url().includes('/sorry/') ||
@@ -99,7 +115,9 @@ async function openChat(page: Page, url: string): Promise<boolean> {
 }
 
 async function selectModel(page: Page): Promise<string> {
-  await (await one(picker(page), 'model picker')).click();
+  const button = await one(picker(page), 'model picker');
+  if (labels.helium.test((await button.getAttribute('aria-label')) || (await button.innerText()))) return 'Helium';
+  await button.click();
   const candidates = page.getByRole('menuitem', {name: labels.helium}).or(page.getByRole('option', {name: labels.helium}))
     .or(page.getByRole('radio', {name: labels.helium}))
     .or(page.getByRole('menuitem', {name: labels.auto})).or(page.getByRole('option', {name: labels.auto}))
@@ -116,7 +134,7 @@ async function selectModel(page: Page): Promise<string> {
   const chosen = chooseModel(items);
   if (!chosen) throw new ChatPageError('Neither Helium nor Auto is enabled');
   await chosen.locator.click();
-  return chosen.label;
+  return labels.helium.test(chosen.label) ? 'Helium' : 'Auto';
 }
 
 /** P2: Attach a GitHub repo URL or sanitized git-tracked folder copy via + → More uploads → Import code. */
@@ -156,17 +174,15 @@ async function attachCode(page: Page, code: string): Promise<void> {
 
 /** A new response must exist, remain unchanged and have no visible Stop control.
  * The old response is never accepted as the answer to a new prompt. */
-async function waitAnswer(page: Page, before: number): Promise<string> {
+async function waitAnswer(page: Page, before: number, onText: (text: string) => void): Promise<string> {
   const until = Date.now() + TURN_TIMEOUT;
   let previous = '', stableSince = 0;
   while (Date.now() < until) {
     await checkAccess(page);
     const items = await visible(responses(page));
     const last = items.length > before ? items[items.length - 1] : undefined;
-    // Prefer the rendered answer body, not its surrounding action controls.
-    const bodies = last ? await visible(last.locator('.markdown')) : [];
-    const body = bodies.length === 1 ? bodies[0] : last;
-    const text = body ? (await body.innerText({timeout: 5000})).trim() : '';
+    const text = last ? await answerText(last) : '';
+    onText(text);
     if (!text || (await visible(stop(page))).length || text !== previous) {
       previous = text;
       stableSince = 0;
@@ -190,8 +206,12 @@ export class GeminiChat {
   private readonly threads: GeminiChatThreads;
   private readonly debugDir: string;
   private readonly jobs = new Map<string, Job>();
+  /** Last job of each thread: a thread answers one question at a time. */
+  private readonly turns = new Map<string, Promise<unknown>>();
+  private tabs = 0;
+  private readonly waiting: Array<() => void> = [];
 
-  constructor(private readonly wake: GeminiWebWake, stateDir: string) {
+  constructor(private readonly wake: GeminiWebWake, private readonly stateDir: string) {
     this.threads = new GeminiChatThreads(join(stateDir, 'gemini-chat-threads.json'));
     this.debugDir = join(stateDir, 'gemini-chat-debug');
   }
@@ -224,41 +244,62 @@ export class GeminiChat {
     const job: Job = {conversationId, result: {state: 'pending'}};
     this.jobs.set(messageId, job);
 
+    const log = startJob({id: messageId, who: 'gemini-web', prompt: input.prompt, chat: thread,
+      boss: input.boss, project: input.project}, jobsDir(this.stateDir));
     return new Promise<GeminiChatAsk>((resolve, reject) => {
-      void this.wake.browser.exclusive(async () => {
-        this.checkPaused();
-        const url = input.chatUrl ? chatUrl(input.chatUrl) : this.threads.get(thread) ?? NEW_CHAT;
-        const reply = await this.onPage(async page => {
-          const continuing = await openChat(page, url);
-          if (continuing) await responses(page).filter({visible: true}).first().waitFor({state: 'visible', timeout: READY_TIMEOUT});
-          if ((await visible(stop(page))).length) throw new ChatPageError('Gemini chat is already generating');
-          const model = await selectModel(page).catch(e => {
-            // onPage captures the ARIA tree before releasing this page.
-            throw new ChatPageError('Gemini model picker: ' + errorText(e), undefined, 'model-picker');
-          });
-          if (input.code?.trim()) await attachCode(page, input.code);
-          const box = await ready(page);
-          if (await taskActive(page)) throw new ChatPageError('Refusing to send inside Gemini Task');
-          const before = (await visible(responses(page))).length;
-          await box.fill(input.prompt);
-          if (await taskActive(page)) throw new ChatPageError('Refusing to send inside Gemini Task');
-          await (await one(page.getByRole('button', {name: labels.send}), 'send button')).click();
-          // Record the actual thread as soon as the send creates a URL, even if generation later fails.
-          // A failed send is never automatically retried.
-          await page.waitForURL(u => {
-            try { chatUrl(u.href); return true; } catch { return false; }
-          }, {timeout: READY_TIMEOUT, waitUntil: 'domcontentloaded'});
-          this.threads.set(thread, chatUrl(page.url()));
-          resolve({conversationId, messageId, model});
-          const answer = await waitAnswer(page, before);
-          return {state: 'answered', reply: answer, model} as const;
-        });
-        job.result = reply;
-      }).catch(e => {
+      const turn = (this.turns.get(thread) ?? Promise.resolve()).then(() => this.inTab(async page => {
+        // Only the typing takes its turn; the answers of several chats come in side by side.
+        const {before, model} = await this.wake.browser.exclusive(() => this.send(page, thread, input));
+        log({chat: this.threads.get(thread) ?? thread, model});
+        resolve({conversationId, messageId, model});
+        const reply = await waitAnswer(page, before, answer => log({answer}));
+        job.result = {state: 'answered', reply, model};
+        log({state: 'answered', answer: reply});
+      })).catch(e => {
         job.result = {state: 'failed', error: errorText(e)};
+        log({state: 'failed', answer: errorText(e)});
         reject(e);
-      }).finally(() => { job.finished = Date.now(); });
+      }).finally(() => {
+        job.finished = Date.now();
+        if (this.turns.get(thread) === turn) this.turns.delete(thread);
+      });
+      this.turns.set(thread, turn);
     });
+  }
+
+  /** Types the prompt into the right chat. A failed send is never repeated. */
+  private async send(page: Page, thread: string, input: GeminiChatInput): Promise<{before: number; model: string}> {
+    this.checkPaused();
+    const url = input.chatUrl ? chatUrl(input.chatUrl) : this.threads.get(thread) ?? NEW_CHAT;
+    const continuing = await openChat(page, url);
+    if (continuing) await responses(page).filter({visible: true}).first().waitFor({state: 'visible', timeout: READY_TIMEOUT});
+    if ((await visible(stop(page))).length) throw new ChatPageError('Gemini chat is already generating');
+    const model = await selectModel(page).catch(e => {
+      throw new ChatPageError('Gemini model picker: ' + errorText(e), undefined, 'model-picker');
+    });
+    if (input.code?.trim()) await attachCode(page, input.code);
+    const box = await ready(page);
+    if (await taskActive(page)) throw new ChatPageError('Refusing to send inside Gemini Task');
+    const before = (await visible(responses(page))).length;
+    await box.fill(input.prompt);
+    if (await taskActive(page)) throw new ChatPageError('Refusing to send inside Gemini Task');
+    await (await one(page.getByRole('button', {name: labels.send}), 'send button')).click();
+    // The send creates the chat's link: keep it even if the answer fails later.
+    await page.waitForURL(u => {
+      try { chatUrl(u.href); return true; } catch { return false; }
+    }, {timeout: READY_TIMEOUT, waitUntil: 'domcontentloaded'});
+    this.threads.set(thread, chatUrl(page.url()));
+    return {before, model};
+  }
+
+  private async inTab(run: (page: Page) => Promise<void>): Promise<void> {
+    if (this.tabs >= MAX_TABS) await new Promise<void>(go => this.waiting.push(go));
+    else this.tabs++;
+    try { await this.onPage(run); }
+    finally {
+      const next = this.waiting.shift();
+      if (next) next(); else this.tabs--;
+    }
   }
 
   poll(ask: Pick<GeminiChatAsk, 'conversationId' | 'messageId'>): GeminiChatPoll {
@@ -305,7 +346,6 @@ export class GeminiChat {
         }
       });
     } catch (e) {
-      // The launcher has released Chrome before the login dialog can open it.
       if (pause) void this.wake.pauseChat(pause).catch(err => console.error('[gemini-chat pause]', err));
       throw e;
     }

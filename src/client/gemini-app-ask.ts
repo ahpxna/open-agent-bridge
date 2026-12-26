@@ -5,14 +5,15 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {companyRuntime} from '../gemini-web/company-roster.js';
 import {resolveTaskFolder, runAppTask} from '../gemini-web/gemini-app-task.js';
-import {markWork} from '../gemini-web/live-work.js';
 import {appDriver, screenLocked, userInGemini} from '../gemini-web/native-app.js';
 import {tryUiLock} from '../gemini-web/ui-lock.js';
+import {jobsDir, startJob} from '../shared/job-log.js';
+import {asker} from './chats.js';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const isDir = (p: string) => { try { return statSync(p).isDirectory(); } catch { return false; } };
 
-export interface AppTaskAsk {folder: string; prompt: string; edit?: boolean; model?: string; timeoutMs?: number;
+export interface AppTaskAsk {folder: string; prompt: string; boss?: string; edit?: boolean; model?: string; timeoutMs?: number;
   /** Gemini opened the chat: it has the task and is working on it. */
   onStarted?: (chat: string) => void}
 
@@ -47,23 +48,28 @@ export async function askGeminiApp(o: AppTaskAsk): Promise<{title: string; model
   const runtime = companyRuntime(), timeoutMs = o.timeoutMs ?? 20 * 60_000, deadline = Date.now() + timeoutMs;
   const driver = appDriver(process.env.OAB_GEMINI_APP_DRIVER ?? join(homedir(), 'AgentBridge/bin/GeminiAppDriver.app'), {noStealFocus: true});
   const releaseTask = await until(() => tryTaskLock(join(runtime, 'gemini-app-task.lock')), deadline, 'Another Gemini app task is still running');
-  let releaseUi: (() => void) | undefined, idle: (() => void) | undefined;
+  let releaseUi: (() => void) | undefined, log: ReturnType<typeof startJob> | undefined;
   try {
     if (await screenLocked()) throw Error('The Mac is locked; the Gemini app cannot be used until it is unlocked');
     await until(async () => !(await userInGemini(() => driver.frontApp())), deadline, 'The user is working in the Gemini app');
     releaseUi = await until(() => tryUiLock(runtime, 'gemini-app-task') ?? undefined, deadline, 'Another bridge automation is using the screen');
-    idle = markWork(runtime, {provider: 'gemini', project: o.folder, title: 'Đang gửi việc vào Gemini app'});
+    log = startJob({id: `gemini-app-${process.pid}-${Date.now()}`, who: 'gemini-app', prompt: o.prompt, ...asker(o.folder)}, jobsDir(runtime));
     const rule = o.edit ? 'You may change files in the connected folder only; do not commit or push.' : 'Read only: do not create, change or delete any file.';
-    return await runAppTask(driver, {
+    const done = await runAppTask(driver, {
       folder: o.folder, home: homedir(), prompt: `${o.prompt.trim()}\n\n${rule}`, model: o.model, timeoutMs,
       onSent: chat => {
         releaseUi?.(); releaseUi = undefined;
-        idle?.();
-        idle = markWork(runtime, {provider: 'gemini', project: o.folder, title: `Gemini app · ${chat}`});
+        log?.({chat});
         o.onStarted?.(chat);
       },
+      onText: answer => log?.({answer}),
     });
-  } finally { idle?.(); releaseUi?.(); releaseTask(); }
+    log({state: 'answered', answer: done.reply, model: done.model, chat: done.title});
+    return done;
+  } catch (e) {
+    log?.({state: 'failed', answer: e instanceof Error ? e.message : String(e)});
+    throw e;
+  } finally { releaseUi?.(); releaseTask(); }
 }
 
 /** Runs the ask in its own process, so the caller returns at once and the answer lands in the TASK. */
@@ -71,7 +77,7 @@ export function startAppTask(o: AppTaskAsk & {task: string; meeting: string}): v
   const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
   const child = spawn(process.execPath, [cli, 'gem-app', '--foreground', '--folder', o.folder, '--task', o.task, '--meeting', o.meeting,
     ...(o.edit ? ['--edit'] : []), ...(o.model ? ['--model', o.model] : []), ...(o.timeoutMs ? ['--wait', String(o.timeoutMs / 60_000)] : []), '-'],
-  {detached: true, stdio: ['pipe', 'ignore', 'ignore']});
+  {detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: {...process.env, ...(o.boss ? {OAB_CALLER: o.boss} : {})}});
   child.stdin!.end(o.prompt);
   child.unref();
 }

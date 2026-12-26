@@ -22,6 +22,8 @@ type TaskOptions = {
   settleMs?: number;
   pollMs?: number;
   onSent?(title: string): void;
+  /** The answer so far. */
+  onText?(answer: string): void;
 };
 
 export class AppTaskError extends Error {
@@ -309,7 +311,9 @@ export async function runAppTask(
         throw new AppTaskError(`Gemini is waiting for your approval in the app (chat "${title}")`, true);
       }
       const running = nodes.some(n => button(n) && n.id === 'stop_button');
-      const reply = !running ? replyText(nodes, from) : '';
+      const shown = replyText(nodes, from);
+      o.onText?.(shown);
+      const reply = !running ? shown : '';
       stable = reply && reply === previous ? stable + 1 : 0;
       previous = reply;
       if (stable >= 1) return { title, model: currentModel(nodes) || wanted, reply };

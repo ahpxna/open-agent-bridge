@@ -1,7 +1,7 @@
-import { mkdirSync, openSync, readSync, readdirSync, readFileSync, rmSync, statSync, closeSync, writeFileSync } from 'node:fs';
+import { openSync, readSync, readdirSync, readFileSync, statSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { jobsDir, readJobs } from '../shared/job-log.js';
 
 export interface LiveWork {
   provider: 'claude' | 'codex' | 'chatgpt' | 'gemini' | 'gemini-chat' | 'antigravity';
@@ -11,7 +11,12 @@ export interface LiveWork {
   title?: string;
   codexHome?: string;
   since?: number;
+  /** An employee's job, and the chat that gave it. */
+  jobId?: string;
+  boss?: string;
 }
+
+const PROVIDER = { chatgpt: 'chatgpt', 'gemini-web': 'gemini-chat', 'gemini-app': 'gemini', antigravity: 'antigravity' } as const;
 
 function aliveDefault(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -170,45 +175,10 @@ export function readLiveWork(o: {
     }
   }
 
-  // The ChatGPT peer acknowledges a job when it takes it and again when it ends; it gives up after 45 minutes.
-  const jobs = database(join(o.runtimeDir, 'registry', 'registry.sqlite'), db => db.prepare(
-    `SELECT conversation_id AS conversation, min(timestamp) AS since FROM channel_acks
-     WHERE timestamp > ? AND json_extract(payload_json, '$.actorId') LIKE 'client-chatgpt-%'
-     GROUP BY message_id HAVING max(json_extract(payload_json, '$.state') IN ('answered', 'failed')) = 0`
-  ).all(now - 45 * 60 * 1000));
-  for (const job of jobs ?? []) {
-    const sessionId = str(job.conversation);
-    if (sessionId) result.push({ provider: 'chatgpt', sessionId, since: num(job.since) });
-  }
-
-  for (const path of files(join(o.runtimeDir, 'live-work'), '.json')) {
-    const data = record(parse(path));
-    const work = record(data?.work);
-    const since = num(work?.since);
-    if (!data || !work || !isAlive(data.pid as number) ||
-        since === undefined || now - since > 6 * 60 * 60 * 1000) {
-      try { rmSync(path, { force: true }); } catch { /* Ignore. */ }
-      continue;
-    }
-    if (['claude', 'codex', 'chatgpt', 'gemini', 'gemini-chat', 'antigravity'].includes(String(work.provider))) {
-      result.push(work as unknown as LiveWork);
-    }
+  for (const job of readJobs(jobsDir(o.runtimeDir))) {
+    if (job.state !== 'working') continue;
+    result.push({ provider: PROVIDER[job.who], jobId: job.id, boss: job.boss, project: job.project, sessionId: job.chat,
+      title: job.prompt.replace(/^\s*(?:@\w+\s+|\[[^\]]*\]\s*)*/, '').split('\n')[0], since: job.startedAt });
   }
   return result;
-}
-
-export function markWork(runtimeDir: string, work: Omit<LiveWork, 'since'>): () => void {
-  const dir = join(runtimeDir, 'live-work');
-  const path = join(dir, `${process.pid}-${randomUUID()}.json`);
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(path, JSON.stringify({
-      pid: process.pid, work: { ...work, since: Date.now() }
-    }), { mode: 0o600, flag: 'wx' });
-    return () => {
-      try { rmSync(path, { force: true }); } catch { /* Ignore. */ }
-    };
-  } catch {
-    return () => {};
-  }
 }

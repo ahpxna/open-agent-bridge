@@ -3,7 +3,8 @@ import {chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSyn
 import {homedir} from 'node:os';
 import {delimiter, dirname, join, resolve} from 'node:path';
 import {FEW_TESTS, NativeWorkflow} from './native-workflow.js';
-import {markWork} from './live-work.js';
+import {jobsDir,startJob} from '../shared/job-log.js';
+import {asker} from '../client/chats.js';
 import {CODEX_MAX_OUTAGE_MS} from './codex-quota.js';
 import {recordEdit} from './edit-ledger.js';
 import {RegistryClient} from '../client/registry-client.js';
@@ -245,14 +246,19 @@ export async function runAgyJob(a:AgyRunArgs,o:AntigravityRunOptions={}):Promise
   const args=['-p',prompt,'--model',a.model,'--output-format','stream-json','--mode',a.mode,...(a.mode==='accept-edits'?['--add-dir',dirname(progressFile)]:[]),
     ...(a.effort?['--effort',a.effort]:[]),...(a.conversation?['--conversation',a.conversation]:[]),...(a.skipPermissions?['--dangerously-skip-permissions']:[]),...(a.timeoutS?['--print-timeout',`${a.timeoutS}s`]:[])];
   const env:Record<string,string>={OAB_AGY_RUN:'1',OAB_AGY_PROGRESS:progressFile,...(contact?{OAB_CLAUDE_CONTACT:contact}:{})};
-  const show=(line:string)=>{
+  const show=(line:string,also:(s:string)=>void)=>{
+    const say=(s:string)=>{out(s);also(s);};
     let e:any;try{e=JSON.parse(line);}catch{return;}const s=e?.step_update;if(!s)return;
-    if(s.step_type==='agent_response'&&typeof s.text_delta==='string')out(s.text_delta);
-    else if(s.step_type==='tool'&&s.state==='ACTIVE'){const p=s.tool_info?.parameters??{};out(`\n· ${s.tool_name}${p.Path?` ${p.Path}`:p.CommandLine?` ${String(p.CommandLine).slice(0,120)}`:''}\n`);}
+    if(s.step_type==='agent_response'&&typeof s.text_delta==='string')say(s.text_delta);
+    else if(s.step_type==='tool'&&s.state==='ACTIVE'){const p=s.tool_info?.parameters??{};say(`\n· ${s.tool_name}${p.Path?` ${p.Path}`:p.CommandLine?` ${String(p.CommandLine).slice(0,120)}`:''}\n`);}
   };
-  const idle=markWork(runtimeDir,{provider:'antigravity',project:cwd,title:`Antigravity · ${a.model}`});
-  const {code,stdout,stderr}=await (o.exec??passThrough(err))(binary,args,cwd,env,show).finally(idle);
-  const trace=parseAgyStream(stdout),ledger=ledgerIdsFor(agyLedgerHome(),trace.conversationId);
+  const log=startJob({id:`antigravity-${process.pid}-${start}`,who:'antigravity',prompt:a.prompt,model:a.model,...asker(cwd)},jobsDir(runtimeDir));
+  let shown='';
+  const {code,stdout,stderr}=await (o.exec??passThrough(err))(binary,args,cwd,env,line=>show(line,s=>log({answer:shown+=s})))
+    .catch(e=>{log({state:'failed'});throw e;});
+  const trace=parseAgyStream(stdout);
+  log({state:code===0?'answered':'failed',answer:trace.response.trim()||shown,chat:trace.conversationId??undefined});
+  const ledger=ledgerIdsFor(agyLedgerHome(),trace.conversationId);
   out(`\n[oab antigravity run] conversation ${trace.conversationId??'?'} · model ${a.model} · status ${trace.status??`exit ${code}`} · tokens ${trace.totalTokens??'?'}${trace.files.length?` · edited ${trace.files.join(', ')}`:''}${ledger.length?` · ledger ${ledger.join(', ')}`:''}${trace.denied.length?` · denied ${trace.denied.join(', ')}`:''}\n`);
   // agy reports SUCCESS even when a blocked tool ended the turn before any answer.
   const empty=code===0&&trace.status==='SUCCESS'&&!trace.response.trim();

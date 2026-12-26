@@ -1,3 +1,4 @@
+import { startJob } from "../shared/job-log.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -176,7 +177,7 @@ export class ChatGPTBridgeService {
   private restarts: number[] = [];
   private rescan = false;
   private pauseKind?: string;
-  private readonly pending = new Map<string, { resolve: (result: WorkerResult) => void; reject: (error: Error) => void }>();
+  private readonly pending = new Map<string, { resolve: (result: WorkerResult) => void; reject: (error: Error) => void; onText?: (text: string) => void }>();
   private readonly active = new Map<string, Promise<void>>();
   private readonly blockedUntil = new Map<string, number>();
   private readonly retryState = new Map<string, { started: number; attempts: number }>();
@@ -242,6 +243,7 @@ export class ChatGPTBridgeService {
               resolveReady();
             } else {
               const p = this.pending.get(value?.id);
+              if (p && typeof value.text === "string") { p.onText?.(value.text); continue; }
               if (!p || typeof value?.result?.ok !== "boolean") throw new Error("Invalid ChatGPT worker response");
               this.pending.delete(value.id);
               p.resolve(value.result as WorkerResult);
@@ -278,14 +280,14 @@ export class ChatGPTBridgeService {
     }, 5_000);
   }
 
-  private workerTurn(request: { messageId: string } & Record<string, unknown>): Promise<WorkerResult> {
+  private workerTurn(request: { messageId: string } & Record<string, unknown>, onText?: (text: string) => void): Promise<WorkerResult> {
     return new Promise((resolveResult, reject) => {
       const input = this.worker?.stdin;
       if (!input?.writable || this.pending.has(request.messageId)) {
         reject(new Error("ChatGPT worker unavailable"));
         return;
       }
-      this.pending.set(request.messageId, { resolve: resolveResult, reject });
+      this.pending.set(request.messageId, { resolve: resolveResult, reject, onText });
       input.write(JSON.stringify(request) + "\n", error => {
         if (error && this.pending.delete(request.messageId)) reject(error);
       });
@@ -423,17 +425,20 @@ export class ChatGPTBridgeService {
   private async handle(m: ChannelMessage): Promise<void> {
     if (this.pauseKind) { await this.failPaused(m, this.pauseKind); return; }
     let result: WorkerResult;
+    const log = startJob({ id: m.messageId, who: "chatgpt", boss: m.fromAgentId.replace(/^cli-gpt-/, ""), chat: m.conversationId, prompt: m.content,
+      ...(typeof m.meta?.project === "string" ? { project: m.meta.project } : {}) });
     try {
       result = await this.workerTurn({
         conversationId: m.conversationId, messageId: m.messageId, sender: m.fromAgentId,
         prompt: m.content, requiredTool: m.meta?.requiredTool ?? null,
         chatUrl: typeof m.meta?.chatUrl === "string" ? m.meta.chatUrl : null,
-      });
+      }, answer => log({ answer }));
     } catch {
       // A crash can occur after dispatch. Worker journal decides recovery next scan.
       this.deferRetry(m.messageId);
       return;
     }
+    log(result.ok ? { state: "answered", answer: result.reply ?? "" } : result.recoverable ? {} : { state: "failed", answer: result.kind ?? "unknown_error" });
     if (!result.ok) {
       if (isChatGPTAuthFailure(result.kind)) {
         if (!this.pauseKind) {

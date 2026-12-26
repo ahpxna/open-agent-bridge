@@ -109,7 +109,7 @@ export function registerCompanyTools(server: McpServer, context: (file: string |
           content: [{type: 'text' as const, text: JSON.stringify({status: res.isError ? 'failed' : 'done', answer: res.text})}],
         };
       }
-      const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(enrichPromptWithAutoTool(prompt)), basename(ctx.project) || 'default');
+      const ids = await askChatGPT(registryUrl, ctx.caller, buildPrompt(enrichPromptWithAutoTool(prompt)), basename(ctx.project) || 'default', undefined, ctx.project);
       const r = await waitChatGPT(registryUrl, ids, 15_000);
       if (r.state === 'answered') return {content: [{type: 'text' as const, text: JSON.stringify({status: 'done', answer: r.reply})}]};
       if (r.state === 'failed') return {isError: true, content: [{type: 'text' as const, text: JSON.stringify({status: 'failed', error: r.error})}]};

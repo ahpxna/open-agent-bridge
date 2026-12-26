@@ -144,7 +144,7 @@ export function gptResult(r: ChatGPTPoll, ids: Pick<ChatGPTAsk, 'conversationId'
 }
 async function chatgptCall(input: CallInput, context: CallContext): Promise<CallResult> {
   const file = input.task ? callMeeting(input, context) : undefined;
-  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(input.prompt)), input.thread ?? (basename(context.project) || 'default'), input.chatUrl);
+  const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(input.prompt)), input.thread ?? (basename(context.project) || 'default'), input.chatUrl, context.project);
   if (file) {
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
     const child = spawn(process.execPath, [cli, 'gpt', '--wait-id', ids.conversationId + ':' + ids.messageId,
@@ -171,6 +171,8 @@ async function geminiChatCall(input: CallInput, context: CallContext): Promise<C
     thread: input.thread ?? (basename(context.project) || 'default'),
     chatUrl: input.chatUrl,
     code: input.code,
+    boss: context.caller,
+    project: context.project,
   }, context.runtime);
   if (file) {
     const cli = fileURLToPath(new URL('../cli/index.js', import.meta.url));
@@ -190,7 +192,7 @@ function geminiAppCall(input: CallInput, context: CallContext): CallResult {
   if (!input.task) throw Error('gemini-app needs a task id (the answer is logged there); without a TASK run: oab gem-app --folder <repo> "<prompt>"');
   const file = callMeeting(input, context);
   const folder = appTaskFolder({folder: input.folder, meeting: file, cwd: context.project, prompt: input.prompt});
-  startAppTask({folder, prompt: input.prompt, task: input.task, meeting: file, edit: input.edit});
+  startAppTask({boss: context.caller, folder, prompt: input.prompt, task: input.task, meeting: file, edit: input.edit});
   return {text: `started in the Gemini app on ${folder}; the answer will be logged to TASK ${input.task} and wake its chair`};
 }
 function geminiQuotaOut(runtime?: string): boolean {
@@ -280,7 +282,7 @@ export async function dispatchBatchCall(
     const target = (item.to ?? 'chatgpt').trim() || 'chatgpt';
     try {
       if (target === 'chatgpt' || target === 'gpt' || target === 'staff') {
-        const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl);
+        const ids = await askChatGPT(context.registryUrl, context.caller, buildPrompt(enrichPromptWithAutoTool(item.prompt)), item.thread, item.chatUrl, context.project);
         tracked.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId});
         dispatched.push({thread: item.thread, conversationId: ids.conversationId, messageId: ids.messageId,
           text: meetingFile ? `queued -> ${ids.conversationId} (AUTO-WAKE ARMED: bridge will wake the TASK's chair when done; do NOT ask user to message back)` : `queued -> ${ids.conversationId}:${ids.messageId}`});
