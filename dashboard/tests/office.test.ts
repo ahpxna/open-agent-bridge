@@ -20,7 +20,7 @@ describe("office floor", () => {
     const all = officeRoster(agents, "", false, "", []);
     expect(all.sessions).toHaveLength(3);
     expect(all.representatives).toEqual([second, desktop]);
-    expect(officeRoster(agents, "", false, first.id, []).representatives).toEqual([first, desktop]);
+    expect(officeRoster(agents, "", false, first.id, []).representatives).toEqual([first, second, desktop]);
     expect(officeRoster(agents, "b", true, "", []).sessions).toEqual([second]);
     expect(officeRoster(agents, "", true, old.id, []).representatives).toContain(old);
   });

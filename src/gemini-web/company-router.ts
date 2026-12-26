@@ -387,6 +387,17 @@ export class CompanyRouter {
     return state;
   }
 
+  clearChair(project: string): CompanyState {
+    if (!project.trim() || project === 'all') throw Error('Expected a project path');
+    const state = this.readState();
+    if (Object.prototype.hasOwnProperty.call(state.projectChairs, project)) {
+      delete state.projectChairs[project];
+      this.writeState(state);
+      this.logDebug('chair_set', 'chair → default', project);
+    }
+    return state;
+  }
+
   setResting(rawRole: BossRoleAlias, resting: boolean): CompanyState {
     const role = requireBossRole(rawRole);
     const state = this.readState();
@@ -424,7 +435,7 @@ export class CompanyRouter {
     const newChair: ChairAssignment = {role, id};
     requireChairTarget(newChair, scope);
     const nextState = this.setChair(role, id, opts.project);
-    if (opts.restPrevious !== false && previousChair.role !== role) {
+    if ((scope ? opts.restPrevious === true : opts.restPrevious !== false) && previousChair.role !== role) {
       const rested = this.setResting(previousChair.role, true);
       this.logDebug('chair_claim', `${previousChair.role} (${previousChair.id}) → ${role} (${id}); old chair rested`, opts.project ?? 'all');
       return {state: rested, previousChair, newChair};

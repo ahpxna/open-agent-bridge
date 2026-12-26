@@ -400,8 +400,8 @@ function zoneAt(p: TilePt): OfficeZone {
   return p.r <= 20 ? "office" : p.c <= 21 ? "canteen" : "nap";
 }
 function homeState(a: LiveOfficeAgent, zone: OfficeZone): CharState {
-  if (a.resting || (!a.online && !a.busy && !a.assigned)) return zone === "nap" ? "nap" : "rest";
   if (a.busy) return "type";
+  if (a.resting || (!a.online && !a.assigned)) return zone === "nap" ? "nap" : "rest";
   return zone === "canteen" ? "canteen" : "idle";
 }
 
@@ -413,8 +413,10 @@ function syncRealAgents() {
   const reps = roster.value.representatives;
   const people = [
     ...reps.filter(a => a.kind === "owner"),
-    ...reps.filter(a => a.kind === "boss"),
-    ...reps.filter(a => a.kind === "staff").slice(0, STAFF_SLOTS.length),
+    ...reps.filter(a => a.kind === "boss" && a.busy),
+    ...reps.filter(a => a.kind === "boss" && !a.busy),
+    ...[...reps.filter(a => a.kind === "staff" && a.busy), ...reps.filter(a => a.kind === "staff" && !a.busy)]
+      .slice(0, STAFF_SLOTS.length),
   ];
   const taken: TilePt[] = [];
   const reserved = new Map<string, TilePt>();
@@ -426,8 +428,8 @@ function syncRealAgents() {
       taken.push(fixed);
     }
   }
-  const priority = (a: LiveOfficeAgent) => (reserved.has(a.id) ? 0 : previous.has(a.id) ? 1 : 2);
-  const resting = (a: LiveOfficeAgent) => a.resting || (!a.online && !a.busy && !a.assigned);
+  const priority = (a: LiveOfficeAgent) => (reserved.has(a.id) ? 0 : a.busy ? 1 : previous.has(a.id) ? 2 : 3);
+  const resting = (a: LiveOfficeAgent) => !a.busy && (a.resting || (!a.online && !a.assigned));
   for (const a of [...people].sort((a, b) => priority(a) - priority(b))) {
     const old = previous.get(a.id);
     const prev = old && sameBinding(old, a) ? old : undefined;
@@ -435,7 +437,10 @@ function syncRealAgents() {
       : a.kind === "boss" ? BOSS_SLOTS : STAFF_SLOTS;
     let home = reserved.get(a.id);
     if (!home) {
-      const options = [
+      const options = a.busy ? [
+        ...(prev && prev.busy && !prev.fixed && zoneAt(prev.home) === "office" ? [prev.home] : []),
+        ...seats, ...STAFF_SLOTS, ...BOSS_SLOTS, ...CANTEEN_SLOTS,
+      ] : [
         ...(prev && resting(prev) === resting(a) && !prev.fixed ? [prev.home] : []),
         ...(resting(a) ? NAP_BEDS : []), ...seats, ...CANTEEN_SLOTS, ...STAFF_SLOTS,
       ];
@@ -1010,6 +1015,10 @@ function draw3DCharacter(ctx: CanvasRenderingContext2D, c: OfficeChar, overrideS
 
 function compactTagText(c: OfficeChar): string {
   if (c.kind === "owner") return c.name;
+  if (c.kind === "boss" && c.busy) {
+    const tag = agentName(c) + " · " + c.projectName.replace(/^\//, "");
+    return (c.fixed ? "• " : "") + tag.slice(0, 30);
+  }
   return (c.fixed ? "• " : "") + agentName(c).slice(0, 19);
 }
 
@@ -1297,7 +1306,8 @@ function frame(time: number) {
   rafId = requestAnimationFrame(frame);
   if (!onScreen || document.hidden || time - lastDraw < 30) return;
   lastDraw = time;
-  if (time - previousTime > 150) previousTime = time - 50;
+  // A throttled window draws rarely; catch up so people still move in real time.
+  if (time - previousTime > 2000) previousTime = time - 2000;
   while (time - previousTime >= 50) {
     stepAnimation();
     previousTime += 50;

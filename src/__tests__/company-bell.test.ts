@@ -12,8 +12,8 @@ afterEach(() => { vi.unstubAllEnvs(); });
 
 const claude = '11111111-1111-4111-8111-111111111111';
 const codex = '22222222-2222-4222-8222-222222222222';
-it('both MCP surfaces share the nine targets and the GPT alias', () => {
-  expect(callTargetNames).toEqual(['claude', 'codex', 'codex-desktop', 'codex-cli', 'gemini', 'chatgpt', 'gemini-chat', 'staff', 'tracker', 'gpt']);
+it('both MCP surfaces share the ten targets and the GPT alias', () => {
+  expect(callTargetNames).toEqual(['claude', 'codex', 'codex-desktop', 'codex-cli', 'gemini', 'chatgpt', 'gemini-chat', 'gemini-app', 'staff', 'tracker', 'gpt']);
 });
 it('creates one standing desk, queues exact roster targets and never archives the desk', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'company-bell-')), runtime = join(dir, 'runtime'), file = join(dir, 'gemini.md');

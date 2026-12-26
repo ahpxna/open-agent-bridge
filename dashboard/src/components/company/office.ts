@@ -65,7 +65,7 @@ export const PLANTS: TilePt[] = [
 ];
 
 // Each avatar represents one exact session. Switching projects or selecting a
-// session changes the representative, never its chat endpoint.
+// session changes the representatives, never their chat endpoints.
 export function officeRoster(agents: LiveOfficeAgent[], project: string, includeOffline: boolean,
                              selectedId: string, recent: string[]) {
   const counts = new Map<string, number>();
@@ -79,13 +79,17 @@ export function officeRoster(agents: LiveOfficeAgent[], project: string, include
       + (index >= 0 ? 200 - index : 0);
   };
   sessions.sort((a, b) => score(b) - score(a) || a.id.localeCompare(b.id));
-  const groups = new Map<string, LiveOfficeAgent>();
+  // Every working chat stands on its own; idle chats share one avatar per role.
+  const representatives: LiveOfficeAgent[] = [];
+  const shown = new Set<string>();
   for (const a of sessions) {
     const role = a.provider === "codex" ? "codex-" + (a.codexTwin ?? "unknown") : a.provider;
-    const key = a.kind === "staff" ? a.id : role;
-    if (!groups.has(key)) groups.set(key, a);
+    const individual = a.kind === "staff" || a.busy || a.id === selectedId;
+    if (!individual && shown.has(role)) continue;
+    if (a.kind !== "staff") shown.add(role);
+    representatives.push(a);
   }
-  return { sessions, representatives: [...groups.values()] };
+  return { sessions, representatives };
 }
 
 // Mark actual furniture and walls once. Paths use four neighbours so walkers

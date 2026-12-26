@@ -33,10 +33,11 @@ export function registerCompanyCommand(program: Command): void {
       }
     });
   company.command('claim-chair <role> <id>')
-    .description('Claim Chair authority using the owner secret code (default 0112) and rest the previous Chair role')
+    .description('Claim Chair authority using the owner secret code (default 0112); rest the previous role only for a company-wide claim by default')
     .requiredOption('--secret <code>', 'Owner secret code (e.g. 0112)')
     .option('--project <path>', 'Project path or "all"', 'all')
-    .option('--no-rest-previous', 'Keep previous Chair role active instead of resting it')
+    .option('--rest-previous', 'Also rest the previous Chair role in the whole company (default only for --project all)')
+    .option('--no-rest-previous', 'Keep the previous Chair role active')
     .action((role: string, id: string, options: {secret: string; project?: string; restPrevious?: boolean}) => {
       try {
         const canonical = normalizeBossRole(role);

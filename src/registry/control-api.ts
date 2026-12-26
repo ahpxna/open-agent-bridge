@@ -14,6 +14,7 @@ import {bossRoleToCodexTwin, normalizeBossRole} from '../gemini-web/boss-roles.j
 import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../gemini-web/codex-twins.js';
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
+import {readLiveWork} from '../gemini-web/live-work.js';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
@@ -474,6 +475,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       state,
       clients: allClients,
       debugEvents: debug,
+      work: readLiveWork({home, runtimeDir: runtime}),
       identity: 'global',
     });
     return {
@@ -503,7 +505,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   });
   write('/company/chair', req => {
     const input = z.object({
-      action: z.enum(['set', 'rest', 'unrest']),
+      action: z.enum(['set', 'clear', 'rest', 'unrest']),
       role: bossRoleSchema,
       bossRole: bossRoleSchema.optional(),
       codexTwin: codexTwinSchema.optional(),
@@ -532,6 +534,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       const targetProject = (input.project ?? input.projectPath)?.trim();
       return {ok: true, state: company.setChair(role, targetId, targetProject)};
     }
+    if (input.action === 'clear') return {ok: true, state: company.clearChair(input.project ?? '')};
     return {ok: true, state: company.setResting(role, input.action === 'rest')};
   });
   write('/company/claim-chair', async req => {

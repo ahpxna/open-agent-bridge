@@ -55,13 +55,56 @@
       />
     </section>
 
+    <section class="section chair-section">
+      <div class="section-head">
+        <h2>Chair theo dự án</h2>
+        <span class="form-hint">Mỗi dự án có chair riêng. Dự án chưa chọn sẽ dùng chair mặc định.</span>
+      </div>
+      <div class="chair-table-wrap" style="overflow-x:auto">
+        <table class="chair-table">
+          <thead>
+            <tr><th>Dự án</th><th>Chair hiện tại</th><th>Đổi sang</th><th>Thao tác</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in chairRows" :key="row.project">
+              <td :title="row.project === 'all' ? 'Dự án chưa có chair riêng' : shortPath(row.project)"><strong>{{ row.label }}</strong></td>
+              <td>
+                <template v-if="row.chair">
+                  <span>{{ roleName(row.chair.role) }} · {{ row.chair.id.slice(-8) }}</span>
+                  <span v-if="chatName(chairAgent(row.chair.id))" class="chair-chat-title"> · {{ chatName(chairAgent(row.chair.id)) }}</span>
+                  <span v-if="chairAgent(row.chair.id)?.busy" class="badge badge--ok">Đang làm</span>
+                  <span v-if="data?.state.resting.includes(row.chair.role)" class="badge badge--rest">Đang nghỉ</span>
+                </template>
+                <span v-else class="muted">Theo mặc định ({{ roleName(data?.state.defaultChair.role ?? '') }})</span>
+              </td>
+              <td>
+                <select v-if="row.candidates.length" :value="chairPick[row.project] ?? ''" @change="chairPick[row.project] = ($event.target as HTMLSelectElement).value" class="input input--sm" :disabled="formBusy">
+                  <option value="" disabled>Chọn chat…</option>
+                  <option v-for="a in row.candidates" :key="a.sessionId" :value="a.sessionId">
+                    {{ roleName(a.bossRole ?? '') }} · {{ chairTitle(a) }}{{ a.busy ? ' (đang làm)' : a.online ? ' (online)' : '' }}
+                  </option>
+                </select>
+                <span v-else class="form-hint">Chưa có chat nào của dự án này</span>
+              </td>
+              <td>
+                <div class="chair-actions">
+                  <button class="btn btn--primary btn--sm" :disabled="formBusy || !chairPick[row.project] || chairPick[row.project] === row.chair?.id" @click="applyChair(row.project)">Đặt làm chair</button>
+                  <button v-if="row.project !== 'all' && row.chair" class="btn btn--sm" :disabled="formBusy" @click="clearProjectChair(row.project)">Về mặc định</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- TIER 1 (TOP): 4 BOSSES (BAN GIÁM ĐỐC) -->
     <section class="section boss-section" ref="controls">
       <div class="section-head">
         <div class="top-head-left">
           <h2>Điều hành</h2>
           <div class="owner-stats">
-            <span class="pill pill--gold">Chair: <strong>{{ data?.state.defaultChair.role?.toUpperCase() || "—" }}</strong></span>
+            <span class="pill pill--gold">Chair riêng: <strong>{{ Object.keys(data?.state.projectChairs ?? {}).length }} dự án</strong></span>
             <span class="pill" :class="data?.chatgptOnline ? 'pill--ok' : 'pill--warn'">
               ChatGPT: <strong>{{ data?.chatgptOnline ? "Online" : "Offline" }}</strong>
             </span>
@@ -81,7 +124,7 @@
           v-for="boss in data?.bosses ?? []"
           :key="boss.role"
           class="boss-card"
-          :class="{ 'boss-card--chair': boss.isDefaultChair, 'boss-card--resting': boss.resting }"
+          :class="{ 'boss-card--resting': boss.resting }"
         >
           <div class="boss-top">
             <div>
@@ -89,7 +132,7 @@
               <span class="boss-title">{{ boss.title }}</span>
             </div>
             <div class="boss-badges">
-              <span v-if="boss.isDefaultChair" class="badge badge--chair">CHAIR</span>
+              <span v-if="chairProjects(boss.role).length" class="badge badge--chair" :title="chairProjects(boss.role).map(projectLabel).join(', ')">CHAIR × {{ chairProjects(boss.role).length }}</span>
               <span v-if="boss.resting" class="badge badge--rest">ĐANG NGHỈ</span>
               <span v-else class="badge" :class="boss.online ? 'badge--ok' : 'badge--muted'">
                 {{ boss.online ? "Online" : "Chờ lệnh" }}
@@ -118,14 +161,6 @@
             </div>
           </div>
           <div class="boss-controls" :aria-busy="busy">
-            <button
-              class="btn btn--primary"
-              :disabled="formBusy || boss.isDefaultChair"
-              :title="`Đặt ${boss.name} làm Chair`"
-              @click="setChair(boss.role)"
-            >
-              {{ boss.isDefaultChair ? "Đang làm Chair" : "Đặt làm Chair" }}
-            </button>
             <button
               class="btn"
               :disabled="formBusy"
@@ -365,6 +400,79 @@ const form = reactive({
   newChat: false,
 });
 
+type Chair = { role: string; id: string };
+type ChairAgent = {
+  kind: string;
+  provider: string;
+  bossRole?: string;
+  sessionId?: string;
+  projectPath?: string;
+  projectName?: string;
+  online: boolean;
+  busy: boolean;
+  currentTask?: string;
+  codexTwin?: string;
+  codexHome?: string;
+};
+type ChairRow = { project: string; label: string; chair?: Chair; candidates: ChairAgent[] };
+
+const chairPick = reactive<Record<string, string>>({});
+const roleNames: Record<string, string> = {
+  claude: 'Claude',
+  codex: 'Codex Desktop',
+  'codex-cli': 'Codex CLI',
+  gemini: 'Gemini',
+};
+function roleName(role: string): string {
+  return roleNames[role] ?? role;
+}
+function projectLabel(path: string): string {
+  return path === 'all' ? 'Mặc định' : path.split('/').filter(Boolean).pop() ?? path;
+}
+const chairAgents = computed<ChairAgent[]>(() => (data.value?.liveAgents ?? []) as ChairAgent[]);
+function chairAgent(id: string): ChairAgent | undefined {
+  return chairAgents.value.find(a => a.sessionId === id);
+}
+function chatName(a?: ChairAgent): string {
+  const title = a?.currentTask?.trim() ?? '';
+  return title.startsWith('Đang chờ lệnh') || title.startsWith('Gemini Task') ? '' : title.slice(0, 48);
+}
+function chairTitle(a: ChairAgent): string {
+  return chatName(a) || (a.sessionId ?? '').slice(-8);
+}
+function chairCandidates(project: string): ChairAgent[] {
+  const seen = new Set<string>();
+  return chairAgents.value.filter(a => {
+    if (a.kind !== 'boss' || !a.bossRole || !a.sessionId) return false;
+    if (a.provider === 'gemini' && !/^c_[0-9a-f]{16}$/.test(a.sessionId)) return false;
+    if (project === 'all' ? !a.online : a.projectPath !== project) return false;
+    if (seen.has(a.sessionId)) return false;
+    seen.add(a.sessionId);
+    return true;
+  }).sort((a, b) => Number(b.busy) - Number(a.busy) || Number(b.online) - Number(a.online) ||
+    roleName(a.bossRole ?? '').localeCompare(roleName(b.bossRole ?? '')) ||
+    (a.sessionId ?? '').localeCompare(b.sessionId ?? '')).slice(0, 25);
+}
+const chairRows = computed<ChairRow[]>(() => {
+  const chairs = (data.value?.state.projectChairs ?? {}) as Record<string, Chair>;
+  const paths = new Set<string>([...projectOptions.value, ...Object.keys(chairs)]);
+  for (const a of chairAgents.value) {
+    if (a.kind === 'boss' && a.projectPath && (a.online || a.busy)) paths.add(a.projectPath);
+  }
+  paths.delete('all');
+  const projects = [...paths].sort((a, b) =>
+    Number(Boolean(chairs[b])) - Number(Boolean(chairs[a])) ||
+    projectLabel(a).localeCompare(projectLabel(b), 'vi') || a.localeCompare(b));
+  return [
+    { project: 'all', label: 'Mặc định', chair: data.value?.state.defaultChair as Chair | undefined, candidates: chairCandidates('all') },
+    ...projects.map(project => ({ project, label: projectLabel(project), chair: chairs[project], candidates: chairCandidates(project) })),
+  ];
+});
+function chairProjects(role: string): string[] {
+  return Object.entries((data.value?.state.projectChairs ?? {}) as Record<string, Chair>)
+    .filter(([, chair]) => chair.role === role).map(([project]) => project);
+}
+
 const projectOptions = computed(() => {
   const list = data.value?.projects ?? [];
   return list as string[];
@@ -445,28 +553,6 @@ async function refreshQuotaNow() {
   }
 }
 
-function bestBossTarget(role: string): { id: string; codexTwin?: string; codexHome?: string; projectPath?: string } {
-  const agents = (data.value?.liveAgents ?? []) as Array<any>;
-  const onlineExact = agents.filter(a => a.kind === "boss" && a.bossRole === role && a.sessionId && a.online);
-  const onlineProj = onlineExact.filter(a => a.projectPath === form.project);
-  if (onlineProj.length >= 1) return { id: onlineProj[0].sessionId, codexTwin: onlineProj[0].codexTwin, codexHome: onlineProj[0].codexHome, projectPath: onlineProj[0].projectPath };
-  if (onlineExact.length >= 1) return { id: onlineExact[0].sessionId, codexTwin: onlineExact[0].codexTwin, codexHome: onlineExact[0].codexHome, projectPath: onlineExact[0].projectPath };
-  const rosterProj = data.value?.roster?.projects?.[form.project]?.[role];
-  if (rosterProj) return { id: rosterProj, projectPath: form.project };
-  const rosterDefault = data.value?.roster?.default?.[role];
-  if (rosterDefault) return { id: rosterDefault };
-  const offlineExact = agents.filter(a => a.kind === "boss" && a.bossRole === role && a.sessionId);
-  const offlineProj = offlineExact.filter(a => a.projectPath === form.project);
-  if (offlineProj.length >= 1) return { id: offlineProj[0].sessionId, codexTwin: offlineProj[0].codexTwin, codexHome: offlineProj[0].codexHome, projectPath: offlineProj[0].projectPath };
-  if (offlineExact.length >= 1) return { id: offlineExact[0].sessionId, codexTwin: offlineExact[0].codexTwin, codexHome: offlineExact[0].codexHome, projectPath: offlineExact[0].projectPath };
-  const chair = data.value?.state?.projectChairs?.[form.project];
-  if (chair && chair.role === role && chair.id) return { id: chair.id, projectPath: form.project };
-  if (data.value?.state?.defaultChair?.role === role && data.value?.state?.defaultChair?.id) {
-    return { id: data.value.state.defaultChair.id };
-  }
-  return { id: "", ...(role === "codex-cli" ? { codexTwin: "cli" } : role === "codex" ? { codexTwin: "desktop" } : {}) };
-}
-
 async function sendDirectChat() {
   if (!canSendDirectChat.value) return;
   const a = selectedDirectAgent.value;
@@ -502,25 +588,43 @@ watch(projectOptions, projects => {
   if (!projects.includes(form.project)) form.project = projects[0] ?? "";
 });
 
-async function setChair(role: string) {
+async function applyChair(project: string) {
   if (formBusy.value) return;
-  const target = bestBossTarget(role);
+  const row = chairRows.value.find(r => r.project === project);
+  const id = chairPick[project];
+  const agent = row?.candidates.find(a => a.sessionId === id);
+  if (!agent || !agent.bossRole || !id || row?.chair?.id === id) return;
   busy.value = true;
-  error.value = "";
-  notice.value = "";
-  chairFeedback.value = "";
+  error.value = '';
+  notice.value = '';
   try {
-    await control.request("/company/chair", {
-      action: "set",
-      role,
-      bossRole: role,
-      ...(target.id ? { id: target.id, sessionId: target.id } : {}),
-      ...(target.codexTwin ? { codexTwin: target.codexTwin } : {}),
-      ...(target.codexHome ? { codexHome: target.codexHome } : {}),
-      project: "all",
+    await control.request('/company/chair', {
+      action: 'set', role: agent.bossRole, bossRole: agent.bossRole,
+      id, sessionId: id, project,
+      ...(agent.codexTwin ? { codexTwin: agent.codexTwin } : {}),
+      ...(agent.codexHome ? { codexHome: agent.codexHome } : {}),
     });
-    notice.value = `Đã đổi Chair sang ${role.toUpperCase()}${target.id ? ` (${target.id})` : ""} cho toàn công ty.`;
     await load();
+    notice.value = `Chair của ${projectLabel(project)}: ${roleName(agent.bossRole)} (…${id.slice(-8)}).`;
+    chairPick[project] = '';
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function clearProjectChair(project: string) {
+  if (formBusy.value || project === 'all' || !data.value?.state.projectChairs?.[project]) return;
+  const chair = data.value.state.projectChairs[project];
+  busy.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    await control.request('/company/chair', { action: 'clear', role: chair.role, project });
+    await load();
+    notice.value = `Chair của ${projectLabel(project)} đã trở về mặc định.`;
+    chairPick[project] = '';
   } catch (e: any) {
     error.value = e?.message ?? String(e);
   } finally {
@@ -718,8 +822,7 @@ async function copyGuide() {
 @container boss-board (min-width: 520px) { .boss-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container boss-board (min-width: 1000px) { .boss-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .boss-card { min-width: 0; box-sizing: border-box; padding: 13px; border-radius: 11px; background: #141417; border: 1px solid #303038; display: flex; flex-direction: column; gap: 9px; }
-.boss-card--chair { border-color: rgba(245, 158, 11, 0.8); box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.28); }
-.boss-card--resting:not(.boss-card--chair) { border-color: #52525b; }
+.boss-card--resting { border-color: #52525b; }
 .boss-card > * { min-width: 0; }
 .boss-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; align-items: flex-start; min-width: 0; }
 .boss-top > div:first-child { min-width: 0; max-width: 100%; overflow-wrap: anywhere; flex: 1 1 110px; }
@@ -728,6 +831,19 @@ async function copyGuide() {
 .boss-badges { display: flex; gap: 4px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .badge { padding: 2px 7px; border-radius: 999px; font-size: 0.66rem; font-weight: 700; }
 .badge--chair { background: #f59e0b; color: #111827; }
+.chair-section { padding: 16px; border-radius: 12px; background: #121b2a; border: 1px solid #293446; }
+.chair-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; }
+.chair-table { width: 100%; min-width: 720px; border-collapse: collapse; font-size: 0.82rem; }
+.chair-table th, .chair-table td { padding: 9px 10px; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.16); vertical-align: middle; }
+.chair-table th { color: #a2b2c9; font-weight: 700; white-space: nowrap; }
+.chair-table td:first-child { max-width: 220px; overflow-wrap: anywhere; }
+.chair-table td:nth-child(2) { min-width: 180px; max-width: 340px; overflow-wrap: anywhere; }
+.chair-table td:nth-child(3) { min-width: 200px; }
+.chair-table .input { min-width: 180px; }
+.chair-table .badge { display: inline-block; margin-left: 5px; white-space: nowrap; }
+.chair-chat-title { color: #a1a1aa; font-size: 0.76rem; }
+.chair-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chair-actions .btn { white-space: nowrap; }
 .badge--rest { background: #475569; color: #fff; }
 .badge--ok { background: rgba(74, 222, 128, 0.2); color: #86efac; }
 .badge--muted { background: rgba(161, 161, 170, 0.2); color: #d4d4d8; }
@@ -810,7 +926,6 @@ select.input option { background: var(--company-input-bg); color: var(--company-
 .section-head { align-items: center; }
 .boss-section { scroll-margin-top: 14px; }
 .company-page .panel, .boss-card { background: #121b2a; border-color: var(--line); box-shadow: none; }
-.boss-card--chair { border-color: #ac823e; }
 .quota-box, .guide-box, .company-page .input { background: #0c1421; border-color: #344358; }
 .company-page .btn:not(.btn--primary,.btn--warn) { background: #172233; border-color: #35445a; }
 .company-page .btn:not(:disabled):hover { border-color: #85b8ec; }

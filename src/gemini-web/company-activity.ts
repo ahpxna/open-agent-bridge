@@ -10,6 +10,7 @@ import {NativeWorkflow} from './native-workflow.js';
 import {classifyRegistrationBossRole} from './session-router.js';
 import {readWorkerLanes} from './worker-status.js';
 import {discoverMeetingFiles} from './meeting-watch.js';
+import type {LiveWork} from './live-work.js';
 
 export interface LiveOfficeAgent {
   id: string;
@@ -96,6 +97,8 @@ export function collectLiveOfficeState(opts: {
   clients: AgentRegistration[];
   debugEvents: CompanyDebugEvent[];
   limit?: number;
+  /** Chats that are working right now, from readLiveWork. */
+  work?: LiveWork[];
   /** Explicit scope for otherwise unscoped meeting/config records, if known by caller. */
   identity?: string;
 }): {liveAgents: LiveOfficeAgent[]; liveActivity: LiveOfficeEvent[]; activeProjects: string[]} {
@@ -492,6 +495,101 @@ export function collectLiveOfficeState(opts: {
     addEvent(project, {ts: new Date(d.ts).toTimeString().slice(0, 5), at: Date.parse(d.ts) || 0, from: UNKNOWN,
       to: staffMatch ? exact(staffMatch[1]!, project, explicitIdentity) : UNKNOWN,
       kind: 'handoff', text: shortText(d.detail), source: 'router'});
+  }
+
+  // 7. Live work is authoritative liveness evidence, not a configuration hint.
+  const working = (agent: LiveOfficeAgent, task: string): void => {
+    agent.online = true;
+    agent.busy = true;
+    agent.resting = false;
+    if (agent.roleLabel === 'Nghỉ') agent.roleLabel = 'Boss';
+    agent.currentTask = task;
+  };
+  const chatgptWork = (opts.work ?? []).filter(w => w.provider === 'chatgpt');
+  for (const w of opts.work ?? []) {
+    if (w.provider === 'chatgpt') continue;
+    const project = canonicalProject(w.project);
+    const task = shortText(w.title || 'Đang xử lý');
+
+    if (w.provider === 'claude' || w.provider === 'codex') {
+      if (!nonempty(w.sessionId)) continue;
+      const matches = [...agents.values()].filter(a =>
+        a.provider === w.provider && a.sessionId === w.sessionId &&
+        a.roleLabel !== 'Unresolved');
+      const match = matches.find(a => a.projectPath === project) ?? matches[0];
+      if (match) { working(match, task); continue; }
+      if (!project) continue;
+      const result = w.provider === 'codex' ? classifyRegistrationBossRole({
+        sessionContext: {provider: 'codex', sessionId: w.sessionId,
+          codexHome: w.codexHome,
+          codexTwin: w.codexHome?.endsWith('.codex-cli') ? 'cli' : 'desktop'},
+      }) : undefined;
+      if (w.provider === 'codex' && !result?.ok) continue;
+      const role = result?.ok ? result.role : 'claude';
+      const home = result?.ok ? result.home : undefined;
+      const id = officeId('verified', explicitIdentity ?? 'global',
+        project, role, home, w.sessionId);
+      track({
+        id, name: bossDisplayName(role), kind: 'boss', provider: w.provider,
+        bossRole: role, codexTwin: result?.ok ? result.twin : undefined,
+        codexHome: home, identity: explicitIdentity ?? 'global',
+        sessionId: w.sessionId, roleLabel: 'Boss',
+        projectName: projectTag(project), projectPath: project,
+        chatId: w.sessionId, online: true, resting: false, busy: true,
+        currentTask: task,
+      }, [w.sessionId]);
+      working(agents.get(id)!, task);
+      continue;
+    }
+
+    if (!project) continue;
+    if (w.provider === 'gemini') {
+      const match = [...agents.values()].find(a =>
+        a.kind === 'boss' && a.provider === 'gemini' && a.projectPath === project);
+      if (match) { working(match, task); continue; }
+    }
+    const role = w.provider === 'gemini' ? 'gemini' : undefined;
+    const exactId = w.provider === 'gemini' ? 'gemini-app'
+      : w.provider === 'antigravity' ? 'antigravity' : 'gemini-web';
+    const provider = w.provider === 'antigravity' ? 'gemini' : w.provider;
+    const id = officeId('verified', explicitIdentity ?? 'global',
+      project, provider, undefined, exactId);
+    track({
+      id, name: role ? bossDisplayName(role)
+        : w.provider === 'antigravity' ? 'Antigravity' : 'Gemini Web',
+      kind: role ? 'boss' : 'staff', provider, bossRole: role,
+      identity: explicitIdentity ?? 'global', sessionId: exactId,
+      roleLabel: role ? 'Boss' : 'Gemini Staff',
+      projectName: projectTag(project), projectPath: project,
+      chatId: exactId, online: true, resting: false, busy: true,
+      currentTask: task,
+    }, [exactId]);
+    working(agents.get(id)!, task);
+  }
+
+  for (const w of chatgptWork) {
+    if (!nonempty(w.sessionId)) continue;
+    for (const a of agents.values()) {
+      if (a.provider !== 'chatgpt' || a.kind !== 'staff' ||
+        a.agentId !== undefined || !a.id.startsWith('office:')) continue;
+      const slot = opts.state.staff.find(s => s.provider === 'chatgpt' &&
+        a.name === s.staffId && a.projectPath === canonicalProject(s.project));
+      if (slot && (w.sessionId === a.sessionId ||
+        (nonempty(a.sessionId) && w.sessionId.includes(a.sessionId)))) {
+        working(a, shortText(w.title || 'Đang xử lý'));
+      }
+    }
+  }
+  if (chatgptWork.length) {
+    const peer = [...agents.values()].filter(a =>
+      a.provider === 'chatgpt' && a.agentId?.startsWith('client-chatgpt-'))
+      .sort((a, b) => Number(b.online) - Number(a.online))[0];
+    if (peer) {
+      const count = chatgptWork.length;
+      working(peer, count === 1 ? 'Đang xử lý 1 việc'
+        : `Đang xử lý ${count} việc song song`);
+      if (count > 1) peer.name = `ChatGPT ×${count}`;
+    }
   }
 
   // Preserve short display names for unique basenames; collisions must remain
