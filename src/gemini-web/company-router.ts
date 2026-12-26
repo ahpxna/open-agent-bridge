@@ -279,7 +279,7 @@ const DEFAULT_STATE: CompanyState = {
   poolSize: 100,
   defaultChair: {role: 'gemini', id: 'c_d49651caadc65d24'},
   projectChairs: {},
-  resting: ['claude'],
+  resting: [],
   staff: [],
 };
 
