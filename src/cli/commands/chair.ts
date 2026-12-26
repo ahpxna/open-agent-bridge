@@ -5,6 +5,7 @@ import { ChannelTransport } from "../../client/channel-transport.js";
 import { chairOf, chatLabel, findChat, listChats, namedProject, projectOf, thisChat, type Chat } from "../../client/chats.js";
 import { RegistryClient } from "../../client/registry-client.js";
 import { postToChat } from "../../client/shell-reply.js";
+import { shellError } from "../../client/shell-error.js";
 import { normalizeBossRole, type BossRoleAlias } from "../../gemini-web/boss-roles.js";
 import { companyBoss, companyRuntime, readCompany } from "../../gemini-web/company-roster.js";
 import { CompanyRouter, type ChairAssignment, type CompanyState } from "../../gemini-web/company-router.js";
@@ -94,7 +95,7 @@ Change a chair only when the user asks for it.`)
         await tell(after, `You now chair ${where}.`);
         await tell(before, `${after.role} ${after.id} now chairs ${where}, not you.`);
       } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
+        console.error(shellError(error));
         process.exitCode = 1;
       }
     });

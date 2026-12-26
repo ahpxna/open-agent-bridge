@@ -7,6 +7,7 @@ import { EMPLOYEES, runJob } from "../../client/employees.js";
 import { RegistryClient } from "../../client/registry-client.js";
 import { sayToChat, waitForReply } from "../../client/say.js";
 import { shellInbox, shellReply } from "../../client/shell-reply.js";
+import { shellError } from "../../client/shell-error.js";
 import { cliCaller, dispatchCall } from "../../gemini-web/company-call.js";
 import { companyRuntime } from "../../gemini-web/company-roster.js";
 import { CompanyRouter } from "../../gemini-web/company-router.js";
@@ -26,7 +27,7 @@ interface SayOptions {
 }
 
 function fail(error: unknown): void {
-  console.error(error instanceof Error ? error.message : String(error));
+  console.error(shellError(error));
   process.exitCode = 1;
 }
 
@@ -47,7 +48,7 @@ async function giveJobs(who: string, jobs: string[], o: SayOptions): Promise<voi
         { registryUrl: o.registryUrl, caller: caller.slice(0, 64), cwd: process.cwd(), ...(o.wait ? { waitMs: minutes(o.wait, EMPLOYEES[who].minutes) } : {}) });
       console.log(head + answer);
     } catch (error) {
-      console.error(`${head}${who}: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`${head}${who}: ${shellError(error)}`);
       process.exitCode = 2;
     }
   }));
