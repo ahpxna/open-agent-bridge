@@ -46,7 +46,7 @@ for path in [claude_config,pathlib.Path.home()/'.codex/config.toml',launch]:
 if not existing:
     subprocess.run([a.claude,'mcp','add','--scope','user','--transport','http','gemini-browser',endpoint],check=True)
 subprocess.run([a.codex,'mcp','add','gemini-browser','--url',endpoint],check=True)
-argv=[a.node,str(entry),'--host','127.0.0.1','--port','4998',
+argv=[a.node,'--title=AgentBridge browser',str(entry),'--host','127.0.0.1','--port','4998',
       '--allowed-hosts','127.0.0.1:4998,localhost:4998','--browser','chrome',
       '--shared-browser-context','--user-data-dir',str(profile),
       '--output-dir',str(output),'--no-webmcp']
