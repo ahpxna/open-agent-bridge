@@ -1439,6 +1439,8 @@ export class RegistryServer {
     if (this.httpServer?.listening) {
       await new Promise<void>((resolve, reject) => {
         this.httpServer?.close((err) => (err ? reject(err) : resolve()));
+        // An open long poll would hold the port shut until launchd kills us, and clients see a long outage.
+        this.httpServer?.closeAllConnections();
       });
     }
   }

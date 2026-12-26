@@ -87,6 +87,8 @@ export class ChannelClientRuntime {
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
+  /** Another process took over this agent ID; connecting again would only push it out. */
+  private superseded = false;
   private destroyed = false;
   private currentAgentId: string | null = null;
   private activeRegistration: AgentRegistration | null = null;
@@ -133,15 +135,13 @@ export class ChannelClientRuntime {
           this.ws = null;
           this.emitter.emit("ws.close");
           if (code === 4001) {
+            this.superseded = true;
             console.error(`[ChannelRuntime] WS superseded (4001), stopping reconnect for ${this.currentAgentId}`);
             return;
           }
           this.scheduleReconnect();
         },
-        onError: () => {
-          if (this.ws !== ws) return;
-          this.ws = null;
-        },
+        // A close event always follows an error; onClose alone drops the socket and reconnects.
       });
       this.ws = ws;
     } catch {
@@ -223,6 +223,7 @@ export class ChannelClientRuntime {
     }
     this.activeRegistration = registration;
     this.currentAgentId = registration.agentId;
+    this.superseded = false;
     try {
       await this.transport.registerClient(registration);
     } catch (err) {
@@ -419,8 +420,12 @@ export class ChannelClientRuntime {
         if (this.activeRegistration) {
           try {
             await this.transport.registerClient(this.activeRegistration);
-            // Re-identify on existing WS so agentWsMap is updated in registry
+            // The registry restarted: identify again, or reconnect if the socket was given up on.
             this.identify();
+            if (!this.superseded) {
+              this.reconnectAttempts = 0;
+              this.connect();
+            }
           } catch {
             // Ignore; next heartbeat/reconnect will try again.
           }
