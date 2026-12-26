@@ -42,58 +42,7 @@
         </div>
       </div>
       <aside class="pa-rail">
-        <div v-if="selectedChar" class="pa-inspector">
-          <div class="pa-ins-head">
-            <strong>{{ agentName(selectedChar) }}</strong>
-            <span class="pa-proj-pill">{{ selectedChar.projectName }}</span>
-            <span class="pa-role">{{ selectedChar.roleLabel }}</span>
-            <span class="pa-state">{{ presence(selectedChar) }}</span>
-            <button
-              v-if="canSetChair(selectedChar) && selectedChar.roleLabel !== 'CHAIR'"
-              class="pa-btn-sm pa-btn-gold"
-              title="Đặt agent này làm Chair"
-              @click="requestChair(selectedChar)"
-              :disabled="props.chairSending"
-            >
-              👑 Đặt làm Chair
-            </button>
-            <button class="pa-btn-close" aria-label="Bỏ chọn" title="Bỏ chọn" @click="selectedId = ''; chatPrompt = ''">×</button>
-          </div>
-          <div class="pa-chatid-row">
-            <span>Chat ID:</span>
-            <code class="pa-chatid-code">{{ selectedChar.chatId }}</code>
-            <button class="pa-btn-sm" @click="copyChatId(selectedChar.chatId)">
-              {{ copiedId === selectedChar.chatId ? "Đã chép!" : "Chép ID" }}
-            </button>
-          </div>
-          <div class="pa-ins-meta">{{ selectedChar.currentTask }}</div>
-          <div v-if="selectedChar.kind !== 'owner' && !verifiedEndpoint(selectedChar)" class="pa-hint">Chưa xác minh được phiên nhận lệnh.</div>
-          <div v-if="props.chairFeedback" class="pa-hint">{{ props.chairFeedback }}</div>
-
-
-          <div v-if="selectedChar.kind !== 'owner' && selectedChar.provider !== 'gemini'" class="pa-chat-box">
-            <div class="pa-chat-row">
-              <input
-                v-model="chatPrompt"
-                class="pa-chat-input"
-                :placeholder="`Nhắn riêng tới ${agentName(selectedChar)} (${selectedChar.projectName})…`"
-                :disabled="props.chatSending || !verifiedEndpoint(selectedChar)"
-                @keydown.enter.prevent="submitPrivateChat"
-              />
-              <button
-                class="pa-btn-sm pa-btn-send"
-                :disabled="props.chatSending || !verifiedEndpoint(selectedChar) || !chatPrompt.trim()"
-                @click="submitPrivateChat"
-              >
-                {{ props.chatSending ? "Đang gửi…" : "Gửi" }}
-              </button>
-            </div>
-            <div v-if="props.chatFeedback" class="pa-chat-feedback">{{ props.chatFeedback }}</div>
-          </div>
-          <div v-if="selectedChar.provider === 'gemini'" class="pa-hint">Gửi việc qua Gemini Task.</div>
-          <button class="pa-btn-sm" v-if="pinned.has(selectedChar.id)" @click="releaseSeat(selectedChar)">Bỏ ghim vị trí</button>
-        </div>
-        <div v-else class="roster">
+        <div class="roster">
           <div class="rail-heading">
             <h3>Nhân sự</h3>
             <button v-if="groupedCount || showSessions" @click="showSessions = !showSessions">
@@ -102,7 +51,7 @@
           </div>
           <input v-if="showSessions" v-model="query" type="search" placeholder="Tìm tên, dự án, ID…" aria-label="Tìm phiên">
           <div class="people">
-            <button v-for="person in rosterList" :key="person.id" class="person" @click="choose(person)">
+            <button v-for="person in rosterList" :key="person.id" class="person" @click="openWindows(person)">
               <span class="avatar" :style="{'--shirt': shirtFor(person)}"><i/></span>
               <span class="who"><b>{{ agentName(person) }}</b><small>{{ person.projectName }} · {{ person.chatId.slice(-8) }}</small></span>
               <span class="presence" :class="{ online: person.online && !person.resting, busy: person.busy }">{{ presence(person) }}</span>
@@ -123,12 +72,20 @@
         </div>
       </aside>
     </div>
+    <AgentWindows v-if="opened" :agent="opened" :agents="props.liveAgents" :name-of="agentName"
+      :can-chair="canSetChair(opened) && opened.roleLabel !== 'CHAIR'"
+      :can-send="opened.provider !== 'gemini' && !opened.jobId && !!verifiedEndpoint(opened)" :pinned="pinned.has(opened.id)"
+      :chat-sending="props.chatSending" :chat-feedback="props.chatFeedback"
+      :chair-sending="props.chairSending" :chair-feedback="props.chairFeedback"
+      @close="opened = null; selectedId = ''" @open="openWindows" @chair="requestChair(opened)"
+      @unpin="releaseSeat(opened)" @send="submitPrivateChat" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 
+import AgentWindows from "./AgentWindows.vue";
 import {
   BOSS_SLOTS, CANTEEN_SLOTS, CANTEEN_TABLES, CHAIR_GRID, COLS, NAP_BEDS, PLANTS, ROWS, STAFF_SLOTS,
   nearestFloor, walkingPath, officeRoster, type BossRole, type CodexTwin, type LiveOfficeAgent, type LiveOfficeEvent, type TilePt,
@@ -209,8 +166,8 @@ const chars = shallowRef<OfficeChar[]>([]);
 const selectedId = ref<string>("");
 const hoveredChar = shallowRef<OfficeChar | null>(null);
 const hoverPos = ref({ x: 0, y: 0 });
-const copiedId = ref("");
-const chatPrompt = ref("");
+/** Whose windows are open. Kept when its figure leaves the floor, so a finished answer stays readable. */
+const opened = shallowRef<LiveOfficeAgent | null>(null);
 const activeFilter = ref<FilterId>("all");
 const includeOffline = ref(false);
 const showSessions = ref(false);
@@ -241,10 +198,15 @@ function presence(a: LiveOfficeAgent) {
   return "Sẵn sàng";
 }
 
-function choose(a: LiveOfficeAgent) {
-  if (selectedId.value !== a.id) chatPrompt.value = "";
+function openWindows(a: LiveOfficeAgent) {
+  if (a.kind === "owner") return;
   selectedId.value = a.id;
+  opened.value = a;
 }
+watch(() => props.liveAgents, agents => {
+  const now = opened.value && agents.find(a => a.id === opened.value?.id);
+  if (now) opened.value = now;
+});
 
 // Store only opaque office IDs and floor positions, never chat contents.
 const seatKey = "oab.company.seats.v1";
@@ -259,7 +221,7 @@ function saveSeats() {
   try { localStorage.setItem(seatKey, JSON.stringify([...pinned.value].slice(-500))); }
   catch { /* Keep the position for this tab. */ }
 }
-function releaseSeat(c: OfficeChar) {
+function releaseSeat(c: LiveOfficeAgent) {
   pinned.value.delete(c.id);
   saveSeats();
   syncRealAgents();
@@ -288,7 +250,6 @@ const dragPos = ref({ x: 0, y: 0 });
 const overChairZone = ref(false);
 
 const visibleChars = computed(() => chars.value.filter(matchesFilter));
-const selectedChar = computed(() => chars.value.find(c => c.id === selectedId.value));
 
 // Projection helpers: Grid (c, r, z) <-> Canvas Screen (x, y)
 function isoOrigin() {
@@ -480,7 +441,6 @@ function syncRealAgents() {
   const before = previous.get(selectedId.value);
   if (selectedId.value && (!selected || (before && !sameBinding(selected, before)))) {
     selectedId.value = "";
-    chatPrompt.value = "";
   }
   hoveredChar.value = current(hoveredChar.value) ?? null;
   if (dragCandidate.value) {
@@ -585,7 +545,7 @@ function onCanvasDown(ev: PointerEvent) {
   const found = hitTestChar(ev);
   hoveredChar.value = null;
   if (found) {
-    choose(found);
+    selectedId.value = found.id;
     dragCandidate.value = found;
     dragStart.value = { x: pt.mx, y: pt.my };
     dragPos.value = { ...dragStart.value };
@@ -635,8 +595,10 @@ function onCanvasMove(ev: PointerEvent) {
 function onCanvasUp(ev: PointerEvent) {
   if (pointerId !== ev.pointerId) return;
   const pt = canvasCoords(ev);
-  const c = dragChar.value;
-  if (c && pt && Math.hypot(pt.mx - dragStart.value.x, pt.my - dragStart.value.y) >= 6) {
+  const c = dragChar.value, clicked = dragCandidate.value;
+  const moved = !!pt && Math.hypot(pt.mx - dragStart.value.x, pt.my - dragStart.value.y) >= 6;
+  if (clicked && pt && !moved) openWindows(clicked);
+  if (c && pt && moved) {
     updateDrop(pt.mx, pt.my);
     const spot = dropSpot.value;
     if (spot) {
@@ -674,7 +636,7 @@ function canSetChair(a: LiveOfficeAgent): boolean {
   return !!verifiedEndpoint(a)?.bossRole;
 }
 
-function requestChair(candidate: OfficeChar) {
+function requestChair(candidate: LiveOfficeAgent) {
   if (props.chairSending) return;
   const target = resolveChar(candidate.id);
   if (!target || !sameBinding(candidate, target) || target.roleLabel === "CHAIR") return;
@@ -689,9 +651,8 @@ function requestChair(candidate: OfficeChar) {
   });
 }
 
-function submitPrivateChat() {
-  const target = selectedChar.value;
-  const prompt = chatPrompt.value.trim();
+function submitPrivateChat(prompt: string) {
+  const target = opened.value;
   if (!target || props.chatSending || !prompt) return;
   const current = resolveChar(target.id);
   if (!current || !sameBinding(target, current)) return;
@@ -703,14 +664,6 @@ function submitPrivateChat() {
     chatId: endpoint.sessionId,
     prompt,
   });
-}
-
-async function copyChatId(id: string) {
-  try {
-    await navigator.clipboard.writeText(id);
-    copiedId.value = id;
-    window.setTimeout(() => { if (copiedId.value === id) copiedId.value = ""; }, 1800);
-  } catch {}
 }
 
 let simTick = 0;
@@ -1393,8 +1346,7 @@ onBeforeUnmount(() => {
 .pa-tt-zone { color: #84ebd2; }
 .pa-tt-task { color: #d3dfed; max-height: 4.5em; overflow: hidden; }
 .pa-rail { display: grid; grid-template-rows: minmax(0, 57fr) minmax(0,43fr); height: 100%; contain: size; }
-.roster, .pa-feed, .pa-inspector { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 15px 16px; gap: 10px; }
-.pa-inspector { overflow: auto; overflow-wrap: anywhere; }
+.roster, .pa-feed { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 15px 16px; gap: 10px; }
 .rail-heading h3 { font-size: 1rem; font-weight: 650; }
 .roster input { width: 100%; max-width: 100%; min-width: 0; }
 .people, .pa-feed-list { overflow: auto; min-height: 0; scrollbar-width: thin; scrollbar-color: #3c5068 transparent; }
@@ -1418,26 +1370,8 @@ onBeforeUnmount(() => {
 .pa-feed-list li > div { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
 .pa-feed-list time { flex: none; }
 .pa-feed-list p { margin-top: 3px; color: #acbcd1; }
-.pa-proj-pill { font-size: .8rem; color: #7ae2c1; }
-.pa-ins-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
-.pa-role { font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; background: rgba(245,158,11,0.2); color: #fde68a; font-weight: 700; }
-.pa-state { font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; background: rgba(59,130,246,0.2); color: #93c5fd; }
-.pa-chatid-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; font-size: 0.78rem; }
-.pa-chatid-code { padding: 2px 6px; border-radius: 5px; background: rgba(30,41,59,0.9); color: #fde68a; font-size: 0.75rem; word-break: break-all; user-select: all; }
-.pa-btn-sm { padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(148,163,184,0.35); background: rgba(51,65,85,0.75); color: #f8fafc; font-size: 0.72rem; cursor: pointer; }
-.pa-btn-gold { background: rgba(245,158,11,0.25); border-color: rgba(245,158,11,0.6); color: #fde68a; font-weight: 700; }
-.pa-btn-send { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; padding: 5px 12px; }
-.pa-btn-close { margin-left: auto; border: none; background: transparent; color: #94a3b8; font-size: 1rem; line-height: 1; cursor: pointer; padding: 0 4px; }
-.pa-btn-close:hover { color: #f8fafc; }
-.pa-ins-meta { font-size: 0.78rem; opacity: 0.85; margin-bottom: 8px; }
-.pa-chat-box { display: flex; flex-direction: column; gap: 5px; padding-top: 8px; border-top: 1px solid rgba(148,163,184,0.18); }
-.pa-chat-row { display: flex; gap: 6px; }
-.pa-chat-input { flex: 1; padding: 6px 9px; border-radius: 6px; border: 1px solid rgba(148,163,184,0.35); background: rgba(15,23,42,0.9); color: #f8fafc; font-size: 0.78rem; }
-.pa-chat-feedback { font-size: 0.74rem; color: #6ee7b7; }
 .pa-hint { font-size: 0.78rem; opacity: 0.78; line-height: 1.45; }
 
-.pa-chat-input { min-width: 0; }
-.pa-inspector > button { align-self: flex-start; }
 @media (max-width: 1000px) {
  .office-grid { grid-template-columns: minmax(0,1fr); }
  .pa-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: 295px; contain: none; }

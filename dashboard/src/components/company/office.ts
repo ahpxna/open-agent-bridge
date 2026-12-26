@@ -21,6 +21,9 @@ export interface LiveOfficeAgent {
   busy: boolean;
   assigned?: boolean;
   currentTask: string;
+  /** Employee at work: its job record, and the session id of the boss that gave it. */
+  jobId?: string;
+  boss?: string;
 }
 
 export interface LiveOfficeEvent {

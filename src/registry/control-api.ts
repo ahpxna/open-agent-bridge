@@ -15,6 +15,10 @@ import {configuredCodexHomes, validateCodexTwinHome, type CodexTwin} from '../ge
 import {classifyRegistrationBossRole} from '../gemini-web/session-router.js';
 import {collectLiveOfficeState} from '../gemini-web/company-activity.js';
 import {readLiveWork} from '../gemini-web/live-work.js';
+import {ChatReader, conversation, currentTurn} from '../gemini-web/chat-view.js';
+import {jobsDir, readJobs, type EmployeeJob} from '../shared/job-log.js';
+import {chairOf, projectOf} from '../client/chats.js';
+import {DatabaseSync} from 'node:sqlite';
 import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
@@ -503,6 +507,59 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
       guide: AI_BLACKBOX_GUIDE,
     };
   });
+  const reader = new ChatReader(home);
+  const jobLine = (j: EmployeeJob) => ({id: j.id, who: j.who, state: j.state, at: j.startedAt, boss: j.boss, project: j.project,
+    title: j.prompt.replace(/^\s*(?:@\w+\s+|\[[^\]]*\]\s*)*/, '').split('\n')[0]!.slice(0, 120)});
+  /** Bridge messages between two chats, whichever connection each used. */
+  const between = (mine: Set<string>, theirs: Set<string>) => {
+    const path = join(runtime, 'registry', 'registry.sqlite');
+    if (!mine.size || !theirs.size || !existsSync(path)) return [];
+    const db = new DatabaseSync(path, {readOnly: true});
+    try {
+      const rows = db.prepare('SELECT payload_json FROM channel_messages WHERE created_at > ? ORDER BY created_at DESC LIMIT 2000')
+        .all(Date.now() - 7 * 86_400_000) as Array<{payload_json: string}>;
+      return rows.map(r => JSON.parse(r.payload_json) as ChannelMessage)
+        .filter(m => [[mine, theirs], [theirs, mine]].some(([from, to]) => from!.has(m.fromAgentId) && to!.has(m.toAgentId ?? '')))
+        .slice(0, 30).map(m => ({at: m.createdAt, me: mine.has(m.fromAgentId), from: m.fromAgentName, text: m.content}));
+    } finally { db.close(); }
+  };
+  /** One boss's chat or one employee's job: who it works under, what they said to each other, what it is saying now. */
+  get('/company/chat', async req => {
+    const q = z.object({
+      job: z.string().max(128).optional(), who: z.enum(['chatgpt', 'gemini-web', 'gemini-app', 'antigravity']).optional(),
+      provider: z.enum(['claude', 'codex']).optional(), session: z.string().max(128).optional(), project: z.string().max(1024).optional(),
+    }).parse(req.query);
+    const jobs = readJobs(jobsDir(runtime));
+    if (q.job || q.who) {
+      const job = q.job ? jobs.find(j => j.id === q.job) : jobs.find(j => j.who === q.who);
+      const thread = job ? jobs.filter(j => j.id === job.id || (j.who === job.who && j.boss === job.boss && !!job.chat && j.chat === job.chat)).slice(0, 10).reverse() : [];
+      return {
+        kind: 'employee', working: job?.state === 'working', state: job?.state, job: job?.id, who: job?.who ?? q.who, model: job?.model,
+        chat: job?.chat, project: job?.project, boss: job?.boss ? {session: job.boss} : undefined, startedAt: job?.startedAt, updatedAt: job?.updatedAt,
+        messages: thread.flatMap(j => [{at: j.startedAt, me: false, text: j.prompt},
+          ...(j.state === 'working' ? [] : [{at: j.updatedAt, me: true, text: j.answer || 'Không có câu trả lời.'}])]),
+        live: job ? [{at: job.updatedAt, kind: 'say', text: job.answer}] : [],
+        jobs: jobs.filter(j => j.who === (job?.who ?? q.who)).slice(0, 20).map(jobLine),
+      };
+    }
+    const {provider, session} = q;
+    if (!provider || !session) throw Error('Thiếu phiên cần xem');
+    const events = reader.events(provider, session);
+    const working = readLiveWork({home, runtimeDir: runtime}).some(w => !w.jobId && w.sessionId === session);
+    const chair = q.project ? chairOf(company.readState(), projectOf(q.project)) : undefined;
+    const boss = chair?.id && chair.id !== session ? chair : undefined;
+    const all = boss ? await clients() : [];
+    const ids = (id: string) => new Set(all.filter(c => c.sessionContext?.sessionId === id).map(c => c.agentId));
+    const sent = boss ? between(ids(session), ids(boss.id)) : [];
+    const said = conversation(events ?? [], working).map(e => ({at: e.at, me: e.kind === 'say', from: e.from, text: e.text}));
+    return {
+      kind: 'boss', working, found: !!events, chat: session, project: q.project,
+      boss: boss ? {role: boss.role, session: boss.id} : {role: 'owner'},
+      messages: [...said, ...sent].sort((a, b) => a.at - b.at).slice(-40),
+      live: currentTurn(events ?? []).slice(-120),
+      jobs: jobs.filter(j => j.boss === session).slice(0, 20).map(jobLine),
+    };
+  });
   write('/company/chair', req => {
     const input = z.object({
       action: z.enum(['set', 'clear', 'rest', 'unrest']),
@@ -608,7 +665,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     let dispatchError: string | null = null;
     if (match.slot.provider === 'chatgpt') {
       try {
-        dispatch = await askChatGPT(registryUrl, 'company-gui', prompt, match.slot.thread, match.slot.chatUrl);
+        dispatch = await askChatGPT(registryUrl, 'company-gui', prompt, match.slot.thread, match.slot.chatUrl, input.project);
       } catch (e) {
         dispatchError = e instanceof Error ? e.message : String(e);
       }

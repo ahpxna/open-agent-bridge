@@ -32,6 +32,9 @@ export interface LiveOfficeAgent {
   busy: boolean;
   assigned?: boolean;
   currentTask: string;
+  /** Employee at work: its job record, and the session id of the boss that gave it. */
+  jobId?: string;
+  boss?: string;
 }
 
 export interface LiveOfficeEvent {
@@ -49,6 +52,7 @@ export interface LiveOfficeEvent {
 
 const LOG_LINE_RE = /^-\s+\[(\d{2}-\d{2}\s+\d{2}:\d{2})\]\s+([^:]+):\s*(.+)$/;
 const UNKNOWN = 'unknown';
+const EMPLOYEE = {chatgpt: 'ChatGPT', 'gemini-chat': 'Gemini web', gemini: 'Gemini app', antigravity: 'Antigravity'} as const;
 
 function canonicalProject(path: unknown): string | undefined {
   if (typeof path !== 'string' || !path.trim() || !isAbsolute(path)) return undefined;
@@ -505,91 +509,57 @@ export function collectLiveOfficeState(opts: {
     if (agent.roleLabel === 'Nghỉ') agent.roleLabel = 'Boss';
     agent.currentTask = task;
   };
-  const chatgptWork = (opts.work ?? []).filter(w => w.provider === 'chatgpt');
   for (const w of opts.work ?? []) {
-    if (w.provider === 'chatgpt') continue;
+    if (w.jobId || (w.provider !== 'claude' && w.provider !== 'codex') || !nonempty(w.sessionId)) continue;
     const project = canonicalProject(w.project);
     const task = shortText(w.title || 'Đang xử lý');
-
-    if (w.provider === 'claude' || w.provider === 'codex') {
-      if (!nonempty(w.sessionId)) continue;
-      const matches = [...agents.values()].filter(a =>
-        a.provider === w.provider && a.sessionId === w.sessionId &&
-        a.roleLabel !== 'Unresolved');
-      const match = matches.find(a => a.projectPath === project) ?? matches[0];
-      if (match) { working(match, task); continue; }
-      if (!project) continue;
-      const result = w.provider === 'codex' ? classifyRegistrationBossRole({
-        sessionContext: {provider: 'codex', sessionId: w.sessionId,
-          codexHome: w.codexHome,
-          codexTwin: w.codexHome?.endsWith('.codex-cli') ? 'cli' : 'desktop'},
-      }) : undefined;
-      if (w.provider === 'codex' && !result?.ok) continue;
-      const role = result?.ok ? result.role : 'claude';
-      const home = result?.ok ? result.home : undefined;
-      const id = officeId('verified', explicitIdentity ?? 'global',
-        project, role, home, w.sessionId);
-      track({
-        id, name: bossDisplayName(role), kind: 'boss', provider: w.provider,
-        bossRole: role, codexTwin: result?.ok ? result.twin : undefined,
-        codexHome: home, identity: explicitIdentity ?? 'global',
-        sessionId: w.sessionId, roleLabel: 'Boss',
-        projectName: projectTag(project), projectPath: project,
-        chatId: w.sessionId, online: true, resting: false, busy: true,
-        currentTask: task,
-      }, [w.sessionId]);
-      working(agents.get(id)!, task);
-      continue;
-    }
-
+    const matches = [...agents.values()].filter(a =>
+      a.provider === w.provider && a.sessionId === w.sessionId &&
+      a.roleLabel !== 'Unresolved');
+    const match = matches.find(a => a.projectPath === project) ?? matches[0];
+    if (match) { working(match, task); continue; }
     if (!project) continue;
-    if (w.provider === 'gemini') {
-      const match = [...agents.values()].find(a =>
-        a.kind === 'boss' && a.provider === 'gemini' && a.projectPath === project);
-      if (match) { working(match, task); continue; }
-    }
-    const role = w.provider === 'gemini' ? 'gemini' : undefined;
-    const exactId = w.provider === 'gemini' ? 'gemini-app'
-      : w.provider === 'antigravity' ? 'antigravity' : 'gemini-web';
-    const provider = w.provider === 'antigravity' ? 'gemini' : w.provider;
+    const result = w.provider === 'codex' ? classifyRegistrationBossRole({
+      sessionContext: {provider: 'codex', sessionId: w.sessionId,
+        codexHome: w.codexHome,
+        codexTwin: w.codexHome?.endsWith('.codex-cli') ? 'cli' : 'desktop'},
+    }) : undefined;
+    if (w.provider === 'codex' && !result?.ok) continue;
+    const role = result?.ok ? result.role : 'claude';
+    const home = result?.ok ? result.home : undefined;
     const id = officeId('verified', explicitIdentity ?? 'global',
-      project, provider, undefined, exactId);
+      project, role, home, w.sessionId);
     track({
-      id, name: role ? bossDisplayName(role)
-        : w.provider === 'antigravity' ? 'Antigravity' : 'Gemini Web',
-      kind: role ? 'boss' : 'staff', provider, bossRole: role,
-      identity: explicitIdentity ?? 'global', sessionId: exactId,
-      roleLabel: role ? 'Boss' : 'Gemini Staff',
+      id, name: bossDisplayName(role), kind: 'boss', provider: w.provider,
+      bossRole: role, codexTwin: result?.ok ? result.twin : undefined,
+      codexHome: home, identity: explicitIdentity ?? 'global',
+      sessionId: w.sessionId, roleLabel: 'Boss',
       projectName: projectTag(project), projectPath: project,
-      chatId: exactId, online: true, resting: false, busy: true,
+      chatId: w.sessionId, online: true, resting: false, busy: true,
       currentTask: task,
-    }, [exactId]);
+    }, [w.sessionId]);
     working(agents.get(id)!, task);
   }
 
-  for (const w of chatgptWork) {
-    if (!nonempty(w.sessionId)) continue;
-    for (const a of agents.values()) {
-      if (a.provider !== 'chatgpt' || a.kind !== 'staff' ||
-        a.agentId !== undefined || !a.id.startsWith('office:')) continue;
-      const slot = opts.state.staff.find(s => s.provider === 'chatgpt' &&
-        a.name === s.staffId && a.projectPath === canonicalProject(s.project));
-      if (slot && (w.sessionId === a.sessionId ||
-        (nonempty(a.sessionId) && w.sessionId.includes(a.sessionId)))) {
-        working(a, shortText(w.title || 'Đang xử lý'));
-      }
-    }
-  }
-  if (chatgptWork.length) {
-    const peer = [...agents.values()].filter(a =>
-      a.provider === 'chatgpt' && a.agentId?.startsWith('client-chatgpt-'))
-      .sort((a, b) => Number(b.online) - Number(a.online))[0];
-    if (peer) {
-      const count = chatgptWork.length;
-      working(peer, count === 1 ? 'Đang xử lý 1 việc'
-        : `Đang xử lý ${count} việc song song`);
-      if (count > 1) peer.name = `ChatGPT ×${count}`;
-    }
+  // Each employee job stands on its own, in the project of the boss that gave it.
+  const peer = [...agents.values()].filter(a => a.agentId?.startsWith('client-chatgpt-'))
+    .sort((a, b) => Number(b.online) - Number(a.online))[0];
+  for (const w of opts.work ?? []) {
+    if (!w.jobId) continue;
+    const task = shortText(w.title || 'Đang xử lý');
+    const boss = nonempty(w.boss) ? w.boss : undefined;
+    const slot = [...agents.values()].find(a => a.kind === 'staff' && !a.agentId && !a.jobId && a.provider === w.provider &&
+      nonempty(a.sessionId) && w.sessionId?.includes(a.sessionId));
+    if (slot) { working(slot, task); Object.assign(slot, {jobId: w.jobId, boss}); continue; }
+    const project = canonicalProject(w.project)
+      ?? [...agents.values()].find(a => a.sessionId === boss)?.projectPath ?? peer?.projectPath;
+    if (!project) continue;
+    track({
+      id: 'job:' + w.jobId, name: EMPLOYEE[w.provider as keyof typeof EMPLOYEE], kind: 'staff',
+      provider: w.provider === 'antigravity' ? 'gemini' : w.provider, roleLabel: 'Nhân viên',
+      projectName: projectTag(project), projectPath: project, chatId: w.sessionId ?? w.jobId, sessionId: w.sessionId,
+      online: true, resting: false, busy: true, currentTask: task, jobId: w.jobId, boss,
+    });
   }
 
   // Preserve short display names for unique basenames; collisions must remain
