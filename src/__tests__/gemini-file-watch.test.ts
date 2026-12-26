@@ -3,6 +3,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {GeminiFileWatch, geminiFileWakeText, hashMeetingContent, waitForMeetingChange} from '../gemini-web/gemini-file-watch.js';
+import {meetingNews, newsNotice} from '../gemini-web/meeting-news.js';
 import {IdleGate, NativeAppCoordinator, type AxNode, type GeminiDriver} from '../gemini-web/native-app.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
@@ -84,6 +85,14 @@ describe('GeminiFileWatch & native meeting wake', () => {
     expect(pending[0]).toMatchObject({file, title: 'HackPrinceton', folder: proj});
     expect(geminiFileWakeText(pending[0])).toContain(file);
     expect(geminiFileWakeText(pending[0])).toContain(pending[0].sha256.slice(0, 8));
+
+    // The notice names who wrote to whom, never Gemini by default.
+    expect(newsNotice('HackPrinceton', watch.pending()[0].news!)).toEqual({title: 'Claude · HackPrinceton', body: 'follow-up task'});
+    const log = '## TASK t2 · status: doing\nFrom: user → Claude chat "x" (chair, session 11111111-1111-4111-8111-111111111111)\n### Log\n[16:00] Claude (11111111-1111-4111-8111-111111111111): start\n';
+    const seen = meetingNews(log).lines;
+    expect(newsNotice('Cloud', meetingNews(`${log}[16:03] Claude (11111111-1111-4111-8111-111111111111): @Codex take the backup part\n- [16:04] Claude: noted\n`, seen).news))
+      .toEqual({title: 'Claude → Codex · Cloud', body: 'take the backup part (+1 dòng khác)'});
+    expect(meetingNews(`${log}- [16:05] Codex: @chair done\n`, seen).news[0]).toMatchObject({from: 'Codex', to: 'Claude', text: 'done'});
 
     // Symlink gemini.md is never followed.
     const linkProj = join(dir, 'Linked');

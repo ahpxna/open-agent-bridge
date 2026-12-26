@@ -660,7 +660,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     if (input.dryRun) return {ok: true, preview: company.planDelegation(reqObj)};
     const match = company.commitDelegation(reqObj);
     const prefix = match.tools.length ? `${match.tools[0]}\n` : '';
-    const prompt = `${prefix}[Project: ${input.project}] ${input.task}\nTrả lời ngắn gọn, đúng trọng tâm.`;
+    const prompt = `${prefix}${input.task}\nTrả lời ngắn gọn, đúng trọng tâm.`;
     let dispatch: unknown = null;
     let dispatchError: string | null = null;
     if (match.slot.provider === 'chatgpt') {
@@ -788,11 +788,11 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     if (input.provider === 'chatgpt') {
       const raw = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
       const thread = raw && !raw.startsWith('client-chatgpt-') ? raw.replace(/^gpt-/, '') : (projDir.split('/').pop() || 'owner-chat');
-      const ids = await askChatGPT(registryUrl, 'owner-ui', buildPrompt(enrichPromptWithAutoTool(input.prompt)), thread);
+      const ids = await askChatGPT(registryUrl, 'owner-ui', buildPrompt(enrichPromptWithAutoTool(input.prompt)), thread, undefined, projDir);
       return {ok: true, conversationId: ids.conversationId, messageId: ids.messageId, detail: `Đã gửi tới ChatGPT (${ids.conversationId}).`};
     }
     const rawGem = (input.chatId ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
-    const gIds = await askGeminiChat({prompt: buildPrompt(input.prompt), thread: rawGem || 'owner-chat'}, runtime);
+    const gIds = await askGeminiChat({prompt: buildPrompt(input.prompt), thread: rawGem || 'owner-chat', project: projDir}, runtime);
     return {ok: true, conversationId: gIds.conversationId, messageId: gIds.messageId, detail: `Đã gửi tới Gemini Chat (${gIds.model}).`};
   });
   api.use((error: unknown, _req: Request, res: Response, _next: express.NextFunction) => fail(res, error));

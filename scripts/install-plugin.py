@@ -13,10 +13,8 @@ changes={}
 for path in [home/'.claude/CLAUDE.md',home/'.codex/AGENTS.md']:
  text=path.read_text() if path.exists() else ''
  if text.count(start)!=text.count(end) or text.count(start)>1:raise SystemExit('Malformed managed block: '+str(path))
- block=start+'\n'+policy+'\n'+end
- if start in text:
-  left=text.index(start);right=text.index(end)+len(end);text=text[:left]+block+text[right:]
- else:text=text.rstrip()+'\n\n'+block+'\n'
+ if start in text:policy=text[text.index(start)+len(start):text.index(end)].strip() # the live rules win over the packaged ones
+ else:text=text.rstrip()+'\n\n'+start+'\n'+policy+'\n'+end+'\n'
  changes[path]=text
 backup=runtime/'backups'/('plugin-'+datetime.datetime.now().strftime('%Y%m%dT%H%M%S'));backup.mkdir(parents=True,mode=0o700)
 for path in [*changes,home/'.claude/settings.json',home/'.codex/config.toml']:

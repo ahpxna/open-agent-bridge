@@ -133,10 +133,20 @@ const CODEX_APP='com.openai.codex';
 export async function codexAppRunning(){
   try{return (await run('/usr/bin/osascript',['-e',`application id "${CODEX_APP}" is running`])).stdout.trim()==='true';}catch{return false;}
 }
-export async function restartCodexApp(){
+async function quitCodexApp(){
+  if(!await codexAppRunning())return true;
   await run('/usr/bin/osascript',['-e',`tell application id "${CODEX_APP}" to quit`]).catch(()=>{});
-  for(let i=0;i<40&&await codexAppRunning();i++)await new Promise(r=>setTimeout(r,500));
+  for(let i=0;i<40;i++){if(!await codexAppRunning())return true;await new Promise(r=>setTimeout(r,500));}
+  return false;
+}
+export async function restartCodexApp(){
+  await quitCodexApp();
   await run('/usr/bin/open',['-b',CODEX_APP]).catch(()=>{});
+}
+/** Restarts the Codex app, which reads its login only at start, on one chat with a message ready to send. */
+export async function openCodexAppChat(thread:string,prompt:string){
+  if(!await quitCodexApp())throw Error('The Codex app did not quit; quit it, then run the same command again');
+  await run('/usr/bin/open',['-b',CODEX_APP,`codex://threads/${thread}?prompt=${encodeURIComponent(prompt)}`]);
 }
 /** Opens Codex's sign-in page; a private Chrome window shows the account picker instead of the
  * account the browser is already signed in to. */

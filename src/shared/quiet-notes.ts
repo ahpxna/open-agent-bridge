@@ -33,14 +33,18 @@ export function clearBatchMark(sessionId: string): void {
   if (path) rmSync(path, { force: true });
 }
 export function noteForSession(sessionId: string, m: ChannelMessage): boolean {
+  const text = typeof m.meta?.note === "string" ? m.meta.note : m.content;
+  return addHookNote(sessionId, { at: m.createdAt || Date.now(), id: m.messageId, text: text.replace(/\s+/g, " ").slice(0, 400) });
+}
+export function addHookNote(sessionId: string, note: { at: number; id: string; text: string }, runtime?: string): boolean {
   if (!/^[\w.-]{1,128}$/.test(sessionId)) return false;
   try {
-    mkdirSync(hookNotesDir(), { recursive: true, mode: 0o700 });
-    const path = join(hookNotesDir(), sessionId);
+    const dir = runtime ? join(runtime, "hook-notes") : hookNotesDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = join(dir, sessionId);
     // Bounded: a chat that stays idle for days keeps only its latest notes.
     try { if (statSync(path).size > 64_000) rmSync(path, { force: true }); } catch { /* none yet */ }
-    const text = typeof m.meta?.note === "string" ? m.meta.note : m.content;
-    appendFileSync(path, JSON.stringify({ at: m.createdAt || Date.now(), id: m.messageId, text: text.replace(/\s+/g, " ").slice(0, 400) }) + "\n", { mode: 0o600 });
+    appendFileSync(path, JSON.stringify(note) + "\n", { mode: 0o600 });
     return true;
   } catch { return false; /* best effort: the notice is still in the inbox */ }
 }

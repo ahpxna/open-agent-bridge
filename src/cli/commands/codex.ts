@@ -19,6 +19,7 @@ import {
   addCodexAccount, codexAccountQuotas, openSignIn, promptCodexSwitch, saveActiveCodexAccount, switchCodexAccount,
   type CodexAccount, type CodexSwitchResult,
 } from "../../gemini-web/codex-accounts.js";
+import { switchAndContinue } from "../../gemini-web/codex-continue.js";
 import { codexLiveRateLimits, type CodexLiveReading } from "../../gemini-web/codex-quota.js";
 import { codexTwinLinks, defaultCodexTwin, linkCodexTwin, twinHome, twinTitle } from "../../gemini-web/codex-twins.js";
 
@@ -166,46 +167,47 @@ export function registerCodexCommand(program: Command): void {
     .command("account")
     .description("Saved Codex (ChatGPT) logins: switch to one with quota in one step");
   const binaryOption = () => new Option("--codex-binary <path>", "Codex executable").default(defaultCodexBinary());
+  // Codex desktop and Codex CLI keep separate logins; without a flag the desktop one is meant.
+  type LoginOptions = { codexBinary: string; cli?: boolean; desktop?: boolean };
+  const loginOptions = (c: Command) => c.addOption(binaryOption())
+    .addOption(new Option("--cli", "the Codex CLI login (used by `oab codex run`)").conflicts("desktop"))
+    .addOption(new Option("--desktop", "the Codex app login (default)"));
+  const loginTwin = (o: LoginOptions) => (o.cli ? "cli" as const : o.desktop ? "desktop" as const : undefined);
+  const loginHome = (o: LoginOptions) => { const twin = loginTwin(o); return twin ? twinHome(twin) : undefined; };
   const label = (a: Pick<CodexAccount, "email" | "plan"> | null) => (a ? `${a.email ?? "unknown email"}${a.plan ? ` (${a.plan})` : ""}` : "not logged in");
   const quota = (r: CodexLiveReading | null) =>
     r ? `5-hour ${r.primary ?? "?"}%, weekly ${r.secondary ?? "?"}%${r.allowed === false ? ", out of quota" : r.allowed === null ? ", Codex did not say" : ""}` : "quota unknown (login may need `oab codex account add`)";
-  const report = (r: CodexSwitchResult) => {
+  const report = (r: CodexSwitchResult, app = true) => {
     if (!r.switched) {
       console.log(chalk.yellow(`Not switched: ${r.reason}.`));
       for (const c of r.candidates) console.log(`  ${label(c.account)}: ${quota(c.reading)}`);
       return 1;
     }
     console.log(chalk.green("✓") + ` Codex now uses ${label(r.to)}: ${quota(r.reading)}.`);
-    console.log("  New Codex runs use it now; restart the Codex app if it is open (it keeps the old account until then).");
+    if (app) console.log("  New Codex runs use it now; restart the Codex app if it is open (it keeps the old account until then).");
     return 0;
   };
 
-  account
-    .command("list")
+  loginOptions(account.command("list"))
     .description("Show the active login and every saved one with its quota (asks Codex; no model turn)")
-    .addOption(binaryOption())
     .action(async (o) => {
-      const active = await saveActiveCodexAccount(o.codexBinary);
-      const quotas = await codexAccountQuotas(o.codexBinary);
+      const active = await saveActiveCodexAccount(o.codexBinary, loginHome(o));
+      const quotas = await codexAccountQuotas(o.codexBinary, loginHome(o));
       for (const q of quotas) console.log(`${q.account.id === active?.id ? chalk.green("* ") : "  "}${label(q.account)}: ${quota(q.reading)}`);
       if (!active) console.log(chalk.yellow("Codex is not logged in with a ChatGPT account."));
-      if (quotas.length < 2) console.log("Add another account with `oab codex account add`.");
+      if (quotas.length < 2) console.log(`Add another account with \`oab codex account add${o.cli ? " --cli" : ""}\`.`);
     });
 
-  account
-    .command("save")
+  loginOptions(account.command("save"))
     .description("Save the login Codex uses now, so you can switch back to it later")
-    .addOption(binaryOption())
     .action(async (o) => {
-      const active = await saveActiveCodexAccount(o.codexBinary);
+      const active = await saveActiveCodexAccount(o.codexBinary, loginHome(o));
       if (!active) { console.error(chalk.red("Codex is not logged in with a ChatGPT account.")); process.exit(1); }
       console.log(chalk.green("✓") + ` Saved ${label(active)}.`);
     });
 
-  account
-    .command("add")
+  loginOptions(account.command("add"))
     .description("Print a link to sign in with another browser profile and save the account (current login stays active)")
-    .addOption(binaryOption())
     .option("--use", "Switch Codex to it right away")
     .option("--default-browser", "Open the sign-in page in the default browser instead of printing the link")
     .action(async (o) => {
@@ -217,33 +219,49 @@ export function registerCodexCommand(program: Command): void {
         console.log("Copy this private link into the browser profile you want to use on this computer.");
         console.log("Keep this terminal open and finish signing in within 10 minutes. Do not share the link.");
         console.log(url);
-      });
+      }, loginHome(o));
       console.log(chalk.green("✓") + ` Saved ${label(added)}.`);
-      if (o.use) process.exit(report(await switchCodexAccount(o.codexBinary, added.id)));
+      if (o.use) process.exit(report(await switchCodexAccount(o.codexBinary, added.id, loginHome(o)), !o.cli));
     });
 
-  const switchAction = async (who: string | undefined, o: { codexBinary: string }) => {
-    process.exit(report(await switchCodexAccount(o.codexBinary, who)));
+  const switchAction = async (who: string | undefined, o: LoginOptions & { continue?: string | true; state: string }) => {
+    if (!o.continue) process.exit(report(await switchCodexAccount(o.codexBinary, who, loginHome(o)), !o.cli));
+    const chat = o.continue === true ? undefined : o.continue;
+    const r = await switchAndContinue({
+      binary: o.codexBinary, statePath: o.state, email: who, chat, twin: loginTwin(o),
+      terminal: !!process.stdin.isTTY && !!process.stdout.isTTY,
+    }).catch((e: Error) => { console.error(e.message); process.exit(1); });
+    if (r.stayed) console.log(`No other saved ${twinTitle(r.twin)} account has quota; the current one has room again: ${quota(r.stayed)}.`);
+    else if (report(r.account, false)) {
+      if (r.twin === "cli") console.log("  This job uses the Codex CLI login: add an account for it with `oab codex account add --cli`.");
+      process.exit(1);
+    }
+    for (const c of r.background) console.log(`Continuing Codex chat ${c.thread} in ${c.cwd} (starts within a minute; watch it with \`oab codex queue list\`).`);
+    if (r.opened === "app") console.log(`Opened Codex chat ${chat} in the restarted Codex app; press Enter there to continue.`);
+    if (r.command) console.log(`Continue the same chat with:\n${r.command}`);
+    process.exit(r.code);
   };
-  account
-    .command("switch")
-    .description("Switch Codex to a saved login: the one named (part of its email), else the one with the most quota left")
+  const switchCommand = (c: Command, description: string) => loginOptions(c)
+    .description(description)
     .argument("[email]", "part of the saved account's email")
-    .addOption(binaryOption())
+    .option("--continue [chat id]", "then continue the same chat: the one named, else the Codex jobs waiting for quota")
+    .addOption(queueState())
     .action(switchAction);
-  codex
-    .command("switch")
-    .description("Shortcut for `codex account switch`")
-    .argument("[email]", "part of the saved account's email")
-    .addOption(binaryOption())
-    .action(switchAction);
+  switchCommand(account.command("switch"), "Switch Codex to a saved login: the one named (part of its email), else the one with the most quota left");
+  switchCommand(codex.command("switch"), "Shortcut for `codex account switch`; `--continue` also resumes the chat that ran out");
 
   account
     .command("prompt")
     .description("Ask (macOS dialog) whether to switch Codex to a saved account with quota; the relay runs this when Codex runs out")
     .addOption(binaryOption())
+    .addOption(queueState())
     .action(async (o) => {
-      console.log(await promptCodexSwitch(o.codexBinary));
+      const outcome = await promptCodexSwitch(o.codexBinary);
+      if (outcome === "switched") {
+        const q = new CodexResumeQueue(o.state);
+        try { q.continueNow(twinHome("desktop")); } finally { q.close(); }
+      }
+      console.log(outcome);
     });
 
   // ── codex start — one-command startup ─────────────────────────────────────

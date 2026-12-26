@@ -1,6 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {meetingNews, type MeetingNews} from './meeting-news.js';
 import {GEMINI_LOG_LINE, parseMeetingFile} from './meeting-watch.js';
 import type {NativeTarget} from './native-app.js';
 
@@ -61,6 +62,8 @@ export interface GeminiFileWake {
   folder: string;
   sha256: string;
   since: number;
+  /** The Log lines this edit added. */
+  news?: MeetingNews[];
 }
 
 export const geminiFileWakeText = (w: Pick<GeminiFileWake, 'file' | 'sha256'>) =>
@@ -70,6 +73,8 @@ interface WatchedFileState {
   sig: string;
   fullSha256: string;
   nonGeminiSha256: string;
+  /** Marks of the Log lines already seen. */
+  lines?: string[];
 }
 
 interface WatchState {
@@ -135,13 +140,14 @@ export class GeminiFileWatch {
       const read = readRegularFile(file);
       if (!read || read.sig !== sig) continue;
 
-      const hashes = hashMeetingContent(read.text);
+      const hashes = hashMeetingContent(read.text), {lines, news} = meetingNews(read.text, before?.lines);
       if (before && hashes.nonGeminiSha256 !== before.nonGeminiSha256) {
         const existing = next.pending.find(p => p.file === file);
         if (existing) {
           existing.title = target.title;
           existing.folder = target.folder;
           existing.sha256 = hashes.fullSha256;
+          existing.news = [...existing.news ?? [], ...news];
         } else {
           next.pending.push({
             event: randomUUID(),
@@ -150,11 +156,12 @@ export class GeminiFileWatch {
             folder: target.folder,
             sha256: hashes.fullSha256,
             since: now,
+            news,
           });
         }
       }
 
-      next.files[file] = {sig, ...hashes};
+      next.files[file] = {sig, ...hashes, lines};
       this.changedAt.delete(file);
       dirty = true;
     }

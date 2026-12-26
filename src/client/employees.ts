@@ -1,4 +1,5 @@
 // One job for an employee (ChatGPT web, Gemini web, Gemini app); resolves with its answer.
+import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { askChatGPT, buildPrompt, waitChatGPT } from "./chatgpt-ask.js";
 import { appTaskFolder, askGeminiApp } from "./gemini-app-ask.js";
@@ -31,17 +32,17 @@ export function withTool(prompt: string, tool?: string): string {
   return `@${name}\n${prompt}`;
 }
 
-export async function runJob(who: string, job: Job, o: { registryUrl: string; caller: string; cwd: string; waitMs?: number }): Promise<string> {
+export async function runJob(who: string, job: Job, o: { registryUrl: string; caller: string; cwd: string; project?: string; waitMs?: number }): Promise<string> {
   const employee = EMPLOYEES[who], waitMs = o.waitMs ?? employee.minutes * 60_000;
   if (employee.is === "gemini-app") {
     const prompt = buildPrompt(job.prompt, job.files);
-    const folder = appTaskFolder({ folder: job.folder, cwd: o.cwd, prompt: job.prompt });
+    const folder = appTaskFolder({ folder: job.folder ?? o.project, cwd: o.cwd, prompt: job.prompt });
     return (await askGeminiApp({ folder, prompt, edit: job.edit, model: "Helium", timeoutMs: waitMs })).reply;
   }
   const chatgpt = employee.is === "chatgpt", prompt = buildPrompt(withTool(job.prompt, chatgpt ? job.tool : undefined), job.files);
   const ask = chatgpt
-    ? await askChatGPT(o.registryUrl, o.caller, prompt, job.thread)
-    : await askGeminiChat({ prompt, thread: job.thread ?? `${basename(o.cwd)} ${Date.now().toString(36)}` });
+    ? await askChatGPT(o.registryUrl, o.caller, prompt, job.thread, undefined, o.project)
+    : await askGeminiChat({ prompt, thread: job.thread ?? `${basename(o.project ?? o.cwd)} ${randomUUID().slice(0, 8)}`, ...(o.project ? { project: o.project } : {}) });
   const got = chatgpt ? await waitChatGPT(o.registryUrl, ask, waitMs) : await waitGeminiChat(ask, waitMs);
   if (got.state === "answered") return got.reply;
   if (got.state === "failed") throw new Error(got.error);

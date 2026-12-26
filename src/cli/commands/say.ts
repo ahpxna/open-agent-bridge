@@ -41,11 +41,13 @@ function minutes(value: string | boolean | undefined, fallback: number): number 
 async function giveJobs(who: string, jobs: string[], o: SayOptions): Promise<void> {
   const caller = process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || "shell";
   if (o.thread && jobs.length > 1) throw new Error("--thread continues one chat; with --each every job gets its own.");
+  const project = o.project ? namedProject(o.project) : undefined;
+  if (o.project && !project) throw new Error(`No project "${o.project}".`);
   await Promise.all(jobs.map(async (prompt, i) => {
     const head = jobs.length > 1 ? `### ${i + 1}/${jobs.length}\n` : "";
     try {
       const answer = await runJob(who, { prompt, files: o.file, thread: o.thread, tool: o.tool, folder: o.folder, edit: o.edit },
-        { registryUrl: o.registryUrl, caller: caller.slice(0, 64), cwd: process.cwd(), ...(o.wait ? { waitMs: minutes(o.wait, EMPLOYEES[who].minutes) } : {}) });
+        { registryUrl: o.registryUrl, caller: caller.slice(0, 64), cwd: process.cwd(), project, ...(o.wait ? { waitMs: minutes(o.wait, EMPLOYEES[who].minutes) } : {}) });
       console.log(head + answer);
     } catch (error) {
       console.error(`${head}${who}: ${shellError(error)}`);
@@ -86,7 +88,7 @@ export function registerSayCommand(program: Command): void {
     .description("Send a message to another coding chat, or give a job to an employee and get its answer")
     .option("--wait [minutes]", "Stay until the answer is here and print it (coding chats: 30; employees always wait)")
     .option("--fyi", "Coding chat: no answer needed")
-    .option("-p, --project <name>", "Coding chat: the project <who> belongs to (default: this folder)")
+    .option("-p, --project <name>", "The project <who> belongs to, or the job is about (default: this folder)")
     .option("--each", "Employee: every quoted argument is a job of its own, all run at once")
     .option("-t, --thread <name>", "Employee: continue this chat (default: a new one per job)")
     .option("-f, --file <path>", "Employee: add a file's text (repeatable)", (v: string, a: string[]) => [...a, v], [])
@@ -98,6 +100,7 @@ export function registerSayCommand(program: Command): void {
     .addHelpText("after", `
 <who> for a coding chat: chair, claude, codex, codex-cli, gemini, a project name, or a chat id (its start is enough).
 <who> for an employee: gpt (ChatGPT), gem (Gemini web), gem-app (Gemini app, works in a folder).
+An employee is told the project, its GitHub repo and branch by itself: write only the job.
 Message "-" reads stdin.
 
 Examples:

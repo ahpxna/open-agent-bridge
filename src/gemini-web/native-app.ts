@@ -1,11 +1,11 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync} from 'node:fs';
-import {workerStatusPath, type WorkerStatus} from './worker-status.js';
 import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import {NativeWorkflow} from './native-workflow.js';
 import {GeminiFileWatch, geminiFileWakeText, hasActiveMeetingWaiter, type GeminiFileWake} from './gemini-file-watch.js';
+import {newsNotice} from './meeting-news.js';
 import {tryUiLock} from './ui-lock.js';
 import {DEFAULT_OVERSIGHT_SILENCE_MS, type GeminiWebStore, type StuckCause, type WebJob} from './store.js';
 import {eventStep, messageContext, tracedDriver, withEventContext, writeEvent} from '../shared/events.js';
@@ -908,23 +908,18 @@ export class NativeAppCoordinator {
     this.fileWatch ??= new GeminiFileWatch(this.opts.statePath + '.gemini-file-watch.json', settleMs, 15_000, this.now);
     this.fileWatch.scan(routes);
     if (!this.fileWatch.pending().length) return;
-    if (!uiWake) { await this.noticeGeminiMeetings(); return; }
+    if (!uiWake) { await this.noticeMeetings(); return; }
     await this.locked('gemini-relay meeting wake', () => this.wakeGeminiMeetingsLocked());
   }
-  /** One passive notification per change, skipped while a Gemini chat already waits on that file. */
-  private async noticeGeminiMeetings(): Promise<void> {
-    const watch = this.fileWatch!, dir = dirname(this.opts.statePath);
-    // While Gemini is out (quota/outage) its work goes to ChatGPT, so the notice names ChatGPT.
-    let geminiOut = false;
-    try { geminiOut = (JSON.parse(readFileSync(workerStatusPath(this.opts.statePath), 'utf8')) as WorkerStatus).providers?.gemini?.state !== 'ok'; } catch { /* no status: notify */ }
+  /** One passive notification per change: who wrote to whom, and what. */
+  private async noticeMeetings(): Promise<void> {
+    const watch = this.fileWatch!;
     for (const w of watch.pending()) {
       watch.done(w);
-      let real = w.file;
-      try { real = realpathSync(w.file); } catch { /* gone: notify with the watched path */ }
-      if (watch.expired(w) || hasActiveMeetingWaiter(dir, real, this.now())) continue;
-      const body = `${w.title}: gemini.md có việc mới (${w.sha256.slice(0, 8)})`.replace(/["\\\r\n]/g, ' ');
-      await new Promise<void>(res => execFile('/usr/bin/osascript', ['-e', `display notification "${body}" with title "Agent Bridge → ${geminiOut ? 'ChatGPT' : 'Gemini'}"`], {timeout: 10_000}, () => res()));
-      writeEvent({component: 'gemini_native', step: 'meeting_wake', event: 'notified', outcome: 'ok', error_code: null, message: `${w.title} (${w.file}): notification only`});
+      const notice = watch.expired(w) ? undefined : newsNotice(w.title, w.news ?? []);
+      if (!notice) continue;
+      await new Promise<void>(res => execFile('/usr/bin/osascript', ['-e', 'on run a', '-e', 'display notification (item 2 of a) with title (item 1 of a)', '-e', 'end run', notice.title, notice.body], {timeout: 10_000}, () => res()));
+      writeEvent({component: 'gemini_native', step: 'meeting_notice', event: 'notified', outcome: 'ok', error_code: null, message: `${notice.title} (${w.file})`});
     }
   }
   private async wakeGeminiMeetingsLocked(): Promise<void> {

@@ -7,7 +7,7 @@ import {basename, dirname, join, resolve} from 'node:path';
 import {CODEX_MAX_OUTAGE_MS, codexLiveRateLimits, codexLoginStamp, codexReadingReset, latestCodexRateReading, type CodexRateReading} from './codex-quota.js';
 import {canonicalCodexHome, configuredCodexHomes, defaultCodexTwin, linkCodexTwin, twinProvider, twinTitle, validateCodexTwinHome, type CodexTwin} from './codex-twins.js';
 import {codexResetAt} from './dispatcher.js';
-import {findRollout, firstLine, writeCodexHandoff} from './codex-handoff.js';
+import {findExactRollout, findRollout, firstLine, writeCodexHandoff} from './codex-handoff.js';
 import {FEW_TESTS, NativeWorkflow} from './native-workflow.js';
 import {repositoryRoot} from './session-router.js';
 import {RegistryClient} from '../client/registry-client.js';
@@ -129,7 +129,7 @@ function checkedResume(r:CodexResume):CodexResume{
 }
 function verifiedRollout(thread:string,cwd:string,home:string):boolean{
   try{
-    const rollout=UUID_RE.test(thread)?findRollout(thread,home):null;
+    const rollout=UUID_RE.test(thread)?findRollout(thread,home)??findExactRollout(thread,home):null;
     const meta=rollout?JSON.parse(firstLine(rollout))?.payload:null;
     return meta?.id===thread&&typeof meta.cwd==='string'&&canonicalCodexHome(meta.cwd)===cwd;
   }catch{return false;}
@@ -377,6 +377,24 @@ export class CodexResumeQueue {
       if(previous)id=previous.id;
     }
     this.db.prepare("INSERT INTO codex_resumes(id,thread,home,due,body,state,pid,log,created,lane_key) VALUES(?,?,?,?,?,'pending',NULL,NULL,?,?) ON CONFLICT(id) DO UPDATE SET thread=excluded.thread,due=excluded.due,body=excluded.body,state='pending',pid=NULL,log=NULL,created=excluded.created,lane_key=excluded.lane_key WHERE codex_resumes.state IN ('cancelled','failed','stopped')").run(id,r.thread,r.home,r.due,JSON.stringify(r),Date.now(),r.laneKey??null);return id;
+  }
+  /** Keeps a long outage's continuation without scheduling it: Claude may take the work over, and
+   * only naming this chat (continueNow) starts it again. */
+  park(r:CodexResume):void{
+    const id=this.enqueue(r);
+    this.db.prepare("UPDATE codex_resumes SET state='stopped' WHERE id=? AND state='pending'").run(id);
+  }
+  /** After an account switch: this home's waiting chats run at the relay's next pass. A named chat
+   * runs alone, also when a long outage had stopped it (its newest entry). */
+  continueNow(home:string,thread?:string,now=Date.now()):{thread:string;cwd:string}[]{
+    const rows=this.list().filter(row=>canonicalCodexHome(row.home)===canonicalCodexHome(home)&&(!thread||row.thread===thread));
+    const waiting=rows.filter(row=>row.state==='pending'),stopped=rows.filter(row=>row.state==='stopped').at(-1);
+    const picked=waiting.length?waiting:thread&&stopped&&!rows.some(row=>row.state==='launching'||row.state==='running')?[stopped]:[];
+    return picked.flatMap(row=>{
+      const r={...JSON.parse(row.body) as CodexResume,due:now};
+      const changed=this.db.prepare("UPDATE codex_resumes SET state='pending',due=?,body=?,pid=NULL WHERE id=? AND state=?").run(now,JSON.stringify(r),row.id,row.state).changes;
+      return changed?[{thread:row.thread,cwd:r.cwd}]:[];
+    });
   }
   /** Pending quota recovery owns no writer. It must not prevent a wake into the live app. */
   held(thread:string,scope?:CodexResumeScope):boolean{
@@ -629,11 +647,18 @@ export async function runCodex(argv:string[],o:CodexRunOptions={}):Promise<numbe
     if(due&&thread&&/^[0-9a-f-]{36}$/i.test(thread)){
       const q=new CodexResumeQueue(statePath);
       try{q.enqueue({thread,cwd:runCwd,home,codexTwin:twin,binary,args:codexResumeArgs(execArgs,thread),env,due,identity,reason:limit,laneKey,taskId});}finally{q.close();}
-      const notice=`${who} chat ${thread} resumes automatically at ${new Date(due).toISOString()} on the same account; progress file ${progressFile}`;
+      const notice=`${who} chat ${thread} resumes automatically at ${new Date(due).toISOString()} on the same account; progress file ${progressFile}; sooner on another account: oab codex switch --continue ${thread}`;
       process.stdout.write(`\nAgent Bridge: ${notice}.\n`);
       recordCodexStop(statePath,reporter,twin,limit,notice,now);return code;
     }
     let handoffPath='';
+    if(thread&&UUID_RE.test(thread)){
+      const q=new CodexResumeQueue(statePath);
+      try{q.park({thread,cwd:runCwd,home,codexTwin:twin,binary,args:codexResumeArgs(execArgs,thread),env,due:now()+CODEX_MAX_OUTAGE_MS,identity,reason:limit,laneKey,taskId});}
+      catch(e){process.stderr.write(`oab codex run: could not keep the chat for a later account switch: ${e instanceof Error?e.message:String(e)}\n`);}
+      finally{q.close();}
+      process.stdout.write(`\nAgent Bridge: to continue this same chat on another account: oab codex switch --continue ${thread}\n`);
+    }
     try{
       const h=writeCodexHandoff({reason:`${who}: ${limit}`,runtimeDir,cwd:runCwd,thread:thread??undefined,since:thread?start:undefined,progressFile,now:now(),home});
       handoffPath=h.path;process.stdout.write(`\n${h.text}\n(Saved as ${h.path})\n`);

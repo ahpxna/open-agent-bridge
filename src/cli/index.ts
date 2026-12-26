@@ -36,6 +36,7 @@ const MODULES: Array<[string[], Loader]> = [
   [["health"], async () => (await import("./commands/health.js")).registerHealthCommand],
   [["say", "inbox", "reply"], async () => (await import("./commands/say.js")).registerSayCommand],
   [["chair"], async () => (await import("./commands/chair.js")).registerChairCommand],
+  [["rules"], async () => (await import("./commands/rules.js")).registerRulesCommand],
   [["ask"], async () => (await import("./commands/ask.js")).registerAskCommand],
   [["gpt"], async () => (await import("./commands/gpt.js")).registerGptCommand],
   [["gem"], async () => (await import("./commands/gem.js")).registerGemCommand],
@@ -78,5 +79,10 @@ const asked = process.argv[2];
 if (asked && !asked.startsWith("-")) process.title = `AgentBridge ${asked}`;
 const own = asked && !asked.startsWith("-") ? MODULES.find(([names]) => names.includes(asked)) : undefined;
 for (const [, load] of own ? [own] : MODULES) (await load())(program);
+
+if (asked && asked !== "mcp" && process.env.CODEX_THREAD_ID) {
+  const note = (await import("../shared/bridge-rules.js")).rulesNoteForCodex(process.env.CODEX_THREAD_ID);
+  if (note) process.stderr.write(`${note}\n`);
+}
 
 program.parse(process.argv);

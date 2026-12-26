@@ -1,3 +1,4 @@
+import {syncBridgeRules} from '../../shared/bridge-rules.js';
 import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -21,6 +22,13 @@ import { launchCodexSwitchPrompt } from '../../gemini-web/codex-accounts.js';
 import { appDriver, IdleGate, NativeAppCoordinator, screenLocked, userAway, type GeminiDriver } from '../../gemini-web/native-app.js';
 import { takeOver, giveBack, listHolds } from '../../gemini-web/takeover.js';
 
+let rulesProblem='';
+function shareBridgeRules(){
+  const r=syncBridgeRules(),problem=r.state==='conflict'?r.reason??'':'';
+  if(problem&&problem!==rulesProblem)console.error(`[Bridge rules] not shared: ${problem}`);
+  if(r.state==='published')console.log(`[Bridge rules] shared with ${r.updated.length} files and ${r.chats} Claude chats`);
+  rulesProblem=problem;
+}
 export function registerGeminiWebCommand(program: Command): void {
   const group = program.command('gemini-web').description('Durable relay for an existing Gemini web chat (approved browser worker required)')
     .option('--state <path>', 'SQLite state path', resolve(homedir(), '.open-agent-bridge/gemini-web.sqlite'));
@@ -120,7 +128,7 @@ export function registerGeminiWebCommand(program: Command): void {
       // Its own per-repo session file: the gateway's AppOS repo reviews may run at the same time.
       const reviewRunner = o.claudeReviewer ? claudeRepoRunner(o.claudeBinary, new ReviewSessions(homedir(), join(dirname(statePath),'claude-reviewer-sessions.json')), 150_000, {name:'Bridge independent review'}) : undefined;
       const relay = new GeminiWebRelay(s, {registryUrl:o.registryUrl, agentId:o.agentId, identity:o.identity,
-        allowLocalClients:!!o.allowLocalClients, allowedSenders:o.allowSender.split(',').map((v:string)=>v.trim()).filter(Boolean), projectPath:process.cwd(),statePath,codexBinary:o.codexBinary,onCodexOutage:()=>launchCodexSwitchPrompt(o.codexBinary),reviewRunner});
+        allowLocalClients:!!o.allowLocalClients, allowedSenders:o.allowSender.split(',').map((v:string)=>v.trim()).filter(Boolean), projectPath:process.cwd(),statePath,codexBinary:o.codexBinary,onCodexOutage:()=>launchCodexSwitchPrompt(o.codexBinary),onSweep:shareBridgeRules,reviewRunner});
       if (o.routeSessions && !o.workerGuide) throw new Error('--worker-guide is required with --route-sessions');
       const journal = o.routeSessions ? new DeliveryJournal(statePath+'.dispatch.sqlite') : undefined;
       const router = journal ? new SessionRouter(statePath+'.routes.sqlite',localThreads(o.codexBinary)) : undefined;

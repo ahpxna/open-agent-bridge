@@ -1,7 +1,7 @@
 import { ChannelTransport } from '../client/channel-transport.js';
 import { RegistryClient } from '../client/registry-client.js';
 import type { AgentRegistration, ChannelMessage } from '../types/messages.js';
-import {appendFileSync, realpathSync, statSync} from 'node:fs';
+import {existsSync, appendFileSync, realpathSync, statSync} from 'node:fs';
 import {dirname, join, sep} from 'node:path';
 import {digest, NativeWorkflow, type AvailabilityNotice} from './native-workflow.js';
 import {codexAllowed, codexPolicyLoader, type CodexPolicy, type CodexPolicyLoader} from './codex-policy.js';
@@ -29,6 +29,8 @@ export interface RelayOptions {
   registryUrl: string; agentId: string; identity: string; allowedSenders: string[]; allowLocalClients?: boolean; projectPath: string; statePath?:string; codexBinary?:string;
   /** Called once per new Codex quota outage, after the chats are told (the CLI shows the account-switch prompt). */
   onCodexOutage?:(n:AvailabilityNotice)=>void;
+  /** Called with each once-a-minute sweep. */
+  onSweep?:()=>void;
   /** Enables the independent Claude reviewer for Codex quota outages (claude-reviewer.ts). */
   reviewRunner?:AgentRunner; reviewer?:ReviewerOptions;
 }
@@ -197,6 +199,7 @@ export class GeminiWebRelay {
     const chairOfRoom = (file: string) => {const project = dirname(file); return Object.hasOwn(company.projectChairs, project) ? company.projectChairs[project] : undefined;};
     try {
       for (const file of new Set([...candidates, ...bell.files(o.identity)])) {
+        if (!existsSync(file)) continue; // the project or its room was removed
         try {bell.scan(file, o.identity);} catch (error) {console.error('[company bell] ' + String(error));}
       }
       const events = bell.pending(o.identity);
@@ -467,7 +470,7 @@ export class GeminiWebRelay {
         if(!o.codexBinary||!native.codexQuotaRecorded(p))this.codexAskAt[p]=0;
         else if(Date.now()>=this.codexAskAt[p]){this.codexAskAt[p]=native.codexLiveCheck(await codexLiveRateLimits(o.codexBinary,20_000,{home:native.codexHomeOf(p)}),p);swept=true;}
       }
-      if(this.codexSweptAt===undefined||Date.now()-this.codexSweptAt>=60_000){native.availabilitySweep();native.codexReadingOutage(o.identity);native.codexReadingOutage(o.identity,'codex-cli');this.codexSweptAt=Date.now();swept=true;}
+      if(this.codexSweptAt===undefined||Date.now()-this.codexSweptAt>=60_000){native.availabilitySweep();native.codexReadingOutage(o.identity);native.codexReadingOutage(o.identity,'codex-cli');this.codexSweptAt=Date.now();swept=true;try{o.onSweep?.();}catch(e){console.error(`[Gemini web] sweep task failed: ${String(e)}`);}}
       const notices=native.availabilityNotices();
       if(notices.length){const clients=await this.registry.listAgents(),policy=this.codexPolicy();
         for(const n of notices){

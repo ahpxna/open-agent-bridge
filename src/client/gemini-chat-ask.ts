@@ -2,6 +2,7 @@ import {request} from 'node:http';
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {asker} from './chats.js';
+import {withBrief} from './project-brief.js';
 import type {ChatGPTPoll} from './chatgpt-ask.js';
 
 export interface GeminiChatInput { prompt: string; thread: string; chatUrl?: string; code?: string; boss?: string; project?: string }
@@ -36,7 +37,8 @@ function rpc<T>(path: string, body: object, stateDir?: string): Promise<T> {
 }
 
 export function askGeminiChat(input: GeminiChatInput, stateDir?: string): Promise<GeminiChatAsk> {
-  return rpc('/ask', {...asker(), ...input}, stateDir);
+  const prompt = withBrief(`gemini:${input.chatUrl ?? input.thread}`, input.prompt, input.project ?? process.cwd());
+  return rpc('/ask', {...asker(), ...input, prompt}, stateDir);
 }
 export function pollGeminiChat(ask: Pick<GeminiChatAsk, 'conversationId' | 'messageId'>, stateDir?: string): Promise<GeminiChatPoll> {
   return rpc('/poll', ask, stateDir);

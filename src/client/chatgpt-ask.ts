@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ChannelMessage } from "../types/messages.js";
+import { withBrief } from "./project-brief.js";
 
 /** Ask the background ChatGPT peer one question over the local registry and read only its answer.
  * The sender is a pseudo agent (never a chat), so the reply is not injected into any chat. */
-export const CHATGPT_MAX_PROMPT = 89_000;
+export const CHATGPT_MAX_PROMPT = 88_000;
 const SECRET_PATH = /(^|\/)(\.env[^/]*|\.ssh|\.aws|\.gnupg|secrets?|credentials?[^/]*|auth\.json|oauth_creds\.json|[^/]*\.(pem|key|p12))(\/|$)/i;
 
 export interface ChatGPTAsk { conversationId: string; messageId: string; peer: string }
@@ -35,7 +36,7 @@ export function buildPrompt(prompt: string, files: string[] = []): string {
 }
 
 export async function askChatGPT(registryUrl: string, caller: string, content: string, thread?: string, chatUrl?: string,
-  project = projectOf(process.cwd())): Promise<ChatGPTAsk> {
+  project?: string): Promise<ChatGPTAsk> {
   const peer = await chatgptPeer(registryUrl);
   const from = `cli-gpt-${caller}`.slice(0, 120);
   const slug = thread?.trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -44,8 +45,8 @@ export async function askChatGPT(registryUrl: string, caller: string, content: s
   const res = await fetch(`${registryUrl}/channel/messages`, {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ conversationId, messageId, fromAgentId: from, fromAgentName: from, toAgentId: peer,
-      kind: "chat", content, expectsResponse: true, identity: process.env.AGENT_BRIDGE_IDENTITY ?? "global",
-      meta: { project, ...(chatUrl ? { chatUrl } : {}) } }),
+      kind: "chat", content: withBrief(conversationId, content, project ?? process.cwd()), expectsResponse: true, identity: process.env.AGENT_BRIDGE_IDENTITY ?? "global",
+      meta: { project: project ?? projectOf(process.cwd()), ...(chatUrl ? { chatUrl } : {}) } }),
   });
   if (!res.ok) throw new Error(`registry refused the message (${res.status})`);
   return { conversationId, messageId, peer };

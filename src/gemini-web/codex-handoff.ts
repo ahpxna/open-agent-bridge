@@ -1,6 +1,7 @@
 import {execFileSync} from 'node:child_process';
 import {chmodSync, closeSync, existsSync, mkdirSync, openSync, opendirSync, lstatSync, readdirSync, readFileSync, readSync, statSync, writeFileSync} from 'node:fs';
 import {join, relative} from 'node:path';
+import {constants as zlib, zstdDecompressSync} from 'node:zlib';
 import {codexHome} from './codex-quota.js';
 
 /** What a Codex run did, read from its own rollout, so another worker continues it without redoing it. */
@@ -15,14 +16,25 @@ const dayDirs=(root:string,days:number)=>{
   for(let i=0;i<days;i++){const d=new Date(Date.now()-i*86_400_000);out.push(join(root,String(d.getFullYear()),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')));}
   return out;
 };
+// Codex compresses idle rollouts to rollout-….jsonl.zst.
+const isRollout=(f:string)=>/^rollout-.*\.jsonl(\.zst)?$/.test(f);
+const rolloutOf=(f:string,thread:string)=>f.endsWith(`-${thread}.jsonl`)||f.endsWith(`-${thread}.jsonl.zst`);
 const rollouts=(home:string,days=14)=>dayDirs(join(home,'sessions'),days).flatMap(dir=>{
-  try{return readdirSync(dir).filter(f=>f.startsWith('rollout-')&&f.endsWith('.jsonl')).map(f=>join(dir,f));}catch{return [];}
+  try{return readdirSync(dir).filter(isRollout).map(f=>join(dir,f));}catch{return [];}
 });
 /** The first line of a file, reading only as far as its first newline (a rollout's session
  * record), instead of the whole rollout, which grows to tens of MB. */
 export function firstLine(path:string,max=8<<20):string{
   const fd=openSync(path,'r');
   try{
+    if(path.endsWith('.zst')){
+      // A prefix of the compressed file holds the first line; read more only when it does not.
+      for(let want=64<<10;;want*=4){
+        const raw=Buffer.alloc(Math.min(want,max)),n=readSync(fd,raw,0,raw.length,0);
+        const out=zstdDecompressSync(raw.subarray(0,n),{finishFlush:zlib.ZSTD_e_flush}),nl=out.indexOf(10);
+        if(nl>=0||n<want||want>=max)return out.subarray(0,nl>=0?nl:out.length).toString('utf8');
+      }
+    }
     const chunks:Buffer[]=[];let size=0;
     for(;;){
       const buf=Buffer.allocUnsafe(64<<10),n=readSync(fd,buf,0,buf.length,size);
@@ -37,7 +49,7 @@ export function firstLine(path:string,max=8<<20):string{
 }
 /** The rollout file of an existing Codex chat (its file name ends with the thread id). */
 export function findRollout(thread:string,home=codexHome()):string|null{
-  const hits=rollouts(home).filter(f=>f.endsWith(`-${thread}.jsonl`));
+  const hits=rollouts(home).filter(f=>rolloutOf(f,thread));
   return hits.sort((a,b)=>statSync(b).mtimeMs-statSync(a).mtimeMs)[0]??null;
 }
 /** Provenance lookup, separate from the recent handoff fast path. Inspect only
@@ -63,9 +75,11 @@ export function findExactRollout(thread:string,home:string):string|null{
           if(!(depth===0?/^\d{4}$/:/^\d{2}$/).test(entry.name))continue;
           if(!entry.isDirectory()||entry.isSymbolicLink())throw Error('Invalid rollout date directory');
           walk(path,depth+1);
-        }else if(entry.name.startsWith('rollout-')&&entry.name.endsWith(`-${thread}.jsonl`)){
-          if(!entry.isFile()||entry.isSymbolicLink()||hit)throw Error('Ambiguous exact rollout');
-          hit=path;
+        }else if(isRollout(entry.name)&&rolloutOf(entry.name,thread)){
+          // The same rollout may exist plain and compressed while Codex converts it.
+          const plain=(p:string)=>p.replace(/\.zst$/,'');
+          if(!entry.isFile()||entry.isSymbolicLink()||(hit&&(hit===path||plain(hit)!==plain(path))))throw Error('Ambiguous exact rollout');
+          hit=plain(path)===path?path:hit??path;
         }
       }
     }finally{entries.closeSync();}
@@ -84,7 +98,7 @@ const text=(content:unknown):string=>Array.isArray(content)?content.map(c=>typeo
 const clip=(s:string,n:number)=>{const t=s.replace(/\s+/g,' ').trim();return t.length>n?t.slice(0,n-1)+'…':t;};
 /** Reads the run that starts at `since` (default: the chat's last user turn) from a rollout. */
 export function readRollout(path:string,since?:number):CodexRunTrace{
-  const records=readFileSync(path,'utf8').split('\n').flatMap(l=>{try{return l?[JSON.parse(l)]:[];}catch{return [];}});
+  const raw=readFileSync(path),records=(path.endsWith('.zst')?zstdDecompressSync(raw):raw).toString('utf8').split('\n').flatMap(l=>{try{return l?[JSON.parse(l)]:[];}catch{return [];}});
   const trace:CodexRunTrace={thread:null,cwd:null,objective:null,filesChanged:[],commands:[],lastMessages:[],aborted:null};
   const meta=records.find(r=>r.type==='session_meta')?.payload;
   trace.thread=typeof meta?.id==='string'?meta.id:null;trace.cwd=typeof meta?.cwd==='string'?meta.cwd:null;
