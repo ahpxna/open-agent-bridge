@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useControlStore } from "@/stores/control";
+import CodexAccountDialog from "@/components/company/CodexAccountDialog.vue";
+import type { CodexTwin } from "@/components/company/office";
 
 const props = defineProps<{ section: string }>();
 const api = useControlStore();
@@ -13,7 +15,7 @@ const title = computed(() => sections.find(s => s.id === props.section)?.title ?
 const data = ref<any>(null), history = ref<any[]>([]), detail = ref<any>(null), notice = ref("");
 const project = ref(""), scope = ref("all"), worker = ref("gemini"), reason = ref("quota"), evidence = ref("");
 const expires = ref(""), minutes = ref(120), message = ref(""), selectedChat = ref("");
-const outageChat = ref("");
+const outageChat = ref(""), accountTwin = ref<CodexTwin | null>(null);
 const fileId = ref(""), file = ref<any>(null), content = ref(""), ledger = ref<any[]>([]), ledgerPath = ref("");
 const routeEdit = ref(""), pairThread = ref(""), selectedPair = ref<any>(null);
 const argumentsText = ref(""), service = ref<any>(null), logs = ref<any[]>([]), models = ref<any>(null);
@@ -131,8 +133,10 @@ watch(() => props.section, () => {
           <label>Số phút<input v-model.number="minutes" type="number" min="1" max="1440"></label>
           <div class="actions"><button @click="mutate('/workers/hold', { scope, minutes, action: 'hold' }, 'Giữ pipeline và ngắt lượt Codex đang chạy trong phạm vi đã chọn?')">Giữ</button>
           <button @click="mutate('/workers/hold', { scope, action: 'release' })">Tiếp tục</button></div><pre>{{ pretty(data.holds) }}</pre>
-          <h2>Tài khoản và quota</h2><button @click="mutate('/workers/quota', {})">Đọc quota mới</button>
-          <pre>{{ pretty({ taiKhoanCodex: data.codexAccounts, quotaCodex: data.codexReading, antigravity: data.antigravity }) }}</pre>
+          <h2>Tài khoản và quota</h2><div class="actions"><button @click="accountTwin = 'desktop'">Đổi tài khoản app Codex</button>
+          <button @click="accountTwin = 'cli'">Đổi tài khoản Codex CLI</button><button @click="mutate('/workers/quota', {})">Đọc quota mới</button></div>
+          <CodexAccountDialog v-if="accountTwin" :twin="accountTwin" @close="accountTwin = null; run(load)" />
+          <pre>{{ pretty({ quotaCodexApp: data.codexReading, quotaCodexCli: data.codexCliReading, antigravity: data.antigravity }) }}</pre>
           <pre v-if="detail">{{ pretty(detail) }}</pre>
         </section></div>
       </template>

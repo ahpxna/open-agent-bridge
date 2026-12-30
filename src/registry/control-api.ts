@@ -23,7 +23,10 @@ import {requestGeminiWake} from '../gemini-web/gemini-web-wake.js';
 import {readCompany} from '../gemini-web/company-roster.js';
 import {askChatGPT, buildPrompt} from '../client/chatgpt-ask.js';
 import {askGeminiChat} from '../client/gemini-chat-ask.js';
-import {savedCodexAccounts, codexAccountQuotas} from '../gemini-web/codex-accounts.js';
+import {savedCodexAccounts, codexAccountQuotas, codexAppRunning, restartCodexApp, saveActiveCodexAccount, switchCodexAccount} from '../gemini-web/codex-accounts.js';
+import {switchAndContinue} from '../gemini-web/codex-continue.js';
+import {CodexResumeQueue} from '../gemini-web/codex-run.js';
+import {defaultCodexBinary} from '../gemini-web/codex-app-server.js';
 import {latestCodexRateReading, codexLiveRateLimits, cachedCodexLiveRateLimits} from '../gemini-web/codex-quota.js';
 import {readAgyUsageCache, fetchAgyUsage, findAgyBinary} from '../gemini-web/antigravity-run.js';
 import {RegistryClient} from '../client/registry-client.js';
@@ -40,6 +43,7 @@ export interface ControlOptions {
   clients?: () => Promise<AgentRegistration[]>; post?: (message: ChannelMessage) => Promise<unknown>;
   exec?: ControlExec; schedule?: ServiceSchedule;
   quota?: () => Promise<unknown>; gatewayModels?: () => Promise<unknown>;
+  codexSwitch?: {account: typeof switchCodexAccount; andContinue: typeof switchAndContinue};
 }
 const text = z.string().trim().min(1).max(4000);
 const provider = z.enum(['gemini', 'codex', 'claude', 'antigravity']);
@@ -148,7 +152,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
   });
   write('/workers/quota', () => journal.run('quota', 'workers', readAgyUsageCache(join(runtime, 'antigravity-usage.json')), false, async () => {
     if (options.quota) return options.quota();
-    const binary = process.env.OAB_CODEX_BINARY ?? 'codex', agy = findAgyBinary(), homes = safeCodexHomes();
+    const binary = defaultCodexBinary(), agy = findAgyBinary(), homes = safeCodexHomes();
     const [codex, codexCli, accounts, cliAccounts, antigravity] = await Promise.all([
       codexLiveRateLimits(binary, 20_000, {home: homes.desktop}),
       codexLiveRateLimits(binary, 20_000, {home: homes.cli}),
@@ -158,6 +162,37 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     ]);
     return {codex, codexCli, accounts, cliAccounts, antigravity};
   }, () => readAgyUsageCache(join(runtime, 'antigravity-usage.json'))));
+  const twinInput = z.enum(['desktop', 'cli']);
+  const resumes = <T>(use: (q: CodexResumeQueue) => T) => { const q = new CodexResumeQueue(statePath); try { return use(q); } finally { q.close(); } };
+  // A write: it starts Codex on each saved login, so it must not overlap a switch.
+  write('/codex/accounts', async req => {
+    const twin = twinInput.parse(req.body.twin), codexHome = safeCodexHomes()[twin], binary = defaultCodexBinary();
+    const active = await saveActiveCodexAccount(binary, codexHome);
+    const accounts = (await codexAccountQuotas(binary, codexHome)).map(q => ({id: q.account.id, email: q.account.email, plan: q.account.plan, reading: q.reading}));
+    return {active: active?.id ?? null, accounts, appRunning: twin === 'desktop' && await codexAppRunning(),
+      waiting: resumes(q => q.list().filter(r => r.state === 'pending' && r.home === codexHome).length)};
+  });
+  write('/codex/switch', req => {
+    confirm(req);
+    const input = z.object({twin: twinInput, account: text.max(256), chat: z.string().uuid().optional(), confirm: z.literal(true)}).parse(req.body);
+    const {account, andContinue} = options.codexSwitch ?? {account: switchCodexAccount, andContinue: switchAndContinue};
+    const binary = defaultCodexBinary(), codexHome = safeCodexHomes()[input.twin];
+    return journal.run('codex-account', input.twin, null, false, async () => {
+      const done = input.chat ? await andContinue({binary, statePath, email: input.account, chat: input.chat, twin: input.twin, terminal: false}) : null;
+      const r = done?.account ?? await account(binary, input.account, codexHome);
+      return {switched: r.switched, reason: r.reason, email: r.to?.email ?? null,
+        opened: done?.opened ?? null, command: done?.command ?? null, background: done?.background.length ?? 0};
+    }, () => ({account: input.account, chat: input.chat}));
+  });
+  write('/codex/continue', req => {
+    confirm(req);
+    const twin = twinInput.parse(req.body.twin);
+    return journal.run('codex-continue', twin, null, false, () => resumes(q => q.continueNow(safeCodexHomes()[twin]).length), () => null);
+  });
+  write('/codex/restart-app', req => {
+    confirm(req);
+    return journal.run('codex-restart-app', 'desktop', null, false, restartCodexApp, () => null);
+  });
   get('/jobs', req => ({plans: native.userPlans().filter(p => !req.query.project || p.route.project === req.query.project).map(planView),
     jobs: jobs.list().map(j => jobView(j.id)).filter(j => !req.query.project || j.project === req.query.project)}));
   write('/jobs/:id/clarify', req => {
@@ -379,7 +414,7 @@ export function mountControlApi(app: Express, options: ControlOptions = {}) {
     // Kick off non-blocking realtime quota refresh when cache is absent or older than 90s
     // (skip when options.quota is injected in unit tests so tests stay fast and isolated).
     if (!options.quota) {
-      const binary = process.env.OAB_CODEX_BINARY ?? 'codex';
+      const binary = defaultCodexBinary();
       for (const h of [homes.desktop, homes.cli]) {
         const cached = cachedCodexLiveRateLimits(h);
         if ((!cached || nowMs - cached.at > 90_000) && refreshDue(h, nowMs)) {

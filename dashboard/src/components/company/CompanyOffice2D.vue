@@ -20,6 +20,8 @@
           @pointerdown="onCanvasDown" @pointermove="onCanvasMove" @pointerup="onCanvasUp"
           @pointercancel="cancelPointer" @lostpointercapture="cancelPointer" @pointerleave="hoveredChar = null"
           @contextmenu.prevent @wheel.prevent="onCanvasWheel" />
+        <button v-for="c in codexChars" :key="c.id" :ref="el => holdSwitch(c.id, el as HTMLElement | null)" class="switch-account" hidden
+          :title="`Đổi tài khoản ${agentName(c)}`" @click="accountOf = c">⇄ Đổi tài khoản</button>
         <div class="map-legend">
           <span><i/>{{ visibleChars.filter(c => c.kind !== 'owner').length }} nhân vật</span>
           <span v-if="groupedCount">{{ groupedCount }} phiên gộp</span>
@@ -79,6 +81,8 @@
       :chair-sending="props.chairSending" :chair-feedback="props.chairFeedback"
       @close="opened = null; selectedId = ''" @open="openWindows" @chair="requestChair(opened)"
       @unpin="releaseSeat(opened)" @send="submitPrivateChat" />
+    <CodexAccountDialog v-if="accountOf?.codexTwin" :twin="accountOf.codexTwin" :chat="accountOf.sessionId"
+      :working="props.liveAgents.find(a => a.id === accountOf?.id)?.busy" @close="accountOf = null" />
   </div>
 </template>
 
@@ -86,6 +90,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 
 import AgentWindows from "./AgentWindows.vue";
+import CodexAccountDialog from "./CodexAccountDialog.vue";
 import {
   BOSS_SLOTS, CANTEEN_SLOTS, CANTEEN_TABLES, CHAIR_GRID, COLS, NAP_BEDS, PLANTS, ROWS, STAFF_SLOTS,
   nearestFloor, walkingPath, officeRoster, type BossRole, type CodexTwin, type LiveOfficeAgent, type LiveOfficeEvent, type TilePt,
@@ -168,6 +173,8 @@ const hoveredChar = shallowRef<OfficeChar | null>(null);
 const hoverPos = ref({ x: 0, y: 0 });
 /** Whose windows are open. Kept when its figure leaves the floor, so a finished answer stays readable. */
 const opened = shallowRef<LiveOfficeAgent | null>(null);
+/** The Codex figure whose account is being switched. */
+const accountOf = shallowRef<LiveOfficeAgent | null>(null);
 const activeFilter = ref<FilterId>("all");
 const includeOffline = ref(false);
 const showSessions = ref(false);
@@ -673,9 +680,10 @@ const destinations: TilePt[] = [
   {c: 34, r: 26}, {c: 8, r: 17}, {c: 37, r: 9}, {c: 16, r: 23},
 ];
 
+// Figures with a switch button stay seated, so the button does not walk away from the pointer.
 function startStroll() {
   const idle = visibleChars.value.filter(c => (c.online || c.assigned) && !c.resting &&
-    !c.busy && !c.fixed && c !== dragCandidate.value && c !== hoveredChar.value);
+    !c.busy && !c.fixed && !canSwitch(c) && c !== dragCandidate.value && c !== hoveredChar.value);
   const workers = idle.filter(c => c.kind !== "owner");
   const pool = workers.length ? workers : idle;
   if (!pool.length || pool.filter(c => c.pendingMode).length >= Math.ceil(pool.length / 3)) return;
@@ -975,6 +983,25 @@ function compactTagText(c: OfficeChar): string {
   return (c.fixed ? "• " : "") + agentName(c).slice(0, 19);
 }
 
+// The switch button is a page element that follows its figure's label on the canvas.
+const SWITCH_ROOM = 34;
+const canSwitch = (a: LiveOfficeAgent) => a.provider === "codex" && !!canonicalRole(a);
+const codexChars = computed(() => visibleChars.value.filter(canSwitch));
+const switchButtons = new Map<string, HTMLElement>();
+function holdSwitch(id: string, el: HTMLElement | null) {
+  if (el) switchButtons.set(id, el); else switchButtons.delete(id);
+}
+function placeSwitches() {
+  const canvas = canvasRef.value;
+  if (!canvas) return;
+  for (const c of codexChars.value) {
+    const el = switchButtons.get(c.id), r = c.labelRect;
+    if (!el) continue;
+    el.hidden = !r || !!dragChar.value;
+    if (r) el.style.transform = `translate(${(r.x + r.w / 2) / CANVAS_W * canvas.clientWidth}px, ${(r.y - 3) / CANVAS_H * canvas.clientHeight}px) translate(-50%, -100%)`;
+  }
+}
+
 function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[]) {
   const s = camZoom.value;
   const fontSize = Math.max(14, Math.min(19, Math.round(14 * Math.sqrt(s))));
@@ -998,29 +1025,31 @@ function drawDeconflictedLabels(ctx: CanvasRenderingContext2D, list: OfficeChar[
     const text = compactTagText(c);
     const tw = Math.max(36, ctx.measureText(text).width + 18);
     const th = fontSize + 10;
+    const top = canSwitch(c) ? SWITCH_ROOM : 0;
+    const box = (x: number, y: number) => ({ x, y: y - top, w: tw, h: th + top });
     const anchorX = c.screenX;
     const anchorY = c.screenY - (c.crown ? 48 : 40) * Math.max(1.36, 1.48 * s);
     c.labelRect = undefined;
     if (anchorX < 0 || anchorX > CANVAS_W || c.screenY < 0 || c.screenY > CANVAS_H + 30) continue;
     const clampX = (v: number) => Math.max(6, Math.min(CANVAS_W - tw - 6, v));
-    const clampY = (v: number) => Math.max(6, Math.min(CANVAS_H - th - 6, v));
+    const clampY = (v: number) => Math.max(6 + top, Math.min(CANVAS_H - th - 6, v));
     let bx = clampX(anchorX - tw / 2);
     let by = clampY(anchorY - th / 2);
     let nudged = false;
 
-    if (overlaps({ x: bx, y: by, w: tw, h: th })) {
+    if (overlaps(box(bx, by))) {
       const offsets = [
         [0, -(th + 5)], [0, -(th + 5) * 2], [tw * 0.6, -(th + 4)], [-tw * 0.6, -(th + 4)],
         [0, -(th + 5) * 3], [tw * 0.8, 0], [-tw * 0.8, 0], [0, th + 18],
       ];
       for (const [ox, oy] of offsets) {
-        const cand = { x: clampX(bx + ox!), y: clampY(by + oy!), w: tw, h: th };
-        if (!overlaps(cand)) { bx = cand.x; by = cand.y; nudged = true; break; }
+        const cand = { x: clampX(bx + ox!), y: clampY(by + oy!) };
+        if (!overlaps(box(cand.x, cand.y))) { bx = cand.x; by = cand.y; nudged = true; break; }
       }
     }
     const rect = { x: bx, y: by, w: tw, h: th };
     c.labelRect = rect;
-    placed.push(rect);
+    placed.push(box(bx, by));
     drawQueue.push({ c, text, rect, nudged, ax: anchorX, ay: anchorY });
   }
 
@@ -1235,6 +1264,7 @@ function renderOffice() {
   scene.sort((a, b) => a.depth - b.depth);
   for (const item of scene) item.draw();
   drawDeconflictedLabels(ctx, visibleChars.value);
+  placeSwitches();
   for (const ch of visibleChars.value) drawBubble(ctx, ch);
 
   if (dragChar.value && dropSpot.value) {
@@ -1331,6 +1361,9 @@ onBeforeUnmount(() => {
 .pa-stage { align-self: start; user-select: none; }
 .pa-canvas { display: block; width: 100%; aspect-ratio: 5/3; cursor: grab; touch-action: none; }
 .pa-canvas--dragging { cursor: grabbing; }
+.switch-account { position: absolute; top: 0; left: 0; z-index: 1; padding: 2px 8px; border: 1px solid #a78bfa; border-radius: 999px; background: #4c1d95; color: #f5f3ff; font-size: .72rem; font-weight: 600; line-height: 1.3; white-space: nowrap; }
+.switch-account[hidden] { display: none; }
+.switch-account:hover { background: #6d28d9; }
 .map-legend, .map-tools { position: absolute; top: 14px; color: #d1dff0; font-size: .8rem; }
 .map-legend { left: 17px; pointer-events: none; gap: 6px; align-items: flex-start; flex-direction: column; }
 .map-legend span + span { color: var(--dim); }

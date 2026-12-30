@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Socket} from 'node:net';
 import {IncomingMessage, ServerResponse} from 'node:http';
-import {mountControlApi} from '../registry/control-api.js';
+import {mountControlApi, type ControlOptions} from '../registry/control-api.js';
 import {RegistryServer} from '../registry/server.js';
 import {NativeWorkflow} from '../gemini-web/native-workflow.js';
 import {GeminiWebStore} from '../gemini-web/store.js';
@@ -17,7 +17,7 @@ import type {AgentRegistration, ChannelMessage} from '../types/messages.js';
 
 const clean: Array<() => void | Promise<void>> = [];
 afterEach(async () => { while (clean.length) await clean.pop()!(); });
-async function fixture() {
+async function fixture(extra: Partial<ControlOptions> = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'control-api-'))), runtime = join(root, 'runtime'), project = join(root, 'project');
   mkdirSync(runtime); mkdirSync(project); mkdirSync(join(root, 'Library/LaunchAgents'), {recursive: true});
   writeFileSync(join(project, 'code.txt'), 'before'); writeFileSync(join(runtime, 'WORKFLOW.md'), 'Original instructions');
@@ -47,6 +47,7 @@ async function fixture() {
   const control = mountControlApi(app, {home: root, runtime, source: project, statePath, native, jobs, router, exec, schedule,
     clients: async () => [claude, codex], post, quota: async () => ({codex: {primary: 20}, token: 'quota-private-value'}),
     gatewayModels: async () => ({models: ['argon', 'chatgpt'], api_key: 'model-private-value'}),
+    ...extra,
   });
   clean.push(() => { control.close(); router.close(); jobs.close(); native.close(); rmSync(root, {recursive: true, force: true}); });
   const base = 'http://127.0.0.1:4999';
@@ -83,6 +84,19 @@ async function fixture() {
 }
 
 describe('local control boundary', () => {
+  it('switches a Codex account and continues only the named chat', async () => {
+    const to = {id: 'account-b', email: 'b@example.com', plan: 'plus', savedAt: 1};
+    const account = vi.fn(async () => ({switched: true, from: null, to, reading: null, candidates: [], reason: 'switched'}));
+    const andContinue = vi.fn(async (o: {twin?: 'desktop' | 'cli'}) => ({twin: o.twin!, account: await account(), stayed: null, background: [], opened: 'app' as const, command: null, code: 0}));
+    const {request} = await fixture({codexSwitch: {account, andContinue}}), chat = '33333333-3333-4333-8333-333333333333';
+    expect((await request('/codex/switch', {twin: 'cli', account: to.id})).status).toBe(400);
+    expect(account).not.toHaveBeenCalled();
+    expect((await request('/codex/switch', {twin: 'cli', account: to.id, confirm: true})).body.result).toMatchObject({switched: true, email: to.email, opened: null});
+    expect(andContinue).not.toHaveBeenCalled();
+    expect((await request('/codex/switch', {twin: 'desktop', account: to.id, chat, confirm: true})).body.result).toMatchObject({switched: true, opened: 'app'});
+    expect(andContinue).toHaveBeenCalledWith(expect.objectContaining({twin: 'desktop', email: to.id, chat, terminal: false}));
+  });
+
   it('requires same-origin page to fetch token; rejects cross-origin reads and writes and DNS rebinding', async () => {
     const f = await fixture();
     for (const headers of [{'sec-fetch-site': 'cross-site'}, {'sec-fetch-site': ''}, {origin: 'http://evil.example'}] as Record<string, string>[]) {
